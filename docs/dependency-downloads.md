@@ -20,6 +20,14 @@
 | `actions/checkout` | `v7.0.1` | [GitHub Releases](https://github.com/actions/checkout/releases/tag/v7.0.1)，工作流固定完整提交 SHA | 用 Node.js 24 运行 checkout Action | GitHub runner 的 Actions 工作目录 | 临时，由 runner 回收 |
 | `actions/setup-node` | `v7.2.0` | [GitHub Releases](https://github.com/actions/setup-node/releases/tag/v7.2.0)，工作流固定完整提交 SHA | 用 Node.js 24 运行 setup Action，为项目配置 Node.js 22 和 npm 缓存 | GitHub runner 的 Actions 工作目录 | 临时，由 runner 回收 |
 
+## Android APK 构建
+
+| 名称 | 版本 | 来源 | 用途 | 保存位置 | 后续处理 |
+| --- | --- | --- | --- | --- | --- |
+| `actions/upload-artifact` | `v7.0.2` | [GitHub Releases](https://github.com/actions/upload-artifact/releases/tag/v7.0.2)，工作流固定完整提交 SHA | 上传 APK 与校验值 | GitHub runner 的 Actions 工作目录 | 临时，由 runner 回收 |
+| Android SDK Platform、Build Tools、NDK、CMake | 37、37.0.0、27.1.12297006、3.22.1 | Google Android SDK 仓库，由 `sdkmanager` 按需获取 | 编译原生 APK、验证签名与包信息 | GitHub runner 的 Android SDK 目录 | 临时，由 runner 回收 |
+| Gradle 和原生依赖 | Gradle 9.4.1、AGP 9.2.1；其余按 Expo 58 模板与已锁定的 React Native 及 Expo 包解析 | Gradle 分发站、Google Maven、Maven Central，解析配置见原生构建日志与依赖目录 | 编译 Android 原生代码与打包 | GitHub runner 的 Gradle 缓存 | 临时，由 runner 回收 |
+
 ## 清理方法
 
 - 只有确认不再使用备份功能后，才能通过 `npm uninstall expo-sharing fflate` 移除运行依赖。
