@@ -61,12 +61,46 @@ export async function imageToDataUrl(image: ImageAttachment): Promise<string> {
 }
 
 export async function removeImage(image: ImageAttachment): Promise<void> {
-  if (FileSystem.documentDirectory && image.uri.startsWith(FileSystem.documentDirectory)) {
+  const directory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}attachments/`;
+  if (directory && image.uri.startsWith(directory) && /^[a-z0-9-]+\.jpg$/i.test(image.uri.slice(directory.length))) {
     await FileSystem.deleteAsync(image.uri, { idempotent: true });
   }
 }
 
-export async function cleanupOrphanImages(attachments: ImageAttachment[]): Promise<void> {
+export async function saveBackupImage(
+  id: string,
+  base64: string,
+  { width, height }: Pick<ImageAttachment, 'width' | 'height'>,
+): Promise<ImageAttachment> {
+  if (!FileSystem.documentDirectory) {
+    throw new Error('聊天备份恢复只支持手机端文件存储。');
+  }
+  const directory = `${FileSystem.documentDirectory}attachments/`;
+  const uri = `${directory}${id}.jpg`;
+  const image: ImageAttachment = { id, uri, width, height, mimeType: 'image/jpeg' };
+  try {
+    await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
+    await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
+    return image;
+  } catch (error) {
+    await removeImage(image).catch(() => undefined);
+    throw new Error('无法保存恢复的图片，请检查手机存储空间。', { cause: error });
+  }
+}
+
+export async function removeBackupImages(batchId: string): Promise<void> {
+  if (!FileSystem.documentDirectory) return;
+  const directory = `${FileSystem.documentDirectory}attachments/`;
+  if (!(await FileSystem.getInfoAsync(directory)).exists) return;
+  const prefix = `backup-${batchId}-`;
+  for (const name of await FileSystem.readDirectoryAsync(directory)) {
+    if (name.startsWith(prefix) && /^\d+\.jpg$/.test(name.slice(prefix.length))) {
+      await FileSystem.deleteAsync(`${directory}${name}`, { idempotent: true });
+    }
+  }
+}
+
+export async function cleanupOrphanImages(findReferences: (candidates: Set<string>) => Promise<Set<string>>): Promise<void> {
   if (!FileSystem.documentDirectory) return;
   const directory = `${FileSystem.documentDirectory}attachments/`;
   let files: string[];
@@ -75,18 +109,17 @@ export async function cleanupOrphanImages(attachments: ImageAttachment[]): Promi
   } catch {
     return;
   }
-  const retainedFiles = new Set(
-    attachments
-      .filter((image) => image.uri.startsWith(directory))
-      .map((image) => image.uri.slice(directory.length)),
-  );
-  const orphanCandidates = files.filter((file) => file.toLowerCase().endsWith('.jpg') && !retainedFiles.has(file));
   const expiration = Date.now() - 24 * 60 * 60 * 1000;
-  await Promise.all(orphanCandidates.map(async (file) => {
+  const candidates = new Set<string>();
+  for (const file of files) {
+    if (!/^[a-z0-9-]+\.jpg$/i.test(file)) continue;
     const uri = `${directory}${file}`;
     const info = await FileSystem.getInfoAsync(uri);
-    if (info.exists && info.modificationTime * 1000 < expiration) {
-      await FileSystem.deleteAsync(uri, { idempotent: true });
-    }
-  }));
+    if (info.exists && !info.isDirectory && info.modificationTime * 1000 < expiration) candidates.add(uri);
+  }
+  if (candidates.size === 0) return;
+  const retained = await findReferences(candidates);
+  for (const uri of candidates) {
+    if (!retained.has(uri)) await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+  }
 }

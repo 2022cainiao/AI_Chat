@@ -1,13 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
+import { recoverPendingBackup, writeRestoredBackup } from '../lib/backup-recovery';
+import type { BackupImportItem } from '../lib/backup-format';
+import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
+import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
 import { restoreProviderState } from '../lib/providers';
-import type { ChatHistory, Conversation, ImageAttachment, ProviderState } from '../types';
+import { createId } from '../types';
+import type { ChatHistory, Conversation, ProviderState } from '../types';
+import { removeBackupImages } from './images';
 
 const SETTINGS_KEY = 'ai-chat.settings.v1';
-const LEGACY_HISTORY_KEY = 'ai-chat.history.v1';
-const HISTORY_INDEX_KEY = 'ai-chat.history.index.v2';
-const CONVERSATION_KEY_PREFIX = 'ai-chat.conversation.v2.';
 const SECRET_KEY = 'ai-chat.provider.v1';
 const PROVIDERS_KEY = 'ai-chat.providers.v2';
 const SECURE_PROVIDERS_KEY = 'ai-chat.providers.secure.v2';
@@ -89,92 +92,40 @@ export async function saveSettings(state: ProviderState): Promise<void> {
   await AsyncStorage.setItem(PROVIDERS_KEY, JSON.stringify(withoutApiKeys(state)));
 }
 
-function normalizeConversation(conversation: Conversation): Conversation {
-  return {
-    ...conversation,
-    messages: conversation.messages.map((message) =>
-      message.status === 'streaming'
-        ? { ...message, status: 'cancelled', error: '上次回复已中断，可以重试。' }
-        : message,
-    ),
-  };
-}
+const enqueueWrite = createHistoryWriteQueue();
 
-function summarize(conversation: Conversation) {
-  return {
-    id: conversation.id,
-    title: conversation.title,
-    updatedAt: conversation.updatedAt,
-    messageCount: conversation.messages.length,
-  };
-}
-
-export async function loadHistory(): Promise<ChatHistory> {
-  const savedIndex = await AsyncStorage.getItem(HISTORY_INDEX_KEY);
-  if (savedIndex) {
-    const history: ChatHistory = JSON.parse(savedIndex);
-    if (history.version !== 2 || !Array.isArray(history.conversations)) {
-      throw new Error('聊天记录格式暂不支持。');
-    }
+export function loadHistory(): Promise<ChatHistory> {
+  return enqueueWrite(async () => {
+    const history = await readOrMigrateHistory(AsyncStorage);
+    await recoverPendingBackup(AsyncStorage, history, removeBackupImages);
+    await recoverPendingRename(AsyncStorage, history);
     return history;
-  }
-
-  const legacySaved = await AsyncStorage.getItem(LEGACY_HISTORY_KEY);
-  if (!legacySaved) return { version: 2, activeId: null, conversations: [] };
-
-  const legacy = JSON.parse(legacySaved) as {
-    version?: number;
-    activeId?: string | null;
-    conversations?: Conversation[];
-  };
-  if (legacy.version !== 1 || !Array.isArray(legacy.conversations)) {
-    throw new Error('聊天记录格式暂不支持。');
-  }
-
-  const conversations = legacy.conversations.map(normalizeConversation);
-  for (const conversation of conversations) await saveConversation(conversation);
-  const migrated: ChatHistory = {
-    version: 2,
-    activeId: legacy.activeId ?? null,
-    conversations: conversations.map(summarize),
-  };
-  await writeHistoryIndex(migrated);
-  await AsyncStorage.removeItem(LEGACY_HISTORY_KEY);
-  return migrated;
+  });
 }
 
 export async function loadConversation(id: string): Promise<Conversation | null> {
-  const saved = await AsyncStorage.getItem(`${CONVERSATION_KEY_PREFIX}${encodeURIComponent(id)}`);
-  if (!saved) return null;
-  const conversation: Conversation = JSON.parse(saved);
-  if (conversation.id !== id || !Array.isArray(conversation.messages)) {
-    throw new Error('这段聊天记录格式异常，已停止加载以保护本地数据。');
-  }
-  return normalizeConversation(conversation);
+  const saved = await AsyncStorage.getItem(conversationKey(id));
+  return saved === null ? null : normalizeInterruptedMessages(parseStoredConversation(JSON.parse(saved), id));
 }
 
-export async function loadHistoryImageAttachments(history: ChatHistory): Promise<ImageAttachment[]> {
-  const attachments: ImageAttachment[] = [];
+export async function findReferencedHistoryImages(
+  history: ChatHistory, candidates: ReadonlySet<string>, activeImages: ReadonlySet<string> = new Set(),
+): Promise<Set<string>> {
+  const referenced = new Set([...activeImages].filter((uri) => candidates.has(uri)));
   for (const summary of history.conversations) {
+    if (referenced.size === candidates.size) break;
     const conversation = await loadConversation(summary.id);
     if (!conversation) throw new Error('有历史对话记录缺失，已跳过图片清理。');
     for (const message of conversation.messages) {
-      if (message.image) attachments.push(message.image);
+      if (message.image && candidates.has(message.image.uri)) referenced.add(message.image.uri);
     }
   }
-  return attachments;
-}
-
-let historyWrite: Promise<void> = Promise.resolve();
-
-function enqueueWrite(operation: () => Promise<void>): Promise<void> {
-  historyWrite = historyWrite.catch(() => undefined).then(operation);
-  return historyWrite;
+  return referenced;
 }
 
 export function saveConversation(conversation: Conversation): Promise<void> {
   const serialized = JSON.stringify(conversation);
-  const key = `${CONVERSATION_KEY_PREFIX}${encodeURIComponent(conversation.id)}`;
+  const key = conversationKey(conversation.id);
   return enqueueWrite(() => AsyncStorage.setItem(key, serialized));
 }
 
@@ -187,7 +138,19 @@ export function saveHistory(history: ChatHistory): Promise<void> {
   return writeHistoryIndex(history);
 }
 
+export function renameStoredConversation(history: ChatHistory, id: string, title: string): Promise<ChatHistory> {
+  return enqueueWrite(() => writeConversationTitle(AsyncStorage, history, id, title));
+}
+
+export function saveRestoredConversations(
+  history: ChatHistory,
+  items: BackupImportItem[],
+  prepareConversation: (conversation: Conversation, batchId: string) => Promise<void>,
+): Promise<ChatHistory> {
+  return enqueueWrite(() => writeRestoredBackup(AsyncStorage, history, items, createId(), prepareConversation, removeBackupImages));
+}
+
 export function removeConversation(id: string): Promise<void> {
-  const key = `${CONVERSATION_KEY_PREFIX}${encodeURIComponent(id)}`;
+  const key = conversationKey(id);
   return enqueueWrite(() => AsyncStorage.removeItem(key));
 }

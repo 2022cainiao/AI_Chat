@@ -74,6 +74,7 @@ export type ConversationSummary = {
   title: string;
   updatedAt: number;
   messageCount: number;
+  backupSource?: { digest: string; index: number };
 };
 
 export type ChatHistory = {

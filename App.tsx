@@ -70,6 +70,10 @@ export default function App() {
         history={chat.history}
         onSelect={chat.selectConversation}
         onDelete={chat.deleteConversation}
+        onSearchMessages={chat.searchHistory}
+        onRename={chat.renameConversation}
+        onExport={chat.exportBackup}
+        onImport={chat.importBackup}
         onClose={() => setHistoryOpen(false)}
       />
     </SafeAreaProvider>

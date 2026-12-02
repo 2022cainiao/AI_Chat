@@ -2,6 +2,7 @@ import { countTokens } from 'gpt-tokenizer';
 import { createId } from '../types';
 import type { ChatMessage, ConversationMemory, MemoryFact, ProviderSettings } from '../types';
 import { buildChatCompletionsUrl } from './openai-protocol';
+import { redactSecrets } from './redact-secrets';
 
 const RECENT_TURNS_TO_KEEP = 12;
 const UPDATE_AFTER_MESSAGES = 12;
@@ -11,13 +12,6 @@ function oldMessages(messages: ChatMessage[]): ChatMessage[] {
   const userIndices = messages.map((message, index) => message.role === 'user' ? index : -1).filter((index) => index >= 0);
   const startIndex = userIndices[Math.max(0, userIndices.length - RECENT_TURNS_TO_KEEP)] ?? messages.length;
   return messages.slice(0, startIndex).filter((message) => message.role === 'user' && message.status === 'complete' && message.content.trim());
-}
-
-function redactSecrets(value: string): string {
-  return value
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[已隐藏密钥]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [已隐藏]')
-    .replace(/((?:api\s*key|密钥|访问令牌)\s*[:：=]\s*)[^\s,;，；]{8,}/gi, '$1[已隐藏]');
 }
 
 function acceptedFacts(
