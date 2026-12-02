@@ -180,7 +180,12 @@ export async function requestCompletion(options: {
       } catch {
         // HTML error pages from gateways should not be rendered as chat content.
       }
-      if (search) throw new Error(`联网请求失败（HTTP ${response.status}）。${detail || '请检查 Key、模型的搜索权限或服务商状态。'}`);
+      if (search) {
+        const hint = search.relay && [400, 404, 405, 422, 501].includes(response.status)
+          ? '请确认中转站开放 /responses，且当前模型和 Key 支持 web_search。'
+          : '请检查 Key、模型的搜索权限或服务商状态。';
+        throw new Error(`联网请求失败（HTTP ${response.status}）。${detail ? `${detail} ` : ''}${hint}`);
+      }
       throw new Error(detail || `请求失败（HTTP ${response.status}），请检查接口、Key 和模型。`);
     }
 

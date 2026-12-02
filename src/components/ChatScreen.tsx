@@ -16,14 +16,15 @@ import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
 import { FEATURED_QUESTION_MODES, QUESTION_MODE_GROUPS, QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { getWebSearchEndpoint, limitWebSearchInput } from '../lib/web-search';
+import { getWebSearchEndpoint, limitWebSearchInput, webSearchSetupHint } from '../lib/web-search';
+import type { SearchSettings } from '../lib/web-search';
 
 type Props = {
   conversation?: Conversation;
   configured: boolean;
   model: string;
   provider: ProviderId;
-  settings: Pick<ProviderSettings, 'provider' | 'baseUrl' | 'model' | 'inputBudgetTokens' | 'autoMemory'>;
+  settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   busy: boolean;
   error: string;
   onSettings: () => void;
@@ -98,7 +99,7 @@ export function ChatScreen(props: Props) {
   useEffect(() => {
     setSearchOverride(undefined);
     setSearchHelp(false);
-  }, [configured, settings.baseUrl, settings.model, settings.provider]);
+  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch]);
 
   useEffect(() => {
     if (busy || (!text.trim() && !image)) {
@@ -369,7 +370,7 @@ export function ChatScreen(props: Props) {
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
               {searchHelp && !searchAvailable
-                ? (configured ? '搜索需要 OpenAI 官方地址和支持搜索的模型，或 DeepSeek 官方的 deepseek-flash、deepseek-v4-pro。' : '配置支持联网搜索的模型后即可使用。')
+                ? (configured ? webSearchSetupHint(settings) : '配置支持联网搜索的模型后即可使用。')
                 : webSearch ? '仅本条开启，可能增加 API 用量。'
                   : selectedMode?.useSearch ? '本条未开启联网搜索，时效信息无法实时核实。'
                     : 'AI 可能会出错，请核实重要信息。'}

@@ -73,7 +73,9 @@ OpenAI 默认地址为 `https://api.openai.com/v1`，DeepSeek 默认地址为 `h
 
 点聊天输入区下方的「联网搜索」，再发送需要核实最新资料的问题。每次只对下一条成功发送的消息开启。引用来自服务商返回的网页资料，可点开原文，也会随对话保存和备份。展开回复下方的「网页来源」可先查看网页标题和域名。
 
-使用 OpenAI 官方地址时，请选择支持 Responses API 网页搜索的模型。使用 DeepSeek 官方地址时，可选择 `deepseek-flash` 或 `deepseek-v4-pro`。DeepSeek 根据问题决定是否使用工具，未使用时回复会明确标记。自定义地址支持普通聊天。若本次需要发送图片，DeepSeek 搜索请选择 `deepseek-flash`。 [OpenAI 网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search) · [DeepSeek 网页工具](https://api-docs.deepseek.com/guides/web_tools/)
+使用 OpenAI 官方地址时，请选择支持 Responses API 网页搜索的模型。使用 DeepSeek 官方地址时，可选择 `deepseek-flash` 或 `deepseek-v4-pro`。DeepSeek 根据问题决定是否使用工具，未使用时回复会明确标记。若本次需要发送图片，DeepSeek 搜索请选择 `deepseek-flash`。 [OpenAI 网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search) · [DeepSeek 网页工具](https://api-docs.deepseek.com/guides/web_tools/)
+
+使用 OpenAI 兼容中转站时，先向服务商确认配置的模型和 Key 支持 `POST /responses` 的 `web_search` 工具。在「设置 → OpenAI」填写中转站的 HTTPS 地址，打开「中转站联网搜索」并保存。应用会保留中转站的域名或 IP、端口和路径前缀。例如 Base URL 为 `https://relay.example/api/v1` 时，搜索请求发送到 `https://relay.example/api/v1/responses`。只开放 `/chat/completions` 的中转站仍可普通聊天。设置页的「测试连接」验证的是普通文字聊天，联网能力可用一条需要最新资料的问题验证。回复出现「已联网搜索」后，可展开「网页来源」核对出处。
 
 搜索使用当前服务商的 API Key 和聊天上下文，可能增加 API 用量。请求失败后可选择「联网重试」或「普通重试」。
 
@@ -141,7 +143,7 @@ src/types.ts                   数据类型
 
 ## 当前范围
 
-目前支持 OpenAI、DeepSeek 两个服务商配置，普通聊天使用 OpenAI 兼容的 Chat Completions 协议，联网搜索使用两家的官方 Responses API。助手回复使用 Markdown 排版，用户消息按原文显示。代码块和表格支持手机横向滚动。回复中的图片语法显示图片说明文字，HTTP/HTTPS 链接可打开。应用图标采用冰蓝底、蓝紫色与白色双卡片及三个输入圆点，提供安卓自适应图标、主题图标和网页 favicon。实际服务商的文字、图片和流式兼容性需要结合用户的 Key 联调。
+目前支持 OpenAI、DeepSeek 两个服务商配置，普通聊天使用 OpenAI 兼容的 Chat Completions 协议，联网搜索使用官方或兼容中转站的 Responses API。助手回复使用 Markdown 排版，用户消息按原文显示。代码块和表格支持手机横向滚动。回复中的图片语法显示图片说明文字，HTTP/HTTPS 链接可打开。应用图标采用冰蓝底、蓝紫色与白色双卡片及三个输入圆点，提供安卓自适应图标、主题图标和网页 favicon。实际服务商的文字、图片和流式兼容性需要结合用户的 Key 联调。
 
 服务商图标位于 `src/components/ProviderIcon.tsx`，保留原始 SVG 和原色。OpenAI Blossom 来自 [OpenAI 官方品牌资源](https://cdn.openai.com/brand/openai-logos.zip)，DeepSeek 图标来自 [DeepSeek 官方仓库](https://github.com/deepseek-ai/awesome-deepseek-integration/blob/main/docs/_logo%20svg/ICON.svg)。各商标及图标归对应权利人所有。
 

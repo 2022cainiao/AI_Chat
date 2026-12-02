@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertWebSearchAvailable, buildWebSearchBody, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse } from '../src/lib/web-search';
+import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse } from '../src/lib/web-search';
 import { DEFAULT_SETTINGS } from '../src/types';
 
 const openAI = { ...DEFAULT_SETTINGS, model: 'gpt-5.4', apiKey: 'test-key' };
@@ -17,7 +17,7 @@ const result = {
   ],
 };
 
-test('routes search only to supported official service endpoints', () => {
+test('routes search to supported official service endpoints by default', () => {
   assert.equal(getWebSearchEndpoint(openAI)?.url, 'https://api.openai.com/v1/responses');
   assert.equal(getWebSearchEndpoint({ ...openAI, baseUrl: 'https://api.openai.com/v1/chat/completions' })?.tool, 'web_search');
   assert.equal(getWebSearchEndpoint(deepSeek)?.url, 'https://api.deepseek.com/responses');
@@ -28,6 +28,48 @@ test('routes search only to supported official service endpoints', () => {
   }
   assert.equal(getWebSearchEndpoint({ ...deepSeek, model: 'other-model' }), undefined);
   assert.throws(() => assertWebSearchAvailable({ ...deepSeek, model: 'deepseek-v4-pro' }, [{ role: 'user', image: {} }]), /图片/);
+});
+
+test('routes opted-in relay search to Responses on the same origin and API path', () => {
+  const relay = { ...openAI, relayWebSearch: true };
+  for (const baseUrl of ['https://relay.example:8443/api/v1', 'https://relay.example:8443/api/v1/chat/completions/']) {
+    const expected = 'https://relay.example:8443/api/v1/responses';
+    assert.equal(getRelayResponsesUrl(baseUrl), expected);
+    assert.deepEqual(getWebSearchEndpoint({ ...relay, baseUrl }), {
+      url: expected, tool: 'web_search', requireSearch: true, relay: true,
+    });
+  }
+  assert.equal(getRelayResponsesUrl('https://192.0.2.1'), 'https://192.0.2.1/v1/responses');
+  assert.equal(getWebSearchEndpoint(relay)?.relay, false);
+  assert.equal(getWebSearchEndpoint({ ...deepSeek, relayWebSearch: true, baseUrl: 'https://relay.example/v1' }), undefined);
+  for (const baseUrl of ['http://relay.example/v1', 'https://relay.example/v1?token=x', 'https://user:secret@relay.example/v1', 'https://api.openai.com/custom']) {
+    assert.equal(getWebSearchEndpoint({ ...relay, baseUrl }), undefined);
+  }
+  assert.throws(() => assertWebSearchAvailable({ ...openAI, baseUrl: 'https://relay.example/v1' }, []), /中转站联网搜索/);
+});
+
+test('sends the relay model with web_search and requires evidence of a completed search', async () => {
+  const relay = { ...openAI, baseUrl: 'https://relay.example/v1', model: 'relay-model', relayWebSearch: true };
+  const endpoint = assertWebSearchAvailable(relay, []);
+  const body = buildWebSearchBody(relay, endpoint, [{ role: 'user', content: '找今天的公告' }], '', false);
+  assert.equal(body.model, 'relay-model');
+  assert.deepEqual(body.tools, [{ type: 'web_search' }]);
+  assert.ok('tool_choice' in body);
+  assert.equal(body.tool_choice, 'required');
+  assert.doesNotMatch(JSON.stringify(body), /test-key|apiKey/);
+
+  const results: ReturnType<typeof parseWebSearchResult>[] = [];
+  const options = {
+    apiKey: relay.apiKey, requireSearch: endpoint.requireSearch, signal: new AbortController().signal,
+    onDelta: () => undefined, onResult: (value: ReturnType<typeof parseWebSearchResult>) => { results.push(value); },
+  };
+  await readWebSearchResponse(Response.json(result), options);
+  assert.equal(results[0].webSearch.status, 'searched');
+  assert.equal(results[0].webSearch.citations?.[0].url, 'https://example.org/source');
+  await assert.rejects(readWebSearchResponse(Response.json({ ...result, output: result.output.slice(1) }), options), /未完成网页搜索/);
+  assert.equal(results[1].webSearch.status, 'skipped');
+  await assert.rejects(readWebSearchResponse(Response.json({ choices: [{ message: { content: answer } }] }), options), /Responses/);
+  await assert.rejects(readWebSearchResponse(new Response('<html>'), options), /Responses/);
 });
 
 test('uses provider-specific tools and preserves text and image input', () => {

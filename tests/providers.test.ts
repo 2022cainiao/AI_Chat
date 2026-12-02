@@ -28,6 +28,22 @@ test('restores the original single-provider configuration without losing its cus
   assert.equal(restored.profiles.openai.baseUrl, 'https://proxy.example/v1');
   assert.equal(restored.profiles.openai.apiKey, 'legacy-secret');
   assert.equal(restored.profiles.openai.model, 'legacy-model');
+  assert.equal(restored.profiles.openai.relayWebSearch, false);
+});
+
+test('restores relay search only when enabled in the saved OpenAI profile', () => {
+  const restore = (relayWebSearch?: unknown) => restoreProviderState({
+    version: 2,
+    profiles: {
+      openai: { baseUrl: 'https://relay.example/v1', relayWebSearch },
+      deepseek: { relayWebSearch: true },
+    },
+  });
+  assert.equal(restore().profiles.openai.relayWebSearch, false);
+  assert.equal(restore('false').profiles.openai.relayWebSearch, false);
+  const enabled = restore(true);
+  assert.equal(enabled.profiles.deepseek.relayWebSearch, false);
+  assert.equal(getProviderConfigView(enabled).profiles.openai.relayWebSearch, true);
 });
 
 test('stops a text-only model from sending images', () => {

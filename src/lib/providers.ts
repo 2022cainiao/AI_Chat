@@ -53,6 +53,7 @@ export function restoreProviderState(value: unknown): ProviderState {
     for (const provider of PROVIDERS) {
       state.profiles[provider] = {
         ...state.profiles[provider], ...saved.profiles[provider], provider,
+        relayWebSearch: provider === 'openai' && saved.profiles[provider]?.relayWebSearch === true,
       };
     }
     state.activeProvider = saved.activeProvider === 'deepseek' ? 'deepseek' : 'openai';
@@ -69,7 +70,7 @@ export function restoreProviderState(value: unknown): ProviderState {
     // Keep unknown legacy endpoints under the OpenAI-compatible configuration.
   }
   state.activeProvider = provider;
-  state.profiles[provider] = { ...state.profiles[provider], ...saved, provider };
+  state.profiles[provider] = { ...state.profiles[provider], ...saved, provider, relayWebSearch: false };
   return state;
 }
 

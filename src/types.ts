@@ -8,6 +8,7 @@ export type ProviderSettings = {
   baseUrl: string;
   model: string;
   supportsImages: boolean;
+  relayWebSearch: boolean;
   autoMemory: boolean;
   inputBudgetTokens: number;
   outputBudgetTokens: number;
@@ -100,6 +101,7 @@ export const DEFAULT_SETTINGS: ProviderSettings = {
   baseUrl: 'https://api.openai.com/v1',
   model: '',
   supportsImages: true,
+  relayWebSearch: false,
   autoMemory: false,
   inputBudgetTokens: 12000,
   outputBudgetTokens: 1000,

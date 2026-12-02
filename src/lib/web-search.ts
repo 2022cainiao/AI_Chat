@@ -2,23 +2,43 @@ import type { ProviderSettings, WebCitation, WebSearch } from '../types';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
 
-type SearchSettings = Pick<ProviderSettings, 'provider' | 'baseUrl' | 'model'>;
+export type SearchSettings = Pick<ProviderSettings, 'provider' | 'baseUrl' | 'model' | 'relayWebSearch'>;
 type SearchInput = {
   role: 'user' | 'assistant';
   content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[];
 };
 const MAX_CITATIONS = 40;
 
-export function getWebSearchEndpoint(settings: SearchSettings) {
-  if (!settings.model.trim()) return undefined;
-  let chatUrl: string;
+function getSearchChatUrl(baseUrl: string): string | undefined {
   try {
-    chatUrl = buildChatCompletionsUrl(settings.baseUrl);
+    const chatUrl = buildChatCompletionsUrl(baseUrl);
+    return chatUrl.startsWith('https://') ? chatUrl : undefined;
   } catch {
     return undefined;
   }
+}
+
+function relayResponsesUrl(chatUrl: string): string | undefined {
+  const { hostname } = new URL(chatUrl);
+  if (hostname === 'api.openai.com' || hostname === 'api.deepseek.com') return undefined;
+  return `${chatUrl.slice(0, -'/chat/completions'.length)}/responses`;
+}
+
+export function getRelayResponsesUrl(baseUrl: string): string | undefined {
+  const chatUrl = getSearchChatUrl(baseUrl);
+  return chatUrl ? relayResponsesUrl(chatUrl) : undefined;
+}
+
+export function getWebSearchEndpoint(settings: SearchSettings) {
+  if (!settings.model.trim()) return undefined;
+  const chatUrl = getSearchChatUrl(settings.baseUrl);
+  if (!chatUrl) return undefined;
   if (settings.provider === 'openai' && chatUrl === 'https://api.openai.com/v1/chat/completions') {
-    return { url: 'https://api.openai.com/v1/responses', tool: 'web_search', requireSearch: true } as const;
+    return { url: 'https://api.openai.com/v1/responses', tool: 'web_search', requireSearch: true, relay: false } as const;
+  }
+  if (settings.provider === 'openai' && settings.relayWebSearch === true) {
+    const url = relayResponsesUrl(chatUrl);
+    if (url) return { url, tool: 'web_search', requireSearch: true, relay: true } as const;
   }
   if (settings.provider === 'deepseek' && ['https://api.deepseek.com/v1/chat/completions', 'https://api.deepseek.com/chat/completions'].includes(chatUrl)) {
     if (settings.model === 'deepseek-flash' || settings.model === 'deepseek-v4-pro') {
@@ -26,15 +46,26 @@ export function getWebSearchEndpoint(settings: SearchSettings) {
         url: 'https://api.deepseek.com/responses',
         tool: settings.model === 'deepseek-flash' ? 'deepseek_web_search' : 'web_search',
         requireSearch: false,
+        relay: false,
       } as const;
     }
   }
   return undefined;
 }
 
+export function webSearchSetupHint(settings: SearchSettings): string {
+  if (settings.provider === 'openai' && getRelayResponsesUrl(settings.baseUrl)) {
+    return '确认中转站和模型支持 /responses 的 web_search 后，在设置中开启「中转站联网搜索」。';
+  }
+  if (settings.provider === 'openai' && settings.baseUrl.trim().toLowerCase().startsWith('http://')) {
+    return '联网搜索需要 HTTPS 地址，请向服务商确认入口地址。';
+  }
+  return '联网搜索支持 OpenAI 官方及兼容中转站，或 DeepSeek 官方的 deepseek-flash、deepseek-v4-pro。';
+}
+
 export function requireWebSearchEndpoint(settings: SearchSettings) {
   const endpoint = getWebSearchEndpoint(settings);
-  if (!endpoint) throw new Error('联网搜索需要 OpenAI 官方地址及支持搜索的模型，或 DeepSeek 官方的 deepseek-flash、deepseek-v4-pro。');
+  if (!endpoint) throw new Error(webSearchSetupHint(settings));
   return endpoint;
 }
 
@@ -46,7 +77,8 @@ export function limitWebSearchInput<T extends Pick<ProviderSettings, 'provider' 
 
 export function assertWebSearchAvailable(settings: SearchSettings, messages: { image?: unknown; role: string }[]) {
   const endpoint = requireWebSearchEndpoint(settings);
-  if (messages.some(({ image, role }) => image && (role === 'assistant' || settings.model === 'deepseek-v4-pro'))) {
+  const deepSeekTextOnly = settings.provider === 'deepseek' && settings.model === 'deepseek-v4-pro';
+  if (messages.some(({ image, role }) => image && (role === 'assistant' || deepSeekTextOnly))) {
     throw new Error('本次联网搜索无法发送这段对话中的图片。请换用支持图片搜索的模型，或在新对话中搜索。');
   }
   return endpoint;
@@ -216,7 +248,12 @@ export async function readWebSearchResponse(
       return false;
     });
   } else {
-    final = await response.json();
+    try {
+      final = await response.json();
+    } catch {
+      signal.throwIfAborted();
+      throw new Error('联网接口没有返回有效 JSON，请检查服务商的 Responses 接口。');
+    }
   }
 
   signal.throwIfAborted();
@@ -225,7 +262,7 @@ export async function readWebSearchResponse(
     throw new Error(final.error?.message || '服务商未能完成联网回复。');
   }
   if (final.status !== 'completed' && final.status !== 'incomplete') {
-    throw new Error('服务商返回了未知的联网回复状态。');
+    throw new Error('服务商返回了未知的联网回复状态，请检查 Responses 接口是否兼容。');
   }
   const result = parseWebSearchResult(final, apiKey);
   if (result.content) onResult(result);
@@ -235,7 +272,7 @@ export async function readWebSearchResponse(
       : '服务商未能完成联网回复。');
   }
   if (result.webSearch.status === 'failed' || (requireSearch && result.webSearch.status !== 'searched')) {
-    throw new Error('本次未完成网页搜索，可以重试联网或改为普通回复。');
+    throw new Error('本次未完成网页搜索，请确认当前模型的搜索能力。可以重试联网或改为普通回复。');
   }
   if (!result.content.trim()) throw new Error('联网请求没有返回文字，请检查模型和服务商状态。');
 }

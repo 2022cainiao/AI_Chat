@@ -10,6 +10,7 @@ import type { ModelInfo } from '../lib/openai-protocol';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView } from '../lib/providers';
+import { getRelayResponsesUrl } from '../lib/web-search';
 import type { ProviderId } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 
@@ -29,6 +30,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   const [selectedProvider, setSelectedProvider] = useState(providers.activeProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
   const draft = drafts[selectedProvider];
+  const relayResponsesUrl = selectedProvider === 'openai' ? getRelayResponsesUrl(draft.baseUrl) : undefined;
   const [replacement, setReplacement] = useState('');
   const [editingKey, setEditingKey] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -79,10 +81,13 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   }, [visible]);
 
   function update(field: 'baseUrl' | 'model', value: string) {
-    setDrafts((previous) => ({
-      ...previous,
-      [selectedProvider]: { ...previous[selectedProvider], [field]: value },
-    }));
+    setDrafts((previous) => {
+      const current = previous[selectedProvider];
+      const relayWebSearch = current.relayWebSearch && (
+        field === 'model' || getRelayResponsesUrl(value) === getRelayResponsesUrl(current.baseUrl)
+      );
+      return { ...previous, [selectedProvider]: { ...current, [field]: value, relayWebSearch } };
+    });
     setFeedback('');
     if (field !== 'model') {
       setModelIds([]);
@@ -400,6 +405,22 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
               ) : null}
             </View>
             <Text style={styles.hint}>发图提问需要服务商和所选模型支持图片输入。</Text>
+
+            {relayResponsesUrl ? (
+              <View style={styles.capability}>
+                <View style={styles.capabilityText}>
+                  <Text style={styles.providerName}>中转站联网搜索</Text>
+                  <Text style={styles.hint}>中转站和所选模型支持 /responses 的 web_search 时开启。联网请求使用此处配置的地址、Key 和模型，可能增加 API 用量。</Text>
+                </View>
+                <Switch
+                  accessibilityLabel="启用中转站联网搜索" value={draft.relayWebSearch} disabled={pending}
+                  trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
+                  onValueChange={(relayWebSearch) => setDrafts((previous) => ({
+                    ...previous, [selectedProvider]: { ...previous[selectedProvider], relayWebSearch },
+                  }))}
+                />
+              </View>
+            ) : null}
 
             <View style={styles.capability}>
               <View style={styles.capabilityText}>
