@@ -14,10 +14,12 @@ import { SettingsModal } from './src/components/SettingsModal';
 import { ProviderPicker } from './src/components/ProviderPicker';
 import { useChat } from './src/hooks/useChat';
 import { getProviderConfigView } from './src/lib/providers';
+import { exaUsageCount } from './src/lib/exa-usage';
 import { colors } from './src/theme';
 
 export default function App() {
   const chat = useChat();
+  const exaUsed = chat.exaUsage ? exaUsageCount(chat.exaUsage) : null;
   const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -40,6 +42,7 @@ export default function App() {
         model={chat.settings.model}
         provider={chat.settings.provider}
         settings={providerConfigs.profiles[providerConfigs.activeProvider]}
+        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa.monthlyLimit } : undefined}
         busy={chat.busy}
         error={chat.error}
         onSettings={() => setSettingsOpen(true)}
@@ -55,8 +58,11 @@ export default function App() {
         providers={providerConfigs}
         busy={chat.busy}
         secureStorageReady={chat.secureStorageReady}
+        exaUsed={exaUsed}
         onSave={chat.saveProvider}
         onDeleteKey={chat.deleteProviderKey}
+        onSaveExa={chat.saveExaSettings}
+        onDeleteExaKey={chat.deleteExaKey}
         onTestConnection={chat.testProviderConnection}
         onGetModels={chat.getProviderModels}
         onClose={() => setSettingsOpen(false)}

@@ -7,6 +7,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { ModelInfo } from '../lib/openai-protocol';
+import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView } from '../lib/providers';
@@ -19,14 +20,17 @@ type Props = {
   providers: ProviderConfigView;
   busy: boolean;
   secureStorageReady: boolean | null;
+  exaUsed: number | null;
   onSave: (config: ProviderConfig, replacement: string) => Promise<void>;
   onDeleteKey: (provider: ProviderId) => Promise<void>;
+  onSaveExa: (enabled: boolean, monthlyLimit: number, replacement: string) => Promise<void>;
+  onDeleteExaKey: () => Promise<void>;
   onTestConnection: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<void>;
   onGetModels: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<ModelInfo[]>;
   onClose: () => void;
 };
 
-export function SettingsModal({ visible, providers, busy, secureStorageReady, onSave, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
+export function SettingsModal({ visible, providers, busy, secureStorageReady, exaUsed, onSave, onDeleteKey, onSaveExa, onDeleteExaKey, onTestConnection, onGetModels, onClose }: Props) {
   const [selectedProvider, setSelectedProvider] = useState(providers.activeProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
   const draft = drafts[selectedProvider];
@@ -35,7 +39,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   const [editingKey, setEditingKey] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [keyFeedback, setKeyFeedback] = useState('');
-  const [task, setTask] = useState<'save' | 'delete-key' | 'test' | 'models' | null>(null);
+  const [task, setTask] = useState<'save' | 'delete-key' | 'test' | 'models' | 'exa' | null>(null);
   const writing = useRef(false);
   const wasVisible = useRef(false);
   const [feedback, setFeedback] = useState('');
@@ -45,6 +49,13 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   const [search, setSearch] = useState('');
   const activeRequest = useRef<AbortController | null>(null);
   const pending = task !== null || busy;
+  const [exaEnabled, setExaEnabled] = useState(providers.exa.enabled);
+  const [exaLimit, setExaLimit] = useState(String(providers.exa.monthlyLimit));
+  const [exaReplacement, setExaReplacement] = useState('');
+  const [exaKeyAction, setExaKeyAction] = useState<'replace' | 'delete' | null>(null);
+  const [exaFeedback, setExaFeedback] = useState('');
+  const exaDirty = exaEnabled !== providers.exa.enabled || exaLimit !== String(providers.exa.monthlyLimit) || Boolean(exaReplacement.trim());
+  const canSaveExa = !pending && exaDirty && exaKeyAction !== 'delete' && (exaKeyAction !== 'replace' || Boolean(exaReplacement.trim()));
   const hasKey = providers.hasKey[selectedProvider];
   const canSave = !pending && !confirmingDelete && (!editingKey || Boolean(replacement.trim()));
   const filteredModels = modelIds.filter((id) => id.toLowerCase().includes(search.trim().toLowerCase()));
@@ -69,6 +80,11 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
       setSelectingModel(false);
       setSearch('');
       setTask(null);
+      setExaEnabled(providers.exa.enabled);
+      setExaLimit(String(providers.exa.monthlyLimit));
+      setExaReplacement('');
+      setExaKeyAction(null);
+      setExaFeedback('');
     }
     wasVisible.current = visible;
   }, [visible, providers]);
@@ -116,10 +132,36 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
     try {
       await onSave(draft, replacement);
       setReplacement('');
+      setExaReplacement('');
       Keyboard.dismiss();
       onClose();
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : '保存失败，请重试。');
+    } finally {
+      writing.current = false;
+      setTask(null);
+    }
+  }
+
+  async function saveExa(remove = false) {
+    if (pending || writing.current || (!remove && !canSaveExa)) return;
+    writing.current = true;
+    setTask('exa');
+    setExaFeedback('');
+    try {
+      if (remove) {
+        await onDeleteExaKey();
+        setExaEnabled(false);
+        setExaLimit(String(providers.exa.monthlyLimit));
+      } else {
+        await onSaveExa(exaEnabled, Number(exaLimit), exaReplacement);
+      }
+      setExaReplacement('');
+      setExaKeyAction(null);
+      setExaFeedback(remove ? 'Exa Key 已删除。' : 'Exa 搜索设置已保存。');
+      Keyboard.dismiss();
+    } catch (error) {
+      setExaFeedback(error instanceof Error ? error.message : '保存 Exa 设置失败，请重试。');
     } finally {
       writing.current = false;
       setTask(null);
@@ -245,6 +287,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
     }
     cancelRequest();
     setReplacement('');
+    setExaReplacement('');
     Keyboard.dismiss();
     onClose();
   }
@@ -259,7 +302,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
             </Pressable>
           ) : null}
           <Text style={styles.title}>{selectingModel ? '选择模型' : 'API 配置'}</Text>
-          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'delete-key'} hitSlop={6}>
+          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'delete-key' || task === 'exa'} hitSlop={6}>
             <Ionicons name="close" size={24} color={colors.text} />
           </Pressable>
         </View>
@@ -422,6 +465,79 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
               </View>
             ) : null}
 
+            <View style={styles.exaSection}>
+              <View style={styles.capabilityHeader}>
+                <View style={styles.capabilityText}>
+                  <Text style={styles.providerName}>独立联网搜索 · Exa Lite</Text>
+                  <Text style={styles.hint}>开启后，联网消息的当前问题会发给 Exa，网页摘录交给所选聊天模型。每条联网消息最多查一次。</Text>
+                </View>
+                <Switch
+                  accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}
+                  trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
+                  onValueChange={setExaEnabled}
+                />
+              </View>
+
+              <Text style={styles.label}>Exa API Key</Text>
+              {providers.exa.hasKey && exaKeyAction !== 'replace' ? (
+                <>
+                  <View style={styles.savedKey} accessible accessibilityLabel="Exa API Key 已保存，内容已隐藏">
+                    <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
+                    <Text style={styles.providerName}>••••••••</Text>
+                    <Text style={styles.providerStatus}>已保存</Text>
+                  </View>
+                  <View style={styles.modelActions}>
+                    <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
+                      setExaKeyAction(exaKeyAction === 'delete' ? null : 'replace');
+                      setExaFeedback('');
+                    }}>
+                      <Text style={styles.secondaryText}>{exaKeyAction === 'delete' ? '取消删除' : '更换 Exa Key'}</Text>
+                    </Pressable>
+                    <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
+                      if (exaKeyAction === 'delete') void saveExa(true);
+                      else { setExaKeyAction('delete'); setExaFeedback(''); }
+                    }}>
+                      <Text style={[styles.secondaryText, styles.dangerText]}>{exaKeyAction === 'delete' ? '确认删除 Exa Key' : '删除 Exa Key'}</Text>
+                    </Pressable>
+                  </View>
+                </>
+              ) : (
+                <>
+                  <TextInput
+                    selectionColor={colors.primary} style={styles.input} value={exaReplacement} onChangeText={setExaReplacement}
+                    placeholder="输入 Exa API Key" placeholderTextColor={colors.muted}
+                    secureTextEntry autoComplete="off" textContentType="none" importantForAutofill="no"
+                    autoCapitalize="none" autoCorrect={false} spellCheck={false} editable={!pending} accessibilityLabel="Exa API Key"
+                  />
+                  {exaKeyAction === 'replace' ? (
+                    <Pressable accessibilityRole="button" style={styles.keyCancel} disabled={pending} onPress={() => {
+                      setExaReplacement('');
+                      setExaKeyAction(null);
+                      setExaFeedback('');
+                      Keyboard.dismiss();
+                    }}>
+                      <Text style={styles.secondaryText}>取消更换 Exa Key</Text>
+                    </Pressable>
+                  ) : null}
+                </>
+              )}
+
+              <Text style={styles.label}>每月搜索上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
+              <TextInput
+                accessibilityLabel="每月 Exa 搜索上限" style={styles.input} value={exaLimit}
+                onChangeText={(value) => setExaLimit(value.replace(/\D/g, ''))} maxLength={4}
+                keyboardType="number-pad" editable={!pending}
+              />
+              <Text accessibilityLiveRegion="polite" style={styles.hint}>
+                {exaUsed === null ? '暂时无法读取本机搜索用量。' : `本机本月已登记 ${exaUsed} / ${providers.exa.monthlyLimit} 次。`}
+                {' '}按 UTC 月份计数，账户总用量以 Exa 账单为准。
+              </Text>
+              {exaFeedback ? <Text accessibilityRole="alert" style={styles.hint}>{exaFeedback}</Text> : null}
+              <Pressable accessibilityRole="button" style={[styles.primary, !canSaveExa && styles.disabled]} disabled={!canSaveExa} onPress={() => void saveExa()}>
+                <Text style={styles.primaryText}>{task === 'exa' ? '正在保存…' : '保存 Exa 设置'}</Text>
+              </Pressable>
+            </View>
+
             <View style={styles.capability}>
               <View style={styles.capabilityText}>
                 <Text style={styles.providerName}>图片输入</Text>
@@ -549,6 +665,8 @@ const styles = StyleSheet.create({
   providerName: { fontFamily: fonts.medium, color: colors.text, fontSize: 15 },
   providerStatus: { fontFamily: fonts.regular, color: colors.muted, fontSize: 12 },
   capability: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 20, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, padding: 14 },
+  capabilityHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  exaSection: { marginTop: 20, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, padding: 14 },
   capabilityText: { flex: 1 },
   budgetOptions: { flexDirection: 'row', gap: 9, marginTop: 8 },
   budgetOption: { minWidth: 68, alignItems: 'center', borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11 },

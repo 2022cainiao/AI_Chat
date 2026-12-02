@@ -98,8 +98,10 @@ export function prepareContext(
   source: ChatMessage[],
   settings: Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>,
   memory?: ConversationMemory,
+  additionalInput = '',
 ): PreparedContext {
   const budget = Math.floor(Math.max(2000, Math.min(256000, settings.inputBudgetTokens || 6000)) * 0.85);
+  const additionalTokens = additionalInput ? textTokens(additionalInput) : 0;
   const facts = settings.autoMemory ? validFacts(memory, source).slice(-40) : [];
   const current = source.at(-1);
   const older = source.slice(0, -1);
@@ -127,7 +129,7 @@ export function prepareContext(
   let memoryText = getMemoryText(facts);
   const userCurrent = current ? trimImages([current], Math.max(0, MAX_IMAGES - imageCount(selected)))[0] : undefined;
   const all = () => [...selected, ...(userCurrent ? [userCurrent] : [])];
-  const cost = () => estimateAll(all(), memoryText);
+  const cost = () => estimateAll(all(), memoryText) + additionalTokens;
 
   if (current && estimateMessageTokens(current) + 12 > budget) {
     throw new Error(`当前消息约需 ${estimateMessageTokens(current)} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
@@ -143,7 +145,9 @@ export function prepareContext(
     const oldestIds = new Set(removableTurn.map((message) => message.id));
     selected = selected.filter((message) => !oldestIds.has(message.id));
   }
-  if (cost() > budget) throw new Error('当前消息超出输入预算，请缩短消息或降低图片尺寸后重试。');
+  if (cost() > budget) throw new Error(additionalInput
+    ? '当前消息和网页资料超出输入预算。请缩短消息、提高输入预算或关闭联网搜索。'
+    : '当前消息超出输入预算，请缩短消息或降低图片尺寸后重试。');
 
   const outgoing = all();
   const sentIds = new Set(outgoing.map((message) => message.id));

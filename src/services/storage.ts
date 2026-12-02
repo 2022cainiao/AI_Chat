@@ -6,7 +6,8 @@ import type { BackupImportItem } from '../lib/backup-format';
 import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDeletion } from '../lib/history-delete';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
-import { restoreProviderState } from '../lib/providers';
+import { readExaUsage, reserveExaSearch } from '../lib/exa-usage';
+import { restoreProviderState, withoutApiKeys } from '../lib/providers';
 import { createId } from '../types';
 import type { ChatHistory, Conversation, ProviderState } from '../types';
 import { removeBackupImages, removeImage } from './images';
@@ -18,16 +19,6 @@ const SECURE_PROVIDERS_KEY = 'ai-chat.providers.secure.v2';
 
 export function secureStorageAvailable(): Promise<boolean> {
   return SecureStore.isAvailableAsync();
-}
-
-function withoutApiKeys(state: ProviderState): ProviderState {
-  return {
-    ...state,
-    profiles: {
-      openai: { ...state.profiles.openai, apiKey: '' },
-      deepseek: { ...state.profiles.deepseek, apiKey: '' },
-    },
-  };
 }
 
 function mergeMissingApiKeys(target: ProviderState, legacy: ProviderState): ProviderState {
@@ -63,6 +54,7 @@ export async function loadSettings(): Promise<ProviderState> {
     const metadata = await AsyncStorage.getItem(PROVIDERS_KEY);
     const legacySettings = await AsyncStorage.getItem(SETTINGS_KEY);
     const state = restoreProviderState(metadata ? JSON.parse(metadata) : null);
+    state.exa = { ...state.exa, apiKey: '', enabled: false };
     if (metadata || legacySettings) {
       if (legacySettings) mergeMissingApiKeys(state, restoreProviderState(JSON.parse(legacySettings)));
       await SecureStore.setItemAsync(SECURE_PROVIDERS_KEY, JSON.stringify(state), {
@@ -94,6 +86,15 @@ export async function saveSettings(state: ProviderState): Promise<void> {
 }
 
 const enqueueWrite = createHistoryWriteQueue();
+const enqueueExaUsage = createHistoryWriteQueue();
+
+export function loadExaUsage() {
+  return enqueueExaUsage(() => readExaUsage(AsyncStorage));
+}
+
+export function recordExaSearch(limit: number, signal: AbortSignal) {
+  return enqueueExaUsage(() => reserveExaSearch(AsyncStorage, limit, signal));
+}
 
 export function loadHistory(): Promise<ChatHistory> {
   return enqueueWrite(async () => {

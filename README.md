@@ -79,6 +79,14 @@ OpenAI 默认地址为 `https://api.openai.com/v1`，DeepSeek 默认地址为 `h
 
 搜索使用当前服务商的 API Key 和聊天上下文，可能增加 API 用量。请求失败后可选择「联网重试」或「普通重试」。
 
+### 使用 Exa Lite 独立搜索
+
+在「API 配置 → 独立联网搜索 · Exa Lite」打开开关，填入 Exa API Key，点「保存 Exa 设置」。联网消息会向 Exa 发送当前文字问题，最多查一次并取回 5 条网页摘录。App 会把摘录作为资料交给当前聊天模型，网页链接可在回复下方展开。中转站只支持普通聊天也可以使用。关闭 Exa 后，支持原生搜索的服务商仍可通过「联网搜索」查询。Exa Lite 使用缓存里的网页摘录，报道、票价和公告仍应打开原文核对。[Exa 搜索文档](https://exa.ai/docs/search/quickstart)
+
+App 默认每月最多登记 2,000 次 Exa 请求，可以把上限调低。按 UTC 月份和本机安装计数，接近上限会提示，达到上限或无法保存计数时停止 Exa 请求。请求先计数再发送，超时、取消和返回错误也可能占用本机次数。更换或删除 Exa Key 不会清零。同一 Exa 账户在其他设备、浏览器或工具的使用量请在 Exa 账单查看。Exa 免费额度和模型 API 费用分别计算。[Exa 定价](https://exa.ai/pricing/) · [Exa 控制台](https://dashboard.exa.ai/)
+
+Exa Key 与聊天模型 Key 分开配置，手机端存入系统安全存储，保存后可更换或删除。在 Web 预览中刷新后需重新输入。独立搜索只发送当前文字问题，会过滤可识别的密钥，不发送对话历史和图片。附图提问请写明要搜的内容，图片仍按模型的图片能力发送给聊天模型。
+
 ## 提问场景
 
 在新对话可直接选择游戏攻略或代码知识。点「全部提问场景」，可在「娱乐」下选择游戏攻略或娱乐攻略，在「知识」下选择代码知识或小知识。已有对话可点输入框下方的「提问场景」。选择后输入框会给出提问示例，保留原有草稿，准备好后再发送。场景只应用于这条消息。
@@ -143,7 +151,7 @@ src/types.ts                   数据类型
 
 ## 当前范围
 
-目前支持 OpenAI、DeepSeek 两个服务商配置，普通聊天使用 OpenAI 兼容的 Chat Completions 协议，联网搜索使用官方或兼容中转站的 Responses API。助手回复使用 Markdown 排版，用户消息按原文显示。代码块和表格支持手机横向滚动。回复中的图片语法显示图片说明文字，HTTP/HTTPS 链接可打开。应用图标采用冰蓝底、蓝紫色与白色双卡片及三个输入圆点，提供安卓自适应图标、主题图标和网页 favicon。实际服务商的文字、图片和流式兼容性需要结合用户的 Key 联调。
+目前支持 OpenAI、DeepSeek 两个服务商配置，普通聊天使用 OpenAI 兼容的 Chat Completions 协议，联网搜索可使用服务商的 Responses API 或独立的 Exa Lite 搜索。助手回复使用 Markdown 排版，用户消息按原文显示。代码块和表格支持手机横向滚动。回复中的图片语法显示图片说明文字，HTTP/HTTPS 链接可打开。应用图标采用冰蓝底、蓝紫色与白色双卡片及三个输入圆点，提供安卓自适应图标、主题图标和网页 favicon。实际服务商的文字、图片和流式兼容性需要结合用户的 Key 联调。
 
 服务商图标位于 `src/components/ProviderIcon.tsx`，保留原始 SVG 和原色。OpenAI Blossom 来自 [OpenAI 官方品牌资源](https://cdn.openai.com/brand/openai-logos.zip)，DeepSeek 图标来自 [DeepSeek 官方仓库](https://github.com/deepseek-ai/awesome-deepseek-integration/blob/main/docs/_logo%20svg/ICON.svg)。各商标及图标归对应权利人所有。
 

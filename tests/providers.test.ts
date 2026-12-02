@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, clearProviderKey, createProviderState, getProviderConfigView, restoreProviderState, withProviderKey } from '../src/lib/providers';
+import { assertImageCompatibility, clearProviderKey, createProviderState, getProviderConfigView, restoreProviderState, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
 
 test('creates independent OpenAI and DeepSeek profiles', () => {
@@ -51,6 +51,17 @@ test('stops a text-only model from sending images', () => {
   settings.supportsImages = false;
   assert.throws(() => assertImageCompatibility(settings, [{ image: { uri: 'file://image.jpg' } }]), /纯文字/);
   assert.doesNotThrow(() => assertImageCompatibility(settings, [{ image: undefined }]));
+});
+
+test('migrates old settings with Exa off and keeps the Exa Key out of settings views and plaintext metadata', () => {
+  const old = restoreProviderState({ version: 2, profiles: createProviderState().profiles });
+  assert.deepEqual(old.exa, { apiKey: '', enabled: false, monthlyLimit: 2000 });
+  const state = restoreProviderState({ ...old, exa: { apiKey: 'exa-secret', enabled: true, monthlyLimit: 800 } });
+  assert.equal(state.exa.apiKey, 'exa-secret');
+  const view = getProviderConfigView(state);
+  assert.deepEqual(view.exa, { hasKey: true, enabled: true, monthlyLimit: 800 });
+  assert.doesNotMatch(JSON.stringify(view), /exa-secret/);
+  assert.deepEqual(withoutApiKeys(state).exa, { apiKey: '', enabled: false, monthlyLimit: 800 });
 });
 
 test('keeps stored keys out of settings drafts and replaces only a supplied nonblank key', () => {

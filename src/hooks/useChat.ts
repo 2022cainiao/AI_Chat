@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
+import { fetch } from 'expo/fetch';
 
 import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
 import { fetchProviderModels, requestCompletion, validateSettings } from '../services/openai';
-import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadHistory, loadSettings, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
+import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
@@ -17,6 +18,9 @@ import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import type { QuestionMode } from '../lib/question-modes';
 import { assertWebSearchAvailable, limitWebSearchInput } from '../lib/web-search';
+import { makeExaQuery, requestExaSearch } from '../lib/exa-search';
+import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
+import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
 import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ProviderId, ProviderState, WebSearch } from '../types';
 
@@ -25,6 +29,8 @@ const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: 
 export function useChat() {
   const [providers, setProviders] = useState(createProviderState);
   const settings = providers.profiles[providers.activeProvider];
+  const exaEnabled = providers.exa.enabled && Boolean(providers.exa.apiKey);
+  const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
   const [conversation, setConversation] = useState<Conversation | undefined>();
   const [ready, setReady] = useState(false);
@@ -66,6 +72,7 @@ export function useChat() {
   useEffect(() => {
     let mounted = true;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    void loadExaUsage().then((usage) => { if (mounted) setExaUsage(usage); }).catch(() => undefined);
     Promise.allSettled([loadSettings(), loadHistory(), secureStorageAvailable()]).then(async ([config, saved, secureStorage]) => {
       if (!mounted) {
         return;
@@ -211,6 +218,24 @@ export function useChat() {
     return persistProviders((previous) => clearProviderKey(previous, provider));
   }
 
+  function saveExaSettings(enabled: boolean, monthlyLimit: number, replacement: string) {
+    return persistProviders((previous) => {
+      if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数。`);
+      const apiKey = replacement.trim() || previous.exa.apiKey;
+      if (!apiKey && enabled) throw new Error('请先填写 Exa API Key。');
+      if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
+      return { ...previous, exa: { apiKey, enabled, monthlyLimit } };
+    });
+  }
+
+  function deleteExaKey() {
+    return persistProviders((previous) => ({ ...previous, exa: { ...previous.exa, apiKey: '', enabled: false } }));
+  }
+
+  function configuredKeys() {
+    return [providers.exa.apiKey, ...Object.values(providers.profiles).map((profile) => profile.apiKey)];
+  }
+
   function testProviderConnection(config: ProviderConfig, replacement: string, signal: AbortSignal) {
     return requestCompletion({
       settings: providerWithKey(config, replacement),
@@ -236,6 +261,7 @@ export function useChat() {
     existingMemory: ConversationMemory | undefined,
     preparedContext: PreparedContext,
     webSearch: boolean,
+    exaQuery?: string,
   ) {
     const controller = new AbortController();
     request.current = controller;
@@ -257,6 +283,17 @@ export function useChat() {
       : current);
     let content = '';
     try {
+      let exaEvidence: string | undefined;
+      if (exaQuery !== undefined) {
+        const usage = await recordExaSearch(providers.exa.monthlyLimit, controller.signal);
+        setExaUsage(usage);
+        const result = await requestExaSearch(fetch, {
+          query: exaQuery, apiKey: providers.exa.apiKey, apiKeys: configuredKeys(), signal: controller.signal,
+        });
+        exaEvidence = result.evidence;
+        searchResult = { status: 'searched', citations: result.citations };
+        updateReply({ webSearch: searchResult });
+      }
       let memory = existingMemory;
       if (settings.autoMemory) {
         try {
@@ -274,13 +311,14 @@ export function useChat() {
         messages,
         memory,
         preparedContext: memory === existingMemory ? preparedContext : undefined,
+        exaEvidence,
         signal: controller.signal,
         onContext: (context) => updateReply({ context }),
         onDelta(text) {
           content += text;
           updateReply({ content });
         },
-        onWebSearch: webSearch ? (result) => {
+        onWebSearch: webSearch && exaQuery === undefined ? (result) => {
           content = result.content;
           searchResult = result.webSearch;
           updateReply(result);
@@ -303,6 +341,17 @@ export function useChat() {
     }
   }
 
+  function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, webSearch: boolean) {
+    const useExa = webSearch && exaEnabled;
+    const nativeSearch = webSearch && !useExa;
+    if (useExa && exaUsage) assertExaBudget(exaUsageCount(exaUsage), providers.exa.monthlyLimit);
+    const exaQuery = useExa ? makeExaQuery(messages.at(-1)?.content ?? '', configuredKeys()) : undefined;
+    const context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory);
+    assertImageCompatibility(settings, context.messages);
+    if (nativeSearch) assertWebSearchAvailable(settings, context.messages);
+    return { context, exaQuery };
+  }
+
   function send(content: string, image?: ImageAttachment, webSearch = false, questionMode?: QuestionMode): boolean {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，发送已暂停以保护旧记录。');
@@ -317,12 +366,10 @@ export function useChat() {
       id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode,
     };
     const messages = [...(current?.messages ?? []), message];
-    const preparedContext = prepareContext(messages, limitWebSearchInput(settings, webSearch), current?.memory);
-    assertImageCompatibility(settings, preparedContext.messages);
-    if (webSearch) assertWebSearchAvailable(settings, preparedContext.messages);
+    const { context, exaQuery } = prepareReply(messages, current?.memory, webSearch);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
-    void generateReply(conversationId, messages, current?.memory, preparedContext, webSearch);
+    void generateReply(conversationId, messages, current?.memory, context, webSearch, exaQuery);
     return true;
   }
 
@@ -335,10 +382,8 @@ export function useChat() {
     const lastMessage = current?.messages.at(-1);
     if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
       const messages = current.messages.slice(0, -1);
-      const preparedContext = prepareContext(messages, limitWebSearchInput(settings, webSearch), current.memory);
-      assertImageCompatibility(settings, preparedContext.messages);
-      if (webSearch) assertWebSearchAvailable(settings, preparedContext.messages);
-      void generateReply(current.id, messages, current.memory, preparedContext, webSearch);
+      const { context, exaQuery } = prepareReply(messages, current.memory, webSearch);
+      void generateReply(current.id, messages, current.memory, context, webSearch, exaQuery);
     }
   }
 
@@ -458,7 +503,7 @@ export function useChat() {
   }
 
   function exportBackup(ids: readonly string[]) {
-    const apiKeys = Object.values(providers.profiles).map((profile) => profile.apiKey);
+    const apiKeys = configuredKeys();
     return runBackupOperation(() => exportChatBackup(selectBackupConversations(latestHistory.current, ids), apiKeys));
   }
 
@@ -487,6 +532,7 @@ export function useChat() {
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
+    exaEnabled, exaUsage, saveExaSettings, deleteExaKey,
     conversation,
     configured: Boolean(settings.apiKey && settings.model),
     saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateProvider,

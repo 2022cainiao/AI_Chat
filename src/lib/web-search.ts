@@ -107,7 +107,7 @@ export function buildWebSearchBody(
   };
 }
 
-function sourceUrl(value: unknown): URL | undefined {
+export function sourceUrl(value: unknown): URL | undefined {
   if (typeof value !== 'string' || value.length > 4096 || !/^https?:\/\//i.test(value)) return undefined;
   try {
     const url = new URL(value);
@@ -118,7 +118,7 @@ function sourceUrl(value: unknown): URL | undefined {
   return undefined;
 }
 
-function containsCredential(url: string, apiKeys: readonly string[]): boolean {
+export function containsCredential(url: string, apiKeys: readonly string[]): boolean {
   let decoded = url;
   try {
     decoded = decodeURIComponent(url);

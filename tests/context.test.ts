@@ -45,3 +45,14 @@ test('rejects a current message that exceeds its input allowance instead of trim
   const current = message('latest', 'user', 'important '.repeat(3000));
   assert.throws(() => prepareContext([current], settings), /超过此模型的输入预算/);
 });
+
+test('includes web evidence in the budget without trimming the current question', () => {
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 2000 };
+  const current = message('latest', 'user', '最新补丁改了什么？');
+  const evidence = '官方公告 ' + 'patch '.repeat(100);
+  const plain = prepareContext([current], settings);
+  const withEvidence = prepareContext([current], settings, undefined, evidence);
+  assert.deepEqual(withEvidence.messages, [current]);
+  assert.ok(withEvidence.summary.estimatedTokens > plain.summary.estimatedTokens);
+  assert.throws(() => prepareContext([current], settings, undefined, 'patch '.repeat(2000)), /网页资料超出输入预算/);
+});

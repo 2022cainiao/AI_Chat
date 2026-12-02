@@ -18,6 +18,7 @@ export type ProviderState = {
   version: 2;
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderSettings>;
+  exa: { apiKey: string; enabled: boolean; monthlyLimit: number };
 };
 
 export type ImageAttachment = {

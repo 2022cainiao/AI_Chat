@@ -25,6 +25,7 @@ type Props = {
   model: string;
   provider: ProviderId;
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
+  exa?: { used: number | null; limit: number };
   busy: boolean;
   error: string;
   onSettings: () => void;
@@ -71,7 +72,7 @@ function webSearchLabel(message: ChatMessage): string {
 }
 
 export function ChatScreen(props: Props) {
-  const { conversation, configured, model, busy, error, settings } = props;
+  const { conversation, configured, model, busy, error, settings, exa } = props;
   const [text, setText] = useState('');
   const [image, setImage] = useState<ImageAttachment>();
   const [picking, setPicking] = useState(false);
@@ -83,9 +84,13 @@ export function ChatScreen(props: Props) {
   const [modePickerOpen, setModePickerOpen] = useState(false);
   const [searchOverride, setSearchOverride] = useState<boolean>();
   const [searchHelp, setSearchHelp] = useState(false);
+  const [actionError, setActionError] = useState('');
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
-  const searchAvailable = configured && Boolean(getWebSearchEndpoint(settings));
+  const usingExa = exa !== undefined;
+  const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
   const webSearch = searchAvailable && (searchOverride ?? selectedMode?.useSearch ?? false);
+  const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
+  const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
   const { width } = useWindowDimensions();
   const imageWidth = Math.min(300, width - 116);
@@ -99,7 +104,8 @@ export function ChatScreen(props: Props) {
   useEffect(() => {
     setSearchOverride(undefined);
     setSearchHelp(false);
-  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch]);
+    setActionError('');
+  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, usingExa]);
 
   useEffect(() => {
     if (busy || (!text.trim() && !image)) {
@@ -112,7 +118,7 @@ export function ChatScreen(props: Props) {
           id: 'draft', role: 'user', content: text.trim(), image, status: 'complete',
         };
         setContextPreview(contextNotice(
-          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, webSearch), conversation?.memory).summary,
+          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, webSearch && !usingExa), conversation?.memory).summary,
           '下次',
         ));
       } catch (cause) {
@@ -120,7 +126,7 @@ export function ChatScreen(props: Props) {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, webSearch]);
+  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, webSearch, usingExa]);
 
   useEffect(() => () => {
     if (draftImage.current) {
@@ -165,6 +171,7 @@ export function ChatScreen(props: Props) {
   }
 
   function send() {
+    setActionError('');
     if (!configured) {
       props.onSettings();
       return;
@@ -179,15 +186,16 @@ export function ChatScreen(props: Props) {
         followOutput.current = true;
       }
     } catch (cause) {
-      Alert.alert('无法发送消息', cause instanceof Error ? cause.message : '请先完成 API 配置。');
+      setActionError(cause instanceof Error ? cause.message : '无法发送消息，请检查 API 配置。');
     }
   }
 
   function retry(withSearch = false) {
+    setActionError('');
     try {
       props.onRetry(withSearch);
     } catch (cause) {
-      Alert.alert('检查 API 配置', cause instanceof Error ? cause.message : '请先完成 API 配置。');
+      setActionError(cause instanceof Error ? cause.message : '无法重试，请检查 API 配置。');
     }
   }
 
@@ -212,9 +220,12 @@ export function ChatScreen(props: Props) {
         </View>
       </View>
 
-      {error ? (
-        <Pressable style={styles.errorBanner} onPress={props.onDismissError}>
-          <Text style={styles.errorText}>{error}</Text>
+      {actionError || error ? (
+        <Pressable accessibilityRole="button" accessibilityHint="点按关闭提示" style={styles.errorBanner} onPress={() => {
+          if (actionError) setActionError('');
+          else props.onDismissError();
+        }}>
+          <Text accessibilityLiveRegion="polite" style={styles.errorText}>{actionError || error}</Text>
           <Ionicons name="close" size={18} color={colors.danger} />
         </Pressable>
       ) : null}
@@ -288,7 +299,7 @@ export function ChatScreen(props: Props) {
                     ? <MessageMarkdown content={item.content} citations={item.webSearch?.citations} />
                     : <Text selectable style={styles.messageText}>{item.content}</Text>
                 ) : null}
-                {item.status === 'streaming' && !item.content && !item.webSearch ? (
+                {item.status === 'streaming' && !item.content && item.webSearch?.status !== 'pending' ? (
                   <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
                 ) : null}
                 {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
@@ -328,6 +339,7 @@ export function ChatScreen(props: Props) {
                 style={[styles.textInput, { height: inputHeight }]} value={text} multiline disableFullscreenUI
                 onChangeText={(value) => {
                   setText(value);
+                  setActionError('');
                   if (!value) {
                     setInputHeight(46);
                   }
@@ -361,6 +373,7 @@ export function ChatScreen(props: Props) {
               accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: webSearch, disabled: busy }}
               style={[styles.searchToggle, webSearch && styles.searchActive]} disabled={busy}
               onPress={() => {
+                setActionError('');
                 if (searchAvailable) setSearchOverride(!webSearch);
                 else setSearchHelp((visible) => !visible);
               }}
@@ -370,8 +383,10 @@ export function ChatScreen(props: Props) {
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
               {searchHelp && !searchAvailable
-                ? (configured ? webSearchSetupHint(settings) : '配置支持联网搜索的模型后即可使用。')
-                : webSearch ? '仅本条开启，可能增加 API 用量。'
+                ? (configured ? `${webSearchSetupHint(settings)} 也可在设置中启用 Exa。` : '请先配置聊天模型和 API Key。')
+                : webSearch && exaRemaining === 0 ? '本月 Exa 搜索已达本机上限。关闭联网可继续聊天。'
+                  : webSearch && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
+                    : webSearch ? (usingExa ? '本条使用 Exa Lite，会消耗搜索额度。' : '仅本条开启，可能增加 API 用量。')
                   : selectedMode?.useSearch ? '本条未开启联网搜索，时效信息无法实时核实。'
                     : 'AI 可能会出错，请核实重要信息。'}
             </Text>
