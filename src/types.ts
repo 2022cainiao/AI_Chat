@@ -1,0 +1,98 @@
+export type ProviderId = 'openai' | 'deepseek';
+
+export type ProviderSettings = {
+  provider: ProviderId;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  supportsImages: boolean;
+  autoMemory: boolean;
+  inputBudgetTokens: number;
+  outputBudgetTokens: number;
+};
+
+export type ProviderState = {
+  version: 2;
+  activeProvider: ProviderId;
+  profiles: Record<ProviderId, ProviderSettings>;
+};
+
+export type ImageAttachment = {
+  id: string;
+  uri: string;
+  width: number;
+  height: number;
+  mimeType: 'image/jpeg';
+};
+
+export type ChatMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  image?: ImageAttachment;
+  status: 'complete' | 'streaming' | 'error' | 'cancelled';
+  error?: string;
+  provider?: ProviderId;
+  model?: string;
+  context?: ContextSummary;
+};
+
+export type ContextSummary = {
+  sentMessages: number;
+  omittedMessages: number;
+  sentImages: number;
+  omittedImages: number;
+  estimatedTokens: number;
+  memoryFacts: number;
+  retrievedMessages: number;
+};
+
+export type MemoryFact = {
+  id: string;
+  kind: 'goal' | 'preference' | 'decision' | 'fact' | 'todo' | 'image';
+  text: string;
+  sourceIds: string[];
+  quote: string;
+};
+
+export type ConversationMemory = {
+  facts: MemoryFact[];
+  summarizedThrough: string | null;
+  updatedAt: number;
+};
+
+export type Conversation = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: ChatMessage[];
+  memory?: ConversationMemory;
+};
+
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messageCount: number;
+};
+
+export type ChatHistory = {
+  version: 2;
+  activeId: string | null;
+  conversations: ConversationSummary[];
+};
+
+export const DEFAULT_SETTINGS: ProviderSettings = {
+  provider: 'openai',
+  apiKey: '',
+  baseUrl: 'https://api.openai.com/v1',
+  model: '',
+  supportsImages: true,
+  autoMemory: false,
+  inputBudgetTokens: 12000,
+  outputBudgetTokens: 1000,
+};
+
+export function createId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}

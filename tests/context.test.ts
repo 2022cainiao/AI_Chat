@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { prepareContext } from '../src/lib/context';
+import { createProviderState } from '../src/lib/providers';
+import type { ChatMessage } from '../src/types';
+
+function message(id: string, role: ChatMessage['role'], content: string): ChatMessage {
+  return { id, role, content, status: 'complete' };
+}
+
+test('keeps the current question intact and preserves complete recent turns', () => {
+  const messages: ChatMessage[] = [];
+  for (let turn = 0; turn < 20; turn += 1) {
+    messages.push(message(`user-${turn}`, 'user', `Question ${turn} asks about a topic.`));
+    messages.push(message(`assistant-${turn}`, 'assistant', `Answer ${turn} explains the topic.`));
+  }
+  messages.push(message('current', 'user', 'Please compare the latest two answers.'));
+
+  const context = prepareContext(messages, createProviderState().profiles.openai);
+  const outgoingIds = context.messages.map((item) => item.id);
+  assert.equal(outgoingIds.at(-1), 'current');
+  assert.ok(outgoingIds.includes('user-19'));
+  assert.ok(outgoingIds.includes('assistant-19'));
+  assert.equal(context.messages.find((item) => item.id === 'current')?.content, 'Please compare the latest two answers.');
+});
+
+test('bounds a large active transcript to the configured input budget', () => {
+  const messages: ChatMessage[] = [];
+  for (let index = 0; index < 1000; index += 1) {
+    messages.push(message(`turn-${index}-user`, 'user', `Record ${index} includes a repeated but useful description of a long running project.`));
+    messages.push(message(`turn-${index}-assistant`, 'assistant', `Response ${index} gives additional detail about the same project and its current decisions.`));
+  }
+  messages.push(message('latest', 'user', 'Summarize the recent decision.'));
+
+  const context = prepareContext(messages, createProviderState().profiles.openai);
+  assert.ok(context.summary.estimatedTokens <= 10200);
+  assert.ok(context.summary.omittedMessages > 0);
+  assert.equal(context.messages.at(-1)?.id, 'latest');
+});
+
+test('rejects a current message that exceeds its input allowance instead of trimming it', () => {
+  const settings = createProviderState().profiles.openai;
+  settings.inputBudgetTokens = 2000;
+  const current = message('latest', 'user', 'important '.repeat(3000));
+  assert.throws(() => prepareContext([current], settings), /超过此模型的输入预算/);
+});

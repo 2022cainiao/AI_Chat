@@ -1,0 +1,54 @@
+name: Mobile app checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Automated checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Check Expo dependency versions
+        run: npx expo install --check
+
+      - name: Check TypeScript
+        run: npm run typecheck
+
+      - name: Run unit and capacity tests
+        run: npm test
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
+
+      - name: Export Android bundle
+        run: npx expo export --platform android --output-dir $RUNNER_TEMP/export-android
+
+      - name: Export iOS bundle
+        run: npx expo export --platform ios --output-dir $RUNNER_TEMP/export-ios
+
+      - name: Export web bundle
+        run: npx expo export --platform web --output-dir $RUNNER_TEMP/export-web

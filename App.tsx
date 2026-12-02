@@ -1,0 +1,81 @@
+import { Inter_400Regular } from '@expo-google-fonts/inter/400Regular';
+import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
+import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
+import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
+import { useFonts } from 'expo-font';
+import { StatusBar } from 'expo-status-bar';
+import { useState } from 'react';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { ChatScreen } from './src/components/ChatScreen';
+import { HistoryModal } from './src/components/HistoryModal';
+import { SettingsModal } from './src/components/SettingsModal';
+import { ProviderPicker } from './src/components/ProviderPicker';
+import { useChat } from './src/hooks/useChat';
+import { colors } from './src/theme';
+
+export default function App() {
+  const chat = useChat();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [fontsLoaded, fontError] = useFonts({
+    Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
+  });
+
+  if (!chat.ready || (!fontsLoaded && !fontError)) {
+    return <View style={styles.loading}><ActivityIndicator size="large" color={colors.primary} /></View>;
+  }
+
+  return (
+    <SafeAreaProvider>
+      <StatusBar style="dark" />
+      <ChatScreen
+        key={chat.history.activeId ?? 'new-conversation'}
+        conversation={chat.conversation}
+        configured={chat.configured}
+        model={chat.settings.model}
+        provider={chat.settings.provider}
+        settings={chat.settings}
+        busy={chat.busy}
+        error={chat.error}
+        onSettings={() => setSettingsOpen(true)}
+        onModels={() => setModelsOpen(true)}
+        onHistory={() => setHistoryOpen(true)}
+        onDismissError={chat.dismissError}
+        onSend={chat.send}
+        onStop={chat.stop}
+        onRetry={chat.retry}
+      />
+      <SettingsModal
+        visible={settingsOpen}
+        providers={chat.providers}
+        busy={chat.busy}
+        secureStorageReady={chat.secureStorageReady}
+        onSave={chat.saveProvider}
+        onClose={() => setSettingsOpen(false)}
+      />
+      <ProviderPicker
+        visible={modelsOpen}
+        providers={chat.providers}
+        busy={chat.busy}
+        onActivate={chat.activateProvider}
+        onClose={() => setModelsOpen(false)}
+        onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}
+      />
+      <HistoryModal
+        visible={historyOpen}
+        busy={chat.busy}
+        history={chat.history}
+        onSelect={chat.selectConversation}
+        onDelete={chat.deleteConversation}
+        onClose={() => setHistoryOpen(false)}
+      />
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  loading: { flex: 1, backgroundColor: colors.background, alignItems: 'center', justifyContent: 'center' },
+});

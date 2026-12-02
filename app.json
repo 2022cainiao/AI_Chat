@@ -1,0 +1,42 @@
+{
+  "expo": {
+    "name": "AI Chat",
+    "slug": "ai-chat",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "scheme": "aichat",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.cainiao.aichat",
+      "deploymentTarget": "15.1"
+    },
+    "android": {
+      "package": "com.cainiao.aichat",
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "允许 AI Chat 选择你要发送给 AI 的图片。",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ],
+      "expo-font"
+    ]
+  }
+}
