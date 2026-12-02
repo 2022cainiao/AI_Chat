@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, createProviderState, restoreProviderState } from '../src/lib/providers';
+import { assertImageCompatibility, clearProviderKey, createProviderState, getProviderConfigView, restoreProviderState, withProviderKey } from '../src/lib/providers';
+import { redactSecrets } from '../src/lib/redact-secrets';
 
 test('creates independent OpenAI and DeepSeek profiles', () => {
   const state = createProviderState();
@@ -34,4 +35,27 @@ test('stops a text-only model from sending images', () => {
   settings.supportsImages = false;
   assert.throws(() => assertImageCompatibility(settings, [{ image: { uri: 'file://image.jpg' } }]), /纯文字/);
   assert.doesNotThrow(() => assertImageCompatibility(settings, [{ image: undefined }]));
+});
+
+test('keeps stored keys out of settings drafts and replaces only a supplied nonblank key', () => {
+  const state = createProviderState();
+  state.profiles.openai.apiKey = 'openai-secret';
+  const view = getProviderConfigView(state);
+  assert.deepEqual(view.hasKey, { openai: true, deepseek: false });
+  assert.doesNotMatch(JSON.stringify(view), /openai-secret|apiKey/);
+  assert.equal(withProviderKey(view.profiles.openai, state.profiles.openai.apiKey, '   ').apiKey, 'openai-secret');
+  assert.equal(withProviderKey(view.profiles.openai, state.profiles.openai.apiKey, '  replacement  ').apiKey, 'replacement');
+});
+
+test('deleting a key preserves the endpoint, model, active provider and the other provider key', () => {
+  const state = createProviderState();
+  state.profiles.openai.apiKey = 'openai-secret';
+  state.profiles.deepseek.apiKey = 'deepseek-secret';
+  state.profiles.deepseek.model = 'deepseek-chat';
+  const next = clearProviderKey(state, 'deepseek');
+  assert.deepEqual(next.profiles.deepseek, { ...state.profiles.deepseek, apiKey: '' });
+  assert.equal(next.activeProvider, state.activeProvider);
+  assert.equal(next.profiles.openai.apiKey, 'openai-secret');
+  assert.equal(state.profiles.deepseek.apiKey, 'deepseek-secret');
+  assert.equal(redactSecrets('Provider returned deepseek-secret', ['deepseek-secret']), 'Provider returned [已隐藏]');
 });

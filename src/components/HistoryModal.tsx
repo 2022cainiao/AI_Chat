@@ -14,16 +14,25 @@ type Props = {
   busy: boolean;
   history: ChatHistory;
   onSelect: (id: string | null) => void;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (ids: readonly string[]) => Promise<{ cleanupPending: boolean }>;
   onSearchMessages: (query: string, signal: AbortSignal) => Promise<{ ids: Set<string>; unreadable: number }>;
   onRename: (id: string, title: string) => Promise<void>;
-  onExport: () => Promise<void>;
+  onExport: (ids: readonly string[]) => Promise<void>;
   onImport: () => Promise<BackupImportResult | null>;
   onClose: () => void;
 };
 
+type Selection = { mode: 'export' | 'delete'; ids: ReadonlySet<string> };
+
 export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSearchMessages, onRename, onExport, onImport, onClose }: Props) {
   const [backupTask, setBackupTask] = useState<'export' | 'import' | null>(null);
+  const backupInProgress = useRef(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState<readonly string[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const [deleteNotice, setDeleteNotice] = useState('');
+  const deletionInProgress = useRef(false);
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [messageResults, setMessageResults] = useState<{ ids: Set<string>; unreadable: number } | null>(null);
@@ -35,11 +44,14 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   const [renameError, setRenameError] = useState('');
   const [savingTitle, setSavingTitle] = useState(false);
   const titleSaveInProgress = useRef(false);
-  const pending = busy || backupTask !== null || savingTitle;
+  const pending = busy || backupTask !== null || savingTitle || deleting;
   const needle = normalizeHistoryQuery(query);
   const rows = useMemo(() => history.conversations
     .filter((item) => !needle || normalizeHistoryQuery(item.title).includes(needle) || messageResults?.ids.has(item.id))
     .sort((left, right) => right.updatedAt - left.updatedAt), [history.conversations, needle, messageResults]);
+  const hiddenDeleteSelection = selection?.mode === 'delete' && needle
+    ? selection.ids.size - rows.filter(({ id }) => selection.ids.has(id)).length
+    : 0;
 
   useEffect(() => () => searchRequest.current?.abort(), []);
 
@@ -97,14 +109,25 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   }
 
   function close() {
-    if (backupTask !== null || titleSaveInProgress.current) return;
+    if (backupInProgress.current || titleSaveInProgress.current || deletionInProgress.current) return;
     Keyboard.dismiss();
     if (editing) {
       setEditing(null);
       return;
     }
+    if (deleteConfirmation) {
+      setDeleteConfirmation(null);
+      return;
+    }
+    if (selection) {
+      setSelection(null);
+      changeQuery('');
+      setSearchFocused(false);
+      return;
+    }
     changeQuery('');
     setSearchFocused(false);
+    setDeleteNotice('');
     onClose();
   }
 
@@ -114,17 +137,36 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   }
 
   async function exportBackup() {
+    if (pending || backupInProgress.current || selection?.mode !== 'export' || !selection.ids.size) return;
+    backupInProgress.current = true;
+    Keyboard.dismiss();
+    changeQuery(query);
     setBackupTask('export');
     try {
-      await onExport();
+      await onExport([...selection.ids]);
+      setSelection(null);
+      changeQuery('');
     } catch (error) {
       Alert.alert('备份失败', error instanceof Error ? error.message : '请检查手机存储空间后重试。');
     } finally {
+      backupInProgress.current = false;
       setBackupTask(null);
     }
   }
 
+  function toggleSelection(id: string) {
+    setSelection((current) => {
+      if (current === null) return null;
+      const ids = new Set(current.ids);
+      if (ids.has(id)) ids.delete(id);
+      else ids.add(id);
+      return { ...current, ids };
+    });
+  }
+
   async function importBackup() {
+    if (pending || backupInProgress.current) return;
+    backupInProgress.current = true;
     changeQuery(query);
     setBackupTask('import');
     try {
@@ -141,34 +183,55 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
     } catch (error) {
       Alert.alert('恢复失败', error instanceof Error ? error.message : '请确认备份文件有效后重试。');
     } finally {
+      backupInProgress.current = false;
       setBackupTask(null);
     }
   }
 
-  function confirmDelete(id: string) {
-    Alert.alert('删除对话', '这段对话及其未被其他会话使用的本地图片将被删除。', [
-      { text: '取消', style: 'cancel' },
-      {
-        text: '删除', style: 'destructive',
-        onPress: () => {
-          onDelete(id).catch(() => Alert.alert('删除失败', '请检查手机存储空间后重试。'));
-        },
-      },
-    ]);
+  function confirmDelete(ids: readonly string[]) {
+    Keyboard.dismiss();
+    searchRequest.current?.abort();
+    setSearchFocused(false);
+    setDeleteNotice('');
+    setDeleteError('');
+    setDeleteConfirmation(ids);
   }
+
+  async function deleteSelected() {
+    if (!deleteConfirmation?.length || pending || deletionInProgress.current) return;
+    deletionInProgress.current = true;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      const { cleanupPending } = await onDelete(deleteConfirmation);
+      setDeleteNotice(cleanupPending ? '对话已从历史移除，部分本地文件仍待清理。' : `已删除 ${deleteConfirmation.length} 段对话。`);
+      setDeleteConfirmation(null);
+      setSelection(null);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : '删除失败，请检查手机存储后重试。');
+    } finally {
+      deletionInProgress.current = false;
+      setDeleting(false);
+    }
+  }
+
+  const pageTitle = editing ? '重命名对话'
+    : deleteConfirmation ? '确认删除'
+      : selection?.mode === 'delete' ? '选择要删除的对话'
+        : selection?.mode === 'export' ? '选择要导出的对话' : '历史对话';
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={close}>
       <SafeAreaView style={styles.page}>
         <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <View style={styles.header}>
-            <Text style={styles.title}>{editing ? '重命名对话' : '历史对话'}</Text>
-            <Pressable style={styles.iconButton} accessibilityLabel={editing ? '取消重命名' : '关闭历史对话'} onPress={close} disabled={backupTask !== null || savingTitle} hitSlop={6}>
+            <Text accessibilityRole="header" style={styles.title}>{pageTitle}</Text>
+            <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel={editing || deleteConfirmation || selection ? '取消' : '关闭历史对话'} onPress={close} disabled={backupTask !== null || savingTitle || deleting} hitSlop={6}>
               <Ionicons name="close" size={24} color={colors.text} />
             </Pressable>
           </View>
           {editing ? (
-            <View style={styles.renameForm}>
+            <View style={styles.actionForm}>
               <Text style={styles.name}>对话标题</Text>
               <TextInput
                 autoFocus selectTextOnFocus value={title} onChangeText={setTitle} editable={!savingTitle}
@@ -186,6 +249,22 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                   disabled={pending || !title.trim() || title.trim().length > MAX_CONVERSATION_TITLE_LENGTH}
                 >
                   {savingTitle ? <ActivityIndicator size="small" color={colors.primary} /> : <Text style={styles.backupActionText}>保存标题</Text>}
+                </Pressable>
+              </View>
+            </View>
+          ) : deleteConfirmation ? (
+            <View style={styles.actionForm} accessibilityViewIsModal>
+              <Text style={styles.name} accessibilityLiveRegion="polite">
+                将永久删除 {deleteConfirmation.length} 段对话及其记忆。仍被其他对话使用的图片会保留。
+              </Text>
+              {deleteError ? <Text accessibilityRole="alert" style={styles.dangerText}>{deleteError}</Text> : null}
+              <View style={styles.backupActions}>
+                <Pressable accessibilityRole="button" style={styles.backupAction} onPress={close} disabled={deleting}>
+                  <Text style={styles.backupActionText}>取消</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={[styles.selectionButton, styles.deleteButton, styles.flex, pending && styles.disabled]} onPress={deleteSelected} disabled={pending}>
+                  {deleting ? <ActivityIndicator size="small" color={colors.onPrimary} /> : null}
+                  <Text style={styles.selectionButtonText}>{deleting ? '正在删除…' : '确认删除'}</Text>
                 </Pressable>
               </View>
             </View>
@@ -216,15 +295,32 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                 </View>
               ) : null}
             </View>
-            {!searchFocused && (!needle || backupTask !== null) ? <>
-              <Pressable style={styles.newChat} onPress={() => select(null)} disabled={pending}>
-                <Ionicons name="add" size={22} color={colors.primary} />
-                <Text style={styles.newChatText}>新建对话</Text>
-              </Pressable>
+            {!selection ? (
+              <View style={styles.historyActions}>
+                {!searchFocused && !needle ? (
+                  <Pressable accessibilityRole="button" style={styles.newChat} onPress={() => select(null)} disabled={pending}>
+                    <Ionicons name="add" size={22} color={colors.primary} />
+                    <Text style={styles.newChatText}>新建对话</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button" style={[styles.batchDelete, (pending || history.conversations.length === 0) && styles.disabled]}
+                  disabled={pending || history.conversations.length === 0} onPress={() => {
+                    Keyboard.dismiss();
+                    setSearchFocused(false);
+                    setSelection({ mode: 'delete', ids: new Set() });
+                  }}
+                >
+                  <Ionicons name="trash-outline" size={19} color={colors.danger} />
+                  <Text style={[styles.backupActionText, styles.dangerText]}>批量删除</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {!selection && !searchFocused && (!needle || backupTask !== null) ? (
               <View style={styles.backupSection}>
                 <View style={styles.backupActions}>
-                  <Pressable style={styles.backupAction} onPress={exportBackup} disabled={pending || Platform.OS === 'web'}>
-                    {backupTask === 'export' ? <ActivityIndicator size="small" color={colors.primary} /> : <Ionicons name="archive-outline" size={19} color={colors.primary} />}
+                  <Pressable style={styles.backupAction} accessibilityRole="button" onPress={() => setSelection({ mode: 'export', ids: new Set() })} disabled={pending || Platform.OS === 'web' || history.conversations.length === 0}>
+                    <Ionicons name="archive-outline" size={19} color={colors.primary} />
                     <Text style={styles.backupActionText}>导出备份</Text>
                   </Pressable>
                   <Pressable style={styles.backupAction} onPress={importBackup} disabled={pending || Platform.OS === 'web'}>
@@ -235,37 +331,75 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                 <Text style={styles.backupHint}>
                   {Platform.OS === 'web'
                     ? '备份和恢复请在手机端使用。'
-                    : 'ZIP 未加密，含聊天、图片和会话记忆。请保存到可信位置。备份上限 100 MB，恢复会跳过同一文件中已恢复的对话。'}
+                    : '备份上限 100 MB，恢复会跳过同一文件中已恢复的对话。'}
                 </Text>
               </View>
-            </> : null}
-            {busy ? <Text style={styles.hint}>回复结束或停止生成后，可以切换和删除对话。</Text> : null}
+            ) : null}
+            {selection ? (
+              <View style={styles.selectionToolbar}>
+                <Pressable accessibilityRole="button" style={styles.searchAction} disabled={pending || searching || rows.length === 0} onPress={() => {
+                  setSelection((current) => current && { ...current, ids: new Set([...current.ids, ...rows.map(({ id }) => id)]) });
+                }}>
+                  <Text style={styles.backupActionText}>{needle ? '全选搜索结果' : '全选所有对话'}</Text>
+                </Pressable>
+                {selection.ids.size > 0 ? (
+                  <Pressable accessibilityRole="button" style={styles.searchAction} disabled={pending} onPress={() => setSelection({ ...selection, ids: new Set() })}>
+                    <Text style={styles.backupActionText}>清空选择</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+            {busy ? <Text style={styles.hint}>{selection?.mode === 'export' ? '回复结束或停止生成后可以导出。' : '回复结束或停止生成后，可以切换和删除对话。'}</Text> : null}
+            {!selection && deleteNotice ? <Text accessibilityLiveRegion="polite" style={styles.hint}>{deleteNotice}</Text> : null}
             <FlatList
               data={rows}
+              extraData={selection}
               keyboardShouldPersistTaps="handled"
               keyExtractor={(item) => item.id}
               contentContainerStyle={styles.list}
               ListEmptyComponent={searching ? undefined : <Text style={styles.empty} accessibilityLiveRegion="polite">
                 {needle ? (messageResults ? '没有匹配的对话。' : '没有匹配的标题。') : '开始聊天后，对话会保存在这里。'}
               </Text>}
-              renderItem={({ item }) => (
-                <View style={[styles.row, history.activeId === item.id && styles.active]}>
-                  <Pressable style={styles.conversation} disabled={pending} onPress={() => select(item.id)}>
-                    <Ionicons name="chatbubble-outline" size={21} color={colors.primary} />
+              renderItem={({ item }) => {
+                const checked = selection?.ids.has(item.id) ?? false;
+                return (
+                <View style={[styles.row, (selection ? checked : history.activeId === item.id) && styles.active]}>
+                  <Pressable
+                    style={styles.conversation} disabled={pending} onPress={() => selection ? toggleSelection(item.id) : select(item.id)}
+                    accessibilityRole={selection ? 'checkbox' : 'button'} accessibilityLabel={selection ? item.title : undefined}
+                    accessibilityState={selection ? { checked, disabled: pending } : undefined}
+                  >
+                    <Ionicons name={selection ? (checked ? 'checkbox-outline' : 'square-outline') : 'chatbubble-outline'} size={21} color={colors.primary} />
                     <View style={styles.info}>
                       <Text style={styles.name} numberOfLines={1}>{item.title}</Text>
                       <Text style={styles.date}>{new Date(item.updatedAt).toLocaleDateString()} · {item.messageCount} 条消息</Text>
                     </View>
                   </Pressable>
-                  <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel={`重命名对话 ${item.title}`} onPress={() => editTitle(item)} disabled={pending}>
-                    <Ionicons name="pencil-outline" size={19} color={colors.muted} />
-                  </Pressable>
-                  <Pressable style={styles.iconButton} accessibilityLabel={`删除对话 ${item.title}`} onPress={() => confirmDelete(item.id)} disabled={pending} hitSlop={6}>
-                    <Ionicons name="trash-outline" size={19} color={colors.muted} />
-                  </Pressable>
+                  {!selection ? <>
+                    <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel={`重命名对话 ${item.title}`} onPress={() => editTitle(item)} disabled={pending}>
+                      <Ionicons name="pencil-outline" size={19} color={colors.muted} />
+                    </Pressable>
+                    <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel={`删除对话 ${item.title}`} onPress={() => confirmDelete([item.id])} disabled={pending} hitSlop={6}>
+                      <Ionicons name="trash-outline" size={19} color={colors.muted} />
+                    </Pressable>
+                  </> : null}
                 </View>
-              )}
+                );
+              }}
             />
+            {selection ? (
+              <View style={styles.selectionFooter}>
+                {selection.mode === 'export' ? <Text style={styles.backupHint}>ZIP 未加密，包含所选对话的文字、图片和会话记忆。</Text> : null}
+                {hiddenDeleteSelection > 0 ? <Text style={styles.backupHint} accessibilityLiveRegion="polite">已选中 {hiddenDeleteSelection} 段不在当前搜索结果中的对话。</Text> : null}
+                <Pressable accessibilityRole="button" style={[styles.selectionButton, selection.mode === 'delete' && styles.deleteButton, (pending || selection.ids.size === 0) && styles.disabled]}
+                  onPress={selection.mode === 'delete' ? () => confirmDelete([...selection.ids]) : exportBackup} disabled={pending || selection.ids.size === 0}>
+                  {backupTask === 'export' ? <ActivityIndicator size="small" color={colors.onPrimary} /> : null}
+                  <Text accessibilityLiveRegion="polite" style={styles.selectionButtonText}>
+                    {backupTask === 'export' ? '正在导出…' : `${selection.mode === 'delete' ? '删除所选' : '导出所选'}（${selection.ids.size}）`}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
           </>}
         </KeyboardAvoidingView>
       </SafeAreaView>
@@ -278,22 +412,31 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   iconButton: { width: 44, height: 44, borderRadius: 14, backgroundColor: colors.background, justifyContent: 'center', alignItems: 'center' },
-  title: { fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
+  title: { flex: 1, fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
   searchSection: { marginHorizontal: 20, marginTop: 12 },
   searchRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: 13 },
   searchInput: { flex: 1, minHeight: 44, fontFamily: fonts.regular, fontSize: 15, color: colors.text },
   searchActions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 12 },
   searchAction: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 4 },
   searchFeedback: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
-  renameForm: { padding: 20, gap: 12 },
+  actionForm: { padding: 20, gap: 12 },
   renameInput: { minHeight: 48, paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: 13, color: colors.text, fontFamily: fonts.regular, fontSize: 16 },
-  newChat: { flexDirection: 'row', gap: 10, alignItems: 'center', backgroundColor: colors.primarySoft, marginHorizontal: 20, marginTop: 12, marginBottom: 20, padding: 14, borderRadius: 16, borderWidth: 1, borderColor: colors.border },
+  historyActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, marginHorizontal: 20, marginVertical: 12 },
+  newChat: { flex: 1, flexDirection: 'row', gap: 8, alignItems: 'center', backgroundColor: colors.primarySoft, minHeight: 48, padding: 10, borderRadius: 13, borderWidth: 1, borderColor: colors.border },
   newChatText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.primary },
-  backupSection: { marginHorizontal: 20, marginTop: -8, marginBottom: 12 },
+  batchDelete: { flexDirection: 'row', gap: 6, alignItems: 'center', minHeight: 48, paddingHorizontal: 10, borderRadius: 13, backgroundColor: colors.dangerSoft },
+  backupSection: { marginHorizontal: 20, marginBottom: 12 },
   backupActions: { flexDirection: 'row', gap: 10 },
   backupAction: { flex: 1, minHeight: 46, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 13 },
   backupActionText: { fontFamily: fonts.medium, fontSize: 13, color: colors.primary },
   backupHint: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, marginTop: 8, marginHorizontal: 2 },
+  selectionToolbar: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, paddingHorizontal: 20, marginVertical: 4 },
+  selectionFooter: { paddingHorizontal: 20, paddingBottom: 12, gap: 8 },
+  selectionButton: { minHeight: 48, borderRadius: 13, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.primary },
+  selectionButtonText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.onPrimary },
+  deleteButton: { backgroundColor: colors.danger },
+  dangerText: { color: colors.danger },
+  disabled: { opacity: 0.5 },
   hint: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, paddingHorizontal: 22, paddingBottom: 12 },
   list: { paddingHorizontal: 20, paddingBottom: 24 },
   row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, borderRadius: 16, marginBottom: 10, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },

@@ -1,3 +1,5 @@
+import type { QuestionMode } from './lib/question-modes';
+
 export type ProviderId = 'openai' | 'deepseek';
 
 export type ProviderSettings = {
@@ -25,6 +27,13 @@ export type ImageAttachment = {
   mimeType: 'image/jpeg';
 };
 
+export type WebCitation = { url: string; title: string; end?: number };
+
+export type WebSearch = {
+  status: 'pending' | 'searched' | 'skipped' | 'failed';
+  citations?: WebCitation[];
+};
+
 export type ChatMessage = {
   id: string;
   role: 'user' | 'assistant';
@@ -35,6 +44,8 @@ export type ChatMessage = {
   provider?: ProviderId;
   model?: string;
   context?: ContextSummary;
+  webSearch?: WebSearch;
+  questionMode?: QuestionMode;
 };
 
 export type ContextSummary = {

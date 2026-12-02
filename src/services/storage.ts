@@ -3,12 +3,13 @@ import * as SecureStore from 'expo-secure-store';
 
 import { recoverPendingBackup, writeRestoredBackup } from '../lib/backup-recovery';
 import type { BackupImportItem } from '../lib/backup-format';
+import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDeletion } from '../lib/history-delete';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
 import { restoreProviderState } from '../lib/providers';
 import { createId } from '../types';
 import type { ChatHistory, Conversation, ProviderState } from '../types';
-import { removeBackupImages } from './images';
+import { removeBackupImages, removeImage } from './images';
 
 const SETTINGS_KEY = 'ai-chat.settings.v1';
 const SECRET_KEY = 'ai-chat.provider.v1';
@@ -99,6 +100,7 @@ export function loadHistory(): Promise<ChatHistory> {
     const history = await readOrMigrateHistory(AsyncStorage);
     await recoverPendingBackup(AsyncStorage, history, removeBackupImages);
     await recoverPendingRename(AsyncStorage, history);
+    await recoverPendingDeletion(AsyncStorage, history).catch(() => undefined);
     return history;
   });
 }
@@ -108,19 +110,10 @@ export async function loadConversation(id: string): Promise<Conversation | null>
   return saved === null ? null : normalizeInterruptedMessages(parseStoredConversation(JSON.parse(saved), id));
 }
 
-export async function findReferencedHistoryImages(
-  history: ChatHistory, candidates: ReadonlySet<string>, activeImages: ReadonlySet<string> = new Set(),
+export function findReferencedHistoryImages(
+  history: ChatHistory, candidates: ReadonlySet<string>, activeImages?: ReadonlySet<string>,
 ): Promise<Set<string>> {
-  const referenced = new Set([...activeImages].filter((uri) => candidates.has(uri)));
-  for (const summary of history.conversations) {
-    if (referenced.size === candidates.size) break;
-    const conversation = await loadConversation(summary.id);
-    if (!conversation) throw new Error('有历史对话记录缺失，已跳过图片清理。');
-    for (const message of conversation.messages) {
-      if (message.image && candidates.has(message.image.uri)) referenced.add(message.image.uri);
-    }
-  }
-  return referenced;
+  return findHistoryImageReferences(history, candidates, loadConversation, activeImages);
 }
 
 export function saveConversation(conversation: Conversation): Promise<void> {
@@ -150,7 +143,6 @@ export function saveRestoredConversations(
   return enqueueWrite(() => writeRestoredBackup(AsyncStorage, history, items, createId(), prepareConversation, removeBackupImages));
 }
 
-export function removeConversation(id: string): Promise<void> {
-  const key = conversationKey(id);
-  return enqueueWrite(() => AsyncStorage.removeItem(key));
+export function deleteStoredConversations(history: ChatHistory, ids: ReadonlySet<string>, active?: Conversation) {
+  return enqueueWrite(() => deleteConversationRecords(AsyncStorage, history, ids, loadConversation, removeImage, active));
 }

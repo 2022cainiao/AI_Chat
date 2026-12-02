@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { strFromU8, strToU8, unzipSync, Zip, ZipDeflate, zipSync } from 'fflate';
 
-import { MAX_BACKUP_BYTES, planBackupImport, readChatBackupArchive, restoreConversationImages, writeChatBackupArchive } from '../src/lib/backup-format';
+import { MAX_BACKUP_BYTES, planBackupImport, readChatBackupArchive, restoreConversationImages, selectBackupConversations, writeChatBackupArchive } from '../src/lib/backup-format';
 import type { ChatHistory, Conversation, ImageAttachment } from '../src/types';
 
 const IMAGE_BASE64 = '/9j/2Q==';
@@ -55,6 +55,30 @@ test('round-trips the mobile export and excludes provider credentials', async ()
   assert.doesNotMatch(archivedConversation, /apiKey|settings-secret|error-secret|file:\/\//);
 });
 
+test('preserves question mode and web citations in backup and removes credentials from citation metadata', async () => {
+  const conversation = sampleConversation();
+  conversation.messages[0].questionMode = 'game';
+  const content = '搜索结果。';
+  const apiKey = 'private-test-key';
+  conversation.messages.push({ id: 'message-2', role: 'assistant', content, status: 'complete', webSearch: {
+    status: 'searched', citations: [
+      { url: 'https://example.org/results', title: `网页 ${apiKey}`, end: content.length },
+      { url: `https://example.org/?key=${apiKey}`, title: '有凭证的链接' },
+    ],
+  } });
+  conversation.messages.push({ id: 'message-3', role: 'user', content: '这个数组怎么排序？', status: 'complete', questionMode: 'code' });
+  const archive = await exportArchive([conversation], [apiKey]);
+  const restored = await readArchive(archive);
+  const { messages } = await restored.conversations[0].read();
+  assert.equal(messages[0].questionMode, 'game');
+  assert.equal(messages[0].content, conversation.messages[0].content);
+  assert.deepEqual(messages[1].webSearch, {
+    status: 'searched', citations: [{ url: 'https://example.org/results', title: '网页 [已隐藏]', end: content.length }],
+  });
+  assert.equal(messages[2].questionMode, 'code');
+  assert.doesNotMatch(strFromU8(unzipSync(archive)[CONVERSATION_PATH]), /private-test-key/);
+});
+
 test('creates separate local image files for conversations sharing one archived attachment', async () => {
   const conversation = sampleConversation();
   const second = { ...conversation, id: 'conversation-2', messages: [...conversation.messages, {
@@ -81,6 +105,28 @@ test('creates separate local image files for conversations sharing one archived 
   assert.equal(conversations[1].messages[0].image?.uri, 'file:///local/image-2.jpg');
   assert.equal(conversations[1].messages[1].status, 'cancelled');
   assert.equal(conversations[1].messages[1].content, '部分回复');
+});
+
+test('exports only selected conversations and does not read unselected attachments', async () => {
+  const first = sampleConversation();
+  const second = { ...sampleConversation(), id: 'conversation-2', title: '仅导出这一段' };
+  second.messages[0].image = { ...second.messages[0].image!, uri: 'file:///selected.jpg' };
+  const records = new Map([[first.id, first], [second.id, second]]);
+  const history: ChatHistory = { version: 2, activeId: first.id, conversations: [first, second].map((record) => ({
+    id: record.id, title: record.title, updatedAt: record.updatedAt, messageCount: record.messages.length,
+  })) };
+  const selected = selectBackupConversations(history, [second.id, second.id]);
+  assert.throws(() => selectBackupConversations(history, []), /先选择/);
+  assert.throws(() => selectBackupConversations(history, [second.id, 'missing']), /已不存在/);
+  const chunks: Uint8Array[] = [];
+  await writeChatBackupArchive(selected.map(({ id }) => records.get(id)!), async (uri) => {
+    assert.equal(uri, 'file:///selected.jpg');
+    return IMAGE_BASE64;
+  }, (bytes) => chunks.push(bytes));
+  const restored = await readArchive(Buffer.concat(chunks));
+  assert.deepEqual(restored.conversations.map(({ id }) => id), [second.id]);
+  assert.equal((await restored.conversations[0].read()).title, second.title);
+  assert.equal(await restored.readImage('attachments/000000.jpg'), IMAGE_BASE64);
 });
 
 test('assigns new IDs for conflicts and skips conversations already restored from the same file', async () => {

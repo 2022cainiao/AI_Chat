@@ -4,7 +4,7 @@ import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
 import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { useFonts } from 'expo-font';
 import { StatusBar } from 'expo-status-bar';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -13,10 +13,12 @@ import { HistoryModal } from './src/components/HistoryModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import { ProviderPicker } from './src/components/ProviderPicker';
 import { useChat } from './src/hooks/useChat';
+import { getProviderConfigView } from './src/lib/providers';
 import { colors } from './src/theme';
 
 export default function App() {
   const chat = useChat();
+  const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
@@ -37,7 +39,7 @@ export default function App() {
         configured={chat.configured}
         model={chat.settings.model}
         provider={chat.settings.provider}
-        settings={chat.settings}
+        settings={providerConfigs.profiles[providerConfigs.activeProvider]}
         busy={chat.busy}
         error={chat.error}
         onSettings={() => setSettingsOpen(true)}
@@ -50,15 +52,18 @@ export default function App() {
       />
       <SettingsModal
         visible={settingsOpen}
-        providers={chat.providers}
+        providers={providerConfigs}
         busy={chat.busy}
         secureStorageReady={chat.secureStorageReady}
         onSave={chat.saveProvider}
+        onDeleteKey={chat.deleteProviderKey}
+        onTestConnection={chat.testProviderConnection}
+        onGetModels={chat.getProviderModels}
         onClose={() => setSettingsOpen(false)}
       />
       <ProviderPicker
         visible={modelsOpen}
-        providers={chat.providers}
+        providers={providerConfigs}
         busy={chat.busy}
         onActivate={chat.activateProvider}
         onClose={() => setModelsOpen(false)}
@@ -69,7 +74,7 @@ export default function App() {
         busy={chat.busy}
         history={chat.history}
         onSelect={chat.selectConversation}
-        onDelete={chat.deleteConversation}
+        onDelete={chat.deleteConversations}
         onSearchMessages={chat.searchHistory}
         onRename={chat.renameConversation}
         onExport={chat.exportBackup}

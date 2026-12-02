@@ -6,28 +6,36 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { fetchProviderModels, requestCompletion, validateSettings } from '../services/openai';
 import type { ModelInfo } from '../lib/openai-protocol';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
-import type { ProviderId, ProviderSettings, ProviderState } from '../types';
+import type { ProviderConfig, ProviderConfigView } from '../lib/providers';
+import type { ProviderId } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
   visible: boolean;
-  providers: ProviderState;
+  providers: ProviderConfigView;
   busy: boolean;
   secureStorageReady: boolean | null;
-  onSave: (settings: ProviderSettings) => Promise<void>;
+  onSave: (config: ProviderConfig, replacement: string) => Promise<void>;
+  onDeleteKey: (provider: ProviderId) => Promise<void>;
+  onTestConnection: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<void>;
+  onGetModels: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<ModelInfo[]>;
   onClose: () => void;
 };
 
-export function SettingsModal({ visible, providers, busy, secureStorageReady, onSave, onClose }: Props) {
+export function SettingsModal({ visible, providers, busy, secureStorageReady, onSave, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
   const [selectedProvider, setSelectedProvider] = useState(providers.activeProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
   const draft = drafts[selectedProvider];
-  const [showKey, setShowKey] = useState(false);
-  const [task, setTask] = useState<'save' | 'test' | 'models' | null>(null);
+  const [replacement, setReplacement] = useState('');
+  const [editingKey, setEditingKey] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [keyFeedback, setKeyFeedback] = useState('');
+  const [task, setTask] = useState<'save' | 'delete-key' | 'test' | 'models' | null>(null);
+  const writing = useRef(false);
+  const wasVisible = useRef(false);
   const [feedback, setFeedback] = useState('');
   const [modelIds, setModelIds] = useState<string[]>([]);
   const [modelDetails, setModelDetails] = useState<Record<string, ModelInfo>>({});
@@ -35,6 +43,8 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   const [search, setSearch] = useState('');
   const activeRequest = useRef<AbortController | null>(null);
   const pending = task !== null || busy;
+  const hasKey = providers.hasKey[selectedProvider];
+  const canSave = !pending && !confirmingDelete && (!editingKey || Boolean(replacement.trim()));
   const filteredModels = modelIds.filter((id) => id.toLowerCase().includes(search.trim().toLowerCase()));
 
   function cancelRequest() {
@@ -44,24 +54,31 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   }
 
   useEffect(() => {
-    if (visible) {
+    if (visible && !wasVisible.current) {
       setDrafts(providers.profiles);
       setSelectedProvider(providers.activeProvider);
       setFeedback('');
-      setShowKey(false);
+      setEditingKey(false);
+      setConfirmingDelete(false);
+      setKeyFeedback('');
+      setReplacement('');
       setModelIds([]);
       setModelDetails({});
       setSelectingModel(false);
       setSearch('');
       setTask(null);
     }
+    wasVisible.current = visible;
+  }, [visible, providers]);
+
+  useEffect(() => {
     return () => {
       activeRequest.current?.abort();
       activeRequest.current = null;
     };
-  }, [visible, providers]);
+  }, [visible]);
 
-  function update(field: keyof ProviderSettings, value: string) {
+  function update(field: 'baseUrl' | 'model', value: string) {
     setDrafts((previous) => ({
       ...previous,
       [selectedProvider]: { ...previous[selectedProvider], [field]: value },
@@ -74,23 +91,59 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   }
 
   function selectProvider(provider: ProviderId) {
+    if (provider === selectedProvider) return;
     cancelRequest();
     setSelectedProvider(provider);
     setModelIds([]);
     setModelDetails({});
     setFeedback('');
     setSearch('');
-    setShowKey(false);
+    setReplacement('');
+    setEditingKey(false);
+    setConfirmingDelete(false);
+    setKeyFeedback('');
   }
 
   async function save() {
+    if (!canSave || writing.current) return;
+    writing.current = true;
     setTask('save');
     try {
-      await onSave(draft);
+      await onSave(draft, replacement);
+      setReplacement('');
+      Keyboard.dismiss();
       onClose();
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : '保存失败，请重试。');
     } finally {
+      writing.current = false;
+      setTask(null);
+    }
+  }
+
+  function updateReplacement(value: string) {
+    setReplacement(value);
+    setKeyFeedback('');
+    setFeedback('');
+    setModelIds([]);
+    setModelDetails({});
+    setSearch('');
+  }
+
+  async function deleteKey() {
+    if (pending || writing.current) return;
+    writing.current = true;
+    setTask('delete-key');
+    try {
+      await onDeleteKey(selectedProvider);
+      updateReplacement('');
+      setEditingKey(false);
+      setConfirmingDelete(false);
+      setKeyFeedback('API Key 已删除。');
+    } catch {
+      setKeyFeedback('删除失败，请重试。');
+    } finally {
+      writing.current = false;
       setTask(null);
     }
   }
@@ -101,13 +154,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
     const controller = new AbortController();
     activeRequest.current = controller;
     try {
-      await requestCompletion({
-        settings: validateSettings(draft),
-        messages: [{ id: 'connection-test', role: 'user', content: '请仅回复 OK。', status: 'complete' }],
-        signal: controller.signal,
-        stream: false,
-        onDelta: () => undefined,
-      });
+      await onTestConnection(draft, replacement, controller.signal);
       if (activeRequest.current === controller) {
         setFeedback('连接成功，文字对话可用。图片能力可以保存后发图验证。');
       }
@@ -129,7 +176,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
     const controller = new AbortController();
     activeRequest.current = controller;
     try {
-      const models = await fetchProviderModels(draft, controller.signal);
+      const models = await onGetModels(draft, replacement, controller.signal);
       if (activeRequest.current !== controller) {
         return;
       }
@@ -188,10 +235,12 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
   }
 
   function close() {
-    if (task === 'save') {
+    if (writing.current) {
       return;
     }
     cancelRequest();
+    setReplacement('');
+    Keyboard.dismiss();
     onClose();
   }
 
@@ -205,7 +254,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
             </Pressable>
           ) : null}
           <Text style={styles.title}>{selectingModel ? '选择模型' : 'API 配置'}</Text>
-          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save'} hitSlop={6}>
+          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'delete-key'} hitSlop={6}>
             <Ionicons name="close" size={24} color={colors.text} />
           </Pressable>
         </View>
@@ -262,7 +311,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
                 >
                   <ProviderIcon provider={provider} size={30} />
                   <Text style={styles.providerName}>{PROVIDER_NAMES[provider]}</Text>
-                  <Text style={styles.providerStatus}>{providers.profiles[provider].apiKey ? '已保存' : '待配置'}</Text>
+                  <Text style={styles.providerStatus}>{providers.hasKey[provider] ? '已保存 Key' : '待配置'}</Text>
                 </Pressable>
               ))}
             </View>
@@ -282,18 +331,49 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
             ) : null}
 
             <Text style={styles.label}>API Key</Text>
-            <View style={styles.keyRow}>
+            {hasKey && !editingKey ? <>
+              <View style={styles.savedKey} accessible accessibilityLabel="API Key 已保存，内容已隐藏">
+                <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
+                <Text style={styles.providerName}>••••••••</Text>
+                <Text style={styles.providerStatus}>已保存</Text>
+              </View>
+              {confirmingDelete ? (
+                <Text style={styles.hint}>删除后需重新输入 Key 才能使用此服务商。</Text>
+              ) : null}
+              <View style={styles.modelActions}>
+                <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
+                  setKeyFeedback('');
+                  if (confirmingDelete) setConfirmingDelete(false);
+                  else setEditingKey(true);
+                }}>
+                  <Text style={styles.secondaryText}>{confirmingDelete ? '取消删除' : '更换 Key'}</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
+                  if (confirmingDelete) void deleteKey();
+                  else { Keyboard.dismiss(); setKeyFeedback(''); setConfirmingDelete(true); }
+                }}>
+                  <Text style={[styles.secondaryText, styles.dangerText]}>{task === 'delete-key' ? '正在删除…' : confirmingDelete ? '确认删除 Key' : '删除 Key'}</Text>
+                </Pressable>
+              </View>
+            </> : <>
               <TextInput
-                selectionColor={colors.primary}
-                style={styles.keyInput} value={draft.apiKey} onChangeText={(value) => update('apiKey', value)}
-                placeholder="输入你的 API Key" placeholderTextColor={colors.muted}
-                secureTextEntry={!showKey} autoCapitalize="none" autoCorrect={false}
-                editable={!pending} accessibilityLabel="API Key"
+                selectionColor={colors.primary} style={styles.input} value={replacement} onChangeText={updateReplacement}
+                placeholder={hasKey ? '输入新的 API Key' : '输入你的 API Key'} placeholderTextColor={colors.muted}
+                secureTextEntry autoComplete="off" textContentType="none" importantForAutofill="no"
+                autoCapitalize="none" autoCorrect={false} spellCheck={false}
+                editable={!pending} accessibilityLabel={hasKey ? '新的 API Key' : 'API Key'}
               />
-              <Pressable accessibilityLabel={showKey ? '隐藏密钥' : '显示密钥'} onPress={() => setShowKey(!showKey)} hitSlop={10}>
-                <Ionicons name={showKey ? 'eye-off-outline' : 'eye-outline'} size={21} color={colors.muted} />
-              </Pressable>
-            </View>
+              {hasKey ? (
+                <Pressable accessibilityRole="button" style={styles.keyCancel} disabled={pending} onPress={() => {
+                  Keyboard.dismiss();
+                  updateReplacement('');
+                  setEditingKey(false);
+                }}>
+                  <Text style={styles.secondaryText}>取消更换</Text>
+                </Pressable>
+              ) : null}
+            </>}
+            {keyFeedback ? <Text accessibilityLiveRegion="polite" accessibilityRole="alert" style={styles.hint}>{keyFeedback}</Text> : null}
 
             <Text style={styles.label}>聊天模型</Text>
             <TextInput
@@ -392,7 +472,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, on
               <Text style={styles.secondaryText}>测试连接</Text>
             </Pressable>
             <Text style={styles.testHint}>测试会发送一条简短消息，按服务商规则计费。</Text>
-            <Pressable style={[styles.primary, pending && styles.disabled]} disabled={pending} onPress={save}>
+            <Pressable style={[styles.primary, !canSave && styles.disabled]} disabled={!canSave} onPress={save}>
               <Text style={styles.primaryText}>保存配置</Text>
             </Pressable>
           </ScrollView>
@@ -417,8 +497,9 @@ const styles = StyleSheet.create({
   input: { fontFamily: fonts.regular, backgroundColor: colors.surface, color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: 15, padding: 15, fontSize: 16, minHeight: 54 },
   hint: { fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted, marginTop: 8 },
   warning: { fontFamily: fonts.medium, fontSize: 12, lineHeight: 19, color: colors.danger, marginTop: 8 },
-  keyRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 15, paddingRight: 16 },
-  keyInput: { flex: 1, minWidth: 0, padding: 15, minHeight: 54, fontFamily: fonts.regular, color: colors.text, fontSize: 16 },
+  savedKey: { minHeight: 54, flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 15, padding: 15 },
+  keyCancel: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },
+  dangerText: { color: colors.danger },
   notice: { flexDirection: 'row', gap: 9, alignItems: 'flex-start', marginTop: 24, padding: 14, borderRadius: 14, backgroundColor: colors.inset },
   noticeText: { flex: 1, fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted },
   feedback: { fontFamily: fonts.regular, color: colors.text, backgroundColor: colors.primarySoft, borderRadius: 10, padding: 14, lineHeight: 22, marginTop: 20 },

@@ -96,7 +96,7 @@ export type PreparedContext = { messages: ChatMessage[]; systemContext: string; 
 
 export function prepareContext(
   source: ChatMessage[],
-  settings: ProviderSettings,
+  settings: Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>,
   memory?: ConversationMemory,
 ): PreparedContext {
   const budget = Math.floor(Math.max(2000, Math.min(256000, settings.inputBudgetTokens || 6000)) * 0.85);

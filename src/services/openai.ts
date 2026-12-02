@@ -1,14 +1,17 @@
 import { fetch } from 'expo/fetch';
 
 import {
-  buildChatCompletionsUrl, buildModelsUrl, createEventStreamParser, parseModelDetails,
+  buildChatCompletionsUrl, buildModelsUrl, parseModelDetails, readEventStream,
 } from '../lib/openai-protocol';
 import type { ModelInfo } from '../lib/openai-protocol';
-import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings } from '../types';
+import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings, WebSearch } from '../types';
 import { imageToDataUrl } from './images';
 import { assertImageCompatibility } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
+import { redactSecrets } from '../lib/redact-secrets';
+import { questionInstructions } from '../lib/question-modes';
+import { assertWebSearchAvailable, buildWebSearchBody, limitWebSearchInput, readWebSearchResponse } from '../lib/web-search';
 
 type ContentPart = { type: 'text'; text: string } | {
   type: 'image_url';
@@ -23,6 +26,12 @@ type ApiPayload = {
     message?: { content?: string | Array<{ text?: string }> };
   }>;
 };
+
+function redactRequestError(error: unknown, apiKey: string): unknown {
+  if (!(error instanceof Error)) return error;
+  const message = redactSecrets(error.message, [apiKey]);
+  return message === error.message ? error : new Error(message);
+}
 
 function textContent(content: string | Array<{ text?: string }> | undefined): string {
   if (typeof content === 'string') {
@@ -89,12 +98,12 @@ export async function fetchProviderModels(
         `获取模型失败（HTTP ${response.status}）。${detail || '请检查地址、Key，或手动填写模型 ID。'}`,
       );
     }
-    return parseModelDetails(payload);
+    return parseModelDetails(payload).filter(({ id }) => id !== apiKey && (apiKey.length < 8 || !id.includes(apiKey)));
   } catch (error) {
     if (timedOut) {
       throw new Error('获取模型列表超时，请重试，或手动填写模型 ID。');
     }
-    throw error;
+    throw redactRequestError(error, apiKey);
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', forwardAbort);
@@ -110,11 +119,16 @@ export async function requestCompletion(options: {
   memory?: ConversationMemory;
   preparedContext?: PreparedContext;
   stream?: boolean;
+  onWebSearch?: (result: { content: string; webSearch: WebSearch }) => void;
 }): Promise<void> {
-  const { messages, signal, onDelta, stream = true } = options;
+  const { messages, signal, onDelta, onWebSearch, stream = true } = options;
   const settings = validateSettings(options.settings);
-  const context = options.preparedContext ?? prepareContext(messages, settings, options.memory);
+  const context = options.preparedContext ?? prepareContext(messages, limitWebSearchInput(settings, Boolean(onWebSearch)), options.memory);
   assertImageCompatibility(settings, context.messages);
+  const search = onWebSearch ? assertWebSearchAvailable(settings, context.messages) : undefined;
+  const current = messages.at(-1);
+  const guidance = questionInstructions(current?.role === 'user' ? current.questionMode : undefined, Boolean(search));
+  const systemContext = [context.systemContext, guidance].filter(Boolean).join('\n\n');
   options.onContext?.(context.summary);
   const controller = new AbortController();
   const forwardAbort = () => controller.abort();
@@ -129,26 +143,32 @@ export async function requestCompletion(options: {
   }, 180_000);
 
   try {
-    const apiMessages = [
-      ...(context.systemContext ? [{ role: 'system' as const, content: context.systemContext }] : []),
-      ...await Promise.all(context.messages.map(async (message) => {
-        if (!message.image) return { role: message.role, content: message.content };
-        const content: ContentPart[] = [
-          { type: 'text', text: message.content || '请描述这张图片。' },
-          { type: 'image_url', image_url: { url: await imageToDataUrl(message.image) } },
-        ];
-        return { role: message.role, content };
-      })),
-    ];
+    const apiMessages = await Promise.all(context.messages.map(async (message) => {
+      if (!message.image) return { role: message.role, content: message.content };
+      const content: ContentPart[] = [
+        { type: 'text', text: message.content || '请描述这张图片。' },
+        { type: 'image_url', image_url: { url: await imageToDataUrl(message.image) } },
+      ];
+      return { role: message.role, content };
+    }));
+    controller.signal.throwIfAborted();
 
-    const response = await fetch(buildChatCompletionsUrl(settings.baseUrl), {
+    const body = search ? buildWebSearchBody(settings, search, apiMessages, systemContext, stream) : {
+      model: settings.model,
+      messages: [...(systemContext ? [{ role: 'system', content: systemContext }] : []), ...apiMessages],
+      stream,
+      max_tokens: settings.outputBudgetTokens,
+    };
+
+    const response = await fetch(search?.url ?? buildChatCompletionsUrl(settings.baseUrl), {
       method: 'POST',
+      ...(search ? { redirect: 'error' as const } : {}),
       headers: {
         Authorization: `Bearer ${settings.apiKey}`,
         'Content-Type': 'application/json',
         Accept: stream ? 'text/event-stream' : 'application/json',
       },
-      body: JSON.stringify({ model: settings.model, messages: apiMessages, stream, max_tokens: settings.outputBudgetTokens }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
 
@@ -160,7 +180,15 @@ export async function requestCompletion(options: {
       } catch {
         // HTML error pages from gateways should not be rendered as chat content.
       }
+      if (search) throw new Error(`联网请求失败（HTTP ${response.status}）。${detail || '请检查 Key、模型的搜索权限或服务商状态。'}`);
       throw new Error(detail || `请求失败（HTTP ${response.status}），请检查接口、Key 和模型。`);
+    }
+
+    if (search && onWebSearch) {
+      await readWebSearchResponse(response, {
+        apiKey: settings.apiKey, requireSearch: search.requireSearch, signal: controller.signal, onDelta, onResult: onWebSearch,
+      });
+      return;
     }
 
     if (!response.headers.get('content-type')?.includes('text/event-stream')) {
@@ -180,18 +208,11 @@ export async function requestCompletion(options: {
       return;
     }
 
-    if (!response.body) {
-      throw new Error('当前运行环境无法读取流式回复。');
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
     let receivedText = false;
-    let completed = false;
     let finishReason: string | null | undefined;
-    const parser = createEventStreamParser((data) => {
+    const completed = await readEventStream(response.body, (data) => {
       if (data.trim() === '[DONE]') {
-        completed = true;
-        return;
+        return true;
       }
       const payload: ApiPayload = JSON.parse(data);
       if (payload.error) {
@@ -204,24 +225,10 @@ export async function requestCompletion(options: {
       }
       if (payload.choices?.[0]?.finish_reason) {
         finishReason = payload.choices[0].finish_reason;
-        completed = true;
+        return true;
       }
+      return false;
     });
-
-    try {
-      while (!completed) {
-        const { value, done } = await reader.read();
-        if (done) {
-          parser.push(decoder.decode());
-          parser.finish();
-          break;
-        }
-        parser.push(decoder.decode(value, { stream: true }));
-      }
-    } finally {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-    }
     if (!receivedText) {
       throw new Error('模型没有返回文字，请确认模型可用并支持当前输入。');
     }
@@ -235,7 +242,7 @@ export async function requestCompletion(options: {
     if (timedOut) {
       throw new Error('请求超过 3 分钟，请稍后重试或检查服务商状态。');
     }
-    throw error;
+    throw redactRequestError(error, settings.apiKey);
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', forwardAbort);

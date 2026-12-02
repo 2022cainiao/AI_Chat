@@ -1,20 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 
-import { cleanupOrphanImages, removeImage, saveBackupImage } from '../services/images';
+import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
-import { requestCompletion, validateSettings } from '../services/openai';
-import { findReferencedHistoryImages, loadConversation, loadHistory, loadSettings, removeConversation as removeStoredConversation, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
-import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages } from '../lib/backup-format';
+import { fetchProviderModels, requestCompletion, validateSettings } from '../services/openai';
+import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadHistory, loadSettings, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
+import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
+import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
-import { assertImageCompatibility, createProviderState } from '../lib/providers';
+import { assertImageCompatibility, clearProviderKey, createProviderState, withProviderKey } from '../lib/providers';
+import type { ProviderConfig } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
+import type { QuestionMode } from '../lib/question-modes';
+import { assertWebSearchAvailable, limitWebSearchInput } from '../lib/web-search';
 import { createId } from '../types';
-import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ProviderId, ProviderSettings } from '../types';
+import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ProviderId, ProviderState, WebSearch } from '../types';
 
 const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: [] };
 
@@ -174,16 +178,11 @@ export function useChat() {
     }
   }
 
-  async function saveProvider(value: ProviderSettings) {
+  async function persistProviders(update: (state: ProviderState) => ProviderState) {
     if (request.current || savingProvider.current) {
       throw new Error('请等待当前回复或配置保存完成后再切换。');
     }
-    const normalized = validateSettings(value);
-    const next = {
-      ...providers,
-      activeProvider: normalized.provider,
-      profiles: { ...providers.profiles, [normalized.provider]: normalized },
-    };
+    const next = update(providers);
     savingProvider.current = true;
     try {
       await saveSettings(next);
@@ -193,23 +192,59 @@ export function useChat() {
     }
   }
 
+  function providerWithKey(config: ProviderConfig, replacement: string) {
+    return withProviderKey(config, providers.profiles[config.provider].apiKey, replacement);
+  }
+
+  function saveProvider(config: ProviderConfig, replacement: string) {
+    return persistProviders((previous) => {
+      const normalized = validateSettings(providerWithKey(config, replacement));
+      return {
+        ...previous,
+        activeProvider: normalized.provider,
+        profiles: { ...previous.profiles, [normalized.provider]: normalized },
+      };
+    });
+  }
+
+  function deleteProviderKey(provider: ProviderId) {
+    return persistProviders((previous) => clearProviderKey(previous, provider));
+  }
+
+  function testProviderConnection(config: ProviderConfig, replacement: string, signal: AbortSignal) {
+    return requestCompletion({
+      settings: providerWithKey(config, replacement),
+      messages: [{ id: 'connection-test', role: 'user', content: '请仅回复 OK。', status: 'complete' }],
+      signal, stream: false, onDelta: () => undefined,
+    });
+  }
+
+  function getProviderModels(config: ProviderConfig, replacement: string, signal: AbortSignal) {
+    return fetchProviderModels(providerWithKey(config, replacement), signal);
+  }
+
   async function activateProvider(provider: ProviderId) {
-    await saveProvider(providers.profiles[provider]);
+    await persistProviders((previous) => {
+      const profile = validateSettings(previous.profiles[provider]);
+      return { ...previous, activeProvider: provider, profiles: { ...previous.profiles, [provider]: profile } };
+    });
   }
 
   async function generateReply(
     conversationId: string,
     messages: ChatMessage[],
-    existingMemory?: ConversationMemory,
-    preparedContext?: PreparedContext,
+    existingMemory: ConversationMemory | undefined,
+    preparedContext: PreparedContext,
+    webSearch: boolean,
   ) {
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     setError('');
+    let searchResult: WebSearch | undefined = webSearch ? { status: 'pending' } : undefined;
     const reply: ChatMessage = {
       id: createId(), role: 'assistant', content: '', status: 'streaming',
-      provider: settings.provider, model: settings.model,
+      provider: settings.provider, model: settings.model, webSearch: searchResult,
     };
     function updateReply(update: Partial<ChatMessage>) {
       updateConversation((current) => current?.id === conversationId
@@ -245,6 +280,11 @@ export function useChat() {
           content += text;
           updateReply({ content });
         },
+        onWebSearch: webSearch ? (result) => {
+          content = result.content;
+          searchResult = result.webSearch;
+          updateReply(result);
+        } : undefined,
       });
       updateReply({ status: 'complete' });
     } catch (cause) {
@@ -254,6 +294,7 @@ export function useChat() {
         updateReply({
           status: 'error',
           error: cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。',
+          webSearch: searchResult?.status === 'pending' ? { status: 'failed' } : searchResult,
         });
       }
     } finally {
@@ -262,7 +303,7 @@ export function useChat() {
     }
   }
 
-  function send(content: string, image?: ImageAttachment): boolean {
+  function send(content: string, image?: ImageAttachment, webSearch = false, questionMode?: QuestionMode): boolean {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，发送已暂停以保护旧记录。');
     }
@@ -273,18 +314,19 @@ export function useChat() {
     const current = latestConversation.current;
     const conversationId = current?.id ?? createId();
     const message: ChatMessage = {
-      id: createId(), role: 'user', content: content.trim(), image, status: 'complete',
+      id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode,
     };
     const messages = [...(current?.messages ?? []), message];
-    const preparedContext = prepareContext(messages, settings, current?.memory);
+    const preparedContext = prepareContext(messages, limitWebSearchInput(settings, webSearch), current?.memory);
     assertImageCompatibility(settings, preparedContext.messages);
+    if (webSearch) assertWebSearchAvailable(settings, preparedContext.messages);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
-    void generateReply(conversationId, messages, current?.memory, preparedContext);
+    void generateReply(conversationId, messages, current?.memory, preparedContext, webSearch);
     return true;
   }
 
-  function retry() {
+  function retry(webSearch = false) {
     if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current) {
       return;
     }
@@ -293,9 +335,10 @@ export function useChat() {
     const lastMessage = current?.messages.at(-1);
     if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
       const messages = current.messages.slice(0, -1);
-      const preparedContext = prepareContext(messages, settings, current.memory);
+      const preparedContext = prepareContext(messages, limitWebSearchInput(settings, webSearch), current.memory);
       assertImageCompatibility(settings, preparedContext.messages);
-      void generateReply(current.id, messages, current.memory, preparedContext);
+      if (webSearch) assertWebSearchAvailable(settings, preparedContext.messages);
+      void generateReply(current.id, messages, current.memory, preparedContext, webSearch);
     }
   }
 
@@ -323,45 +366,39 @@ export function useChat() {
     }
   }
 
-  async function deleteConversation(id: string) {
+  async function deleteConversations(ids: readonly string[]) {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，已暂停删除以保护旧记录。');
     }
     if (request.current || historyOperation.current) {
-      return;
+      throw new Error('请等待当前回复或历史操作完成后重试。');
     }
     historyOperation.current = true;
     try {
-      if (latestHistory.current.activeId === id) await pendingSave.current.catch(() => undefined);
-      else await persistCurrentState();
-      const currentHistory = latestHistory.current;
-      const conversation = latestConversation.current?.id === id ? latestConversation.current : await loadConversation(id);
-      const next: ChatHistory = {
-        ...currentHistory,
-        activeId: currentHistory.activeId === id ? null : currentHistory.activeId,
-        conversations: currentHistory.conversations.filter((item) => item.id !== id),
-      };
-      await saveHistory(next);
+      const selected = new Set(ids);
+      const active = latestConversation.current;
+      const deletesActive = active !== undefined && selected.has(active.id);
+      if (deletesActive) await pendingSave.current.catch(() => undefined);
+      else await persistCurrentState().catch((cause: unknown) => {
+        throw new Error('当前对话保存失败，请检查手机存储后重试。', { cause });
+      });
+      const { history: next, cleanupPending } = await deleteStoredConversations(latestHistory.current, selected, active);
       latestHistory.current = next;
       historyRevision.current += 1;
       dirty.current = false;
       setHistory(next);
-      if (latestConversation.current?.id === id) {
+      if (deletesActive) {
         latestConversation.current = undefined;
         setConversation(undefined);
         conversationDirty.current = false;
       }
-      await removeStoredConversation(id).catch(() => setError('对话已从历史移除，手机存储暂时未能清理原记录。'));
-      const images = new Map(conversation?.messages.flatMap(({ image }) => image ? [[image.uri, image] as const] : []));
-      if (images.size > 0) {
-        try {
-          const retained = await findReferencedHistoryImages(next, new Set(images.keys()));
-          for (const uri of retained) images.delete(uri);
-          await Promise.allSettled([...images.values()].map(removeImage));
-        } catch {
-          // Preserve attachments if any remaining conversation could not be inspected.
-        }
+      return { cleanupPending };
+    } catch (error) {
+      if (error instanceof HistoryDeletionRecoveryError) {
+        historyWritable.current = false;
+        setError(error.message);
       }
+      throw error;
     } finally {
       finishHistoryOperation();
     }
@@ -420,9 +457,9 @@ export function useChat() {
     }
   }
 
-  function exportBackup() {
+  function exportBackup(ids: readonly string[]) {
     const apiKeys = Object.values(providers.profiles).map((profile) => profile.apiKey);
-    return runBackupOperation(() => exportChatBackup(latestHistory.current, apiKeys));
+    return runBackupOperation(() => exportChatBackup(selectBackupConversations(latestHistory.current, ids), apiKeys));
   }
 
   function importBackup() {
@@ -452,7 +489,8 @@ export function useChat() {
     ready, busy, error, settings, providers, history, secureStorageReady,
     conversation,
     configured: Boolean(settings.apiKey && settings.model),
-    saveProvider, activateProvider, send, retry, selectConversation, deleteConversation, searchHistory, renameConversation, exportBackup, importBackup,
+    saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateProvider,
+    send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
     stop: () => request.current?.abort(),
     dismissError: () => setError(''),
   };

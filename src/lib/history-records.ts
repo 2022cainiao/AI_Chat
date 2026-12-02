@@ -1,4 +1,6 @@
 import type { ChatHistory, Conversation, ConversationSummary } from '../types';
+import { isWebSearch } from './web-search';
+import { isQuestionMode } from './question-modes';
 
 export const HISTORY_INDEX_KEY = 'ai-chat.history.index.v2';
 const LEGACY_HISTORY_KEY = 'ai-chat.history.v1';
@@ -52,6 +54,8 @@ export function parseStoredConversation(value: unknown, expectedId?: string): Co
       (message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string' ||
       !['complete', 'streaming', 'error', 'cancelled'].includes(message.status) ||
       (message.error !== undefined && typeof message.error !== 'string') ||
+      (message.questionMode !== undefined && (message.role !== 'user' || !isQuestionMode(message.questionMode))) ||
+      (message.webSearch !== undefined && (message.role !== 'assistant' || !isWebSearch(message.webSearch, message.content.length))) ||
       (message.image != null && (typeof message.image.uri !== 'string' || !message.image.uri))) {
       throw new Error('聊天消息格式异常，已停止加载以保护本地数据。');
     }

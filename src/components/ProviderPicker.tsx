@@ -4,13 +4,14 @@ import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'rea
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
+import type { ProviderConfigView } from '../lib/providers';
 import { colors, fonts } from '../theme';
-import type { ProviderId, ProviderState } from '../types';
+import type { ProviderId } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
   visible: boolean;
-  providers: ProviderState;
+  providers: ProviderConfigView;
   busy: boolean;
   onActivate: (provider: ProviderId) => Promise<void>;
   onSettings: () => void;
@@ -54,7 +55,7 @@ export function ProviderPicker({ visible, providers, busy, onActivate, onSetting
           <Text style={styles.hint}>{busy ? '正在生成回复，请先停止生成再切换。' : '切换后，下一条消息会带上当前对话的历史。'}</Text>
           {PROVIDERS.map((provider) => {
             const profile = providers.profiles[provider];
-            const configured = Boolean(profile.apiKey && profile.model);
+            const configured = providers.hasKey[provider] && Boolean(profile.model);
             const selected = providers.activeProvider === provider;
             return (
               <Pressable

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { deleteConversationRecords, recoverPendingDeletion } from '../src/lib/history-delete';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, readOrMigrateHistory } from '../src/lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../src/lib/history-rename';
 import { normalizeHistoryQuery, searchHistoryMessages } from '../src/lib/history-search';
-import type { ChatHistory, Conversation } from '../src/types';
+import type { ChatHistory, Conversation, ImageAttachment } from '../src/types';
 
 const conversation: Conversation = {
   id: 'budget', title: '预算', updatedAt: 1,
@@ -30,6 +31,7 @@ function setupStore() {
       }
     },
     async removeItem(key: string) { data.delete(key); },
+    async multiRemove(keys: string[]) { for (const key of keys) data.delete(key); },
   };
   return { store, data, failNextWrite(key: string) { failKey = key; } };
 }
@@ -135,4 +137,99 @@ test('serializes consecutive writes and allows new writes after a failed write',
   await assert.rejects(first, /write failed/);
   await second;
   assert.deepEqual(order, ['first body', 'first index', 'second body', 'second index']);
+});
+
+const deletionMarker = 'ai-chat.history.delete.v1';
+
+function setupDeletion() {
+  const { store, data, failNextWrite } = setupStore();
+  const shared: ImageAttachment = { id: 'shared', uri: 'file:///shared.jpg', width: 20, height: 20, mimeType: 'image/jpeg' };
+  const exclusive = { ...shared, id: 'exclusive', uri: 'file:///exclusive.jpg' };
+  const active = { ...conversation, messages: [{ ...conversation.messages[0], image: exclusive }] };
+  const second = { ...conversation, id: 'second', messages: [{ ...conversation.messages[0], image: exclusive }] };
+  const kept = { ...conversation, id: 'kept', messages: [{ ...conversation.messages[0], image: shared }] };
+  const sharedMessage = { ...conversation.messages[0], id: 'shared-message', image: shared };
+  const fixture: ChatHistory = {
+    ...history,
+    conversations: [
+      { ...history.conversations[0], messageCount: 2 },
+      { id: second.id, title: second.title, updatedAt: second.updatedAt, messageCount: 1 },
+      { id: kept.id, title: kept.title, updatedAt: kept.updatedAt, messageCount: 1 },
+    ],
+  };
+  data.set(key, JSON.stringify({ ...active, messages: [...active.messages, sharedMessage] }));
+  data.set(conversationKey(second.id), JSON.stringify(second));
+  data.set(conversationKey(kept.id), JSON.stringify(kept));
+  data.set(HISTORY_INDEX_KEY, JSON.stringify(fixture));
+  const reads: string[] = [];
+  const removedImages: string[] = [];
+  const load = async (id: string) => {
+    reads.push(id);
+    const raw = await store.getItem(conversationKey(id));
+    return raw === null ? null : JSON.parse(raw) as Conversation;
+  };
+  const removeImage = async (image: ImageAttachment) => { removedImages.push(image.uri); };
+  const selected = new Set([active.id, second.id]);
+  return { store, data, failNextWrite, fixture, active, second, kept, exclusive, reads, removedImages, load, removeImage, selected };
+}
+
+test('deletes the selected batch, clears the active ID and keeps shared images', async () => {
+  const { store, data, fixture, active, second, kept, exclusive, reads, removedImages, load, removeImage, selected } = setupDeletion();
+  const unsavedImage = { ...exclusive, id: 'unsaved', uri: 'file:///unsaved.jpg' };
+  const unsavedActive = { ...active, messages: [{ ...active.messages[0], image: unsavedImage }] };
+  const result = await deleteConversationRecords(store, fixture, selected, load, removeImage, unsavedActive);
+
+  assert.equal(result.cleanupPending, false);
+  assert.equal(result.history.activeId, null);
+  assert.deepEqual(result.history.conversations, [fixture.conversations[2]]);
+  assert.deepEqual(JSON.parse(data.get(HISTORY_INDEX_KEY)!), result.history);
+  assert.equal(data.has(key), false);
+  assert.equal(data.has(conversationKey(second.id)), false);
+  assert.equal(data.has(conversationKey(kept.id)), true);
+  assert.equal(data.has(deletionMarker), false);
+  assert.deepEqual(reads, [active.id, second.id, kept.id]);
+  assert.deepEqual(removedImages, [unsavedImage.uri, exclusive.uri]);
+});
+
+test('keeps all records and images if publishing the deletion fails', async () => {
+  const { store, data, failNextWrite, fixture, reads, removedImages, load, removeImage, selected } = setupDeletion();
+  const original = new Map(data);
+  failNextWrite(HISTORY_INDEX_KEY);
+  await assert.rejects(deleteConversationRecords(store, fixture, selected, load, removeImage), /删除失败/);
+  assert.deepEqual(data, original);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(removedImages, []);
+});
+
+test('retries unfinished body cleanup without deleting conversations that are still indexed', async () => {
+  const { store, data, fixture, active, second, load, removeImage, selected } = setupDeletion();
+  data.set(deletionMarker, JSON.stringify([...selected]));
+  await recoverPendingDeletion(store, fixture);
+  assert.equal(data.has(key), true);
+  assert.equal(data.has(conversationKey(second.id)), true);
+  assert.equal(data.has(deletionMarker), false);
+
+  const failingStore = { ...store, async multiRemove(keys: string[]) {
+    await store.removeItem(keys[0]);
+    throw new Error('正文清理中断');
+  } };
+  const result = await deleteConversationRecords(failingStore, fixture, selected, load, removeImage);
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.history.activeId, null);
+  assert.equal(data.has(conversationKey(active.id)), false);
+  assert.equal(data.has(conversationKey(second.id)), true);
+  assert.equal(data.has(deletionMarker), true);
+
+  await recoverPendingDeletion(store, await readOrMigrateHistory(store));
+  assert.equal(data.has(conversationKey(second.id)), false);
+  assert.equal(data.has(deletionMarker), false);
+});
+
+test('retains candidate images when a remaining conversation cannot be read', async () => {
+  const { store, data, fixture, kept, active, removedImages, load, removeImage } = setupDeletion();
+  data.delete(conversationKey(kept.id));
+  const result = await deleteConversationRecords(store, fixture, new Set(['second']), load, removeImage);
+  assert.equal(result.cleanupPending, true);
+  assert.equal(result.history.activeId, active.id);
+  assert.deepEqual(removedImages, []);
 });

@@ -3,6 +3,8 @@ import { Inflate, strFromU8, strToU8, Zip, ZipDeflate, ZipPassThrough } from 'ff
 import { createId } from '../types';
 import type { ChatHistory, ChatMessage, ContextSummary, Conversation, ConversationMemory, ConversationSummary, ImageAttachment } from '../types';
 import { redactSecrets } from './redact-secrets';
+import { isWebSearch, redactWebSearchSources } from './web-search';
+import { isQuestionMode } from './question-modes';
 
 const BACKUP_FORMAT = 'ai-chat-backup';
 const BACKUP_VERSION = 1;
@@ -30,6 +32,14 @@ export type BackupSource = { size: number; read: (offset: number, length: number
 export type BackupImportResult = { restored: number; skipped: number };
 type BackupConversation = { id: string; read: () => Promise<Conversation> };
 export type BackupImportItem = BackupConversation & { source: NonNullable<ConversationSummary['backupSource']> };
+
+export function selectBackupConversations(history: ChatHistory, ids: readonly string[]): ConversationSummary[] {
+  const selected = new Set(ids);
+  if (selected.size === 0) throw new Error('请先选择要导出的对话。');
+  const conversations = history.conversations.filter(({ id }) => selected.has(id));
+  if (conversations.length !== selected.size) throw new Error('有选中的对话已不存在，请重新选择。');
+  return conversations;
+}
 
 function backupConversationPath(index: number): string {
   return `conversations/${String(index).padStart(6, '0')}.json`;
@@ -116,12 +126,11 @@ export async function writeChatBackupArchive(
       if (conversationFiles.length >= MAX_CONVERSATIONS) throw new Error('备份包含的会话过多。');
       const archivedMessages: Conversation['messages'] = [];
       const conversationImages = new Set<string>();
-      for (const { id, role, content, status, image, error, provider, model, context } of messages) {
+      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode } of messages) {
         // Provider errors can echo a credential. Preserve the conversation text as written.
-        const safeError = error === undefined ? undefined : redactSecrets(
-          apiKeys.reduce((text, key) => key ? text.replaceAll(key, '[已隐藏]') : text, error),
-        );
-        const archivedMessage = { id, role, content, status, error: safeError, provider, model, context };
+        const safeError = error === undefined ? undefined : redactSecrets(error, apiKeys);
+        const safeSearch = webSearch === undefined ? undefined : redactWebSearchSources(webSearch, apiKeys);
+        const archivedMessage = { id, role, content, status, error: safeError, provider, model, context, webSearch: safeSearch, questionMode };
         if (!image) {
           archivedMessages.push(archivedMessage);
           continue;
@@ -354,10 +363,12 @@ function parseConversation(value: unknown): Conversation {
       !['complete', 'streaming', 'error', 'cancelled'].includes(message.status ?? '') ||
       (message.error !== undefined && typeof message.error !== 'string') ||
       (message.model !== undefined && typeof message.model !== 'string') ||
-      (message.provider !== undefined && !['openai', 'deepseek'].includes(message.provider))) {
+      (message.provider !== undefined && !['openai', 'deepseek'].includes(message.provider)) ||
+      (message.questionMode !== undefined && (message.role !== 'user' || !isQuestionMode(message.questionMode))) ||
+      (message.webSearch !== undefined && (message.role !== 'assistant' || !isWebSearch(message.webSearch, message.content.length)))) {
       throw new Error('备份中包含无效消息，未恢复任何会话。');
     }
-    const { id, role, content, status, error, provider, model, image, context } = message;
+    const { id, role, content, status, error, provider, model, image, context, webSearch, questionMode } = message;
     if (image != null && (!validId(image.id) || image.mimeType !== 'image/jpeg' || typeof image.uri !== 'string' ||
       !Number.isSafeInteger(image.width) || !Number.isSafeInteger(image.height) || image.width <= 0 || image.height <= 0 ||
       !image.uri.startsWith(BACKUP_IMAGE_URI) || !IMAGE_PATH.test(image.uri.slice(BACKUP_IMAGE_URI.length)))) {
@@ -366,6 +377,8 @@ function parseConversation(value: unknown): Conversation {
     const checked = { id, role, content, status, error, provider, model,
       image: image ? { id: image.id, uri: image.uri, width: image.width, height: image.height, mimeType: image.mimeType } : undefined,
       context: context === undefined ? undefined : parseContext(context),
+      ...(questionMode === undefined ? {} : { questionMode }),
+      webSearch: webSearch && { status: webSearch.status, citations: webSearch.citations?.map(({ url, title, end }) => ({ url, title, end })) },
     };
     byId.set(id, checked);
     return checked;

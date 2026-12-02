@@ -7,7 +7,7 @@ import { MAX_BACKUP_BYTES, readChatBackupArchive, writeChatBackupArchive } from 
 import type { BackupImportResult, RestoredBackup } from '../lib/backup-format';
 import { loadConversation } from './storage';
 import { createId } from '../types';
-import type { ChatHistory, Conversation } from '../types';
+import type { Conversation, ConversationSummary } from '../types';
 
 const CACHE_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const COPY_CHUNK_BYTES = 256 * 1024;
@@ -32,8 +32,8 @@ async function readImageAsBase64(uri: string): Promise<string> {
   return FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
 }
 
-async function* loadBackupConversations(history: ChatHistory): AsyncGenerator<Conversation> {
-  for (const summary of history.conversations) {
+async function* loadBackupConversations(conversations: readonly ConversationSummary[]): AsyncGenerator<Conversation> {
+  for (const summary of conversations) {
     const conversation = await loadConversation(summary.id);
     if (!conversation) throw new Error(`无法读取“${summary.title}”，已取消备份。`);
     yield conversation;
@@ -58,7 +58,7 @@ function backupCache(name: string): Directory {
   return directory;
 }
 
-export async function exportChatBackup(history: ChatHistory, apiKeys: readonly string[]): Promise<void> {
+export async function exportChatBackup(conversations: readonly ConversationSummary[], apiKeys: readonly string[]): Promise<void> {
   assertPhonePlatform();
   if (!(await Sharing.isAvailableAsync())) throw new Error('此设备没有可用的系统分享功能。');
 
@@ -71,7 +71,7 @@ export async function exportChatBackup(history: ChatHistory, apiKeys: readonly s
     const output = file.open(FileMode.WriteOnly);
     try {
       await writeChatBackupArchive(
-        loadBackupConversations(history), readImageAsBase64, (bytes) => output.writeBytesSync(bytes), apiKeys,
+        loadBackupConversations(conversations), readImageAsBase64, (bytes) => output.writeBytesSync(bytes), apiKeys,
       );
     } finally {
       output.close();

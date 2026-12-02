@@ -7,6 +7,31 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
   deepseek: 'DeepSeek',
 };
 
+export type ProviderConfig = Omit<ProviderSettings, 'apiKey'>;
+export type ProviderConfigView = {
+  activeProvider: ProviderId;
+  profiles: Record<ProviderId, ProviderConfig>;
+  hasKey: Record<ProviderId, boolean>;
+};
+
+export function getProviderConfigView(state: ProviderState): ProviderConfigView {
+  const { apiKey: openaiKey, ...openai } = state.profiles.openai;
+  const { apiKey: deepseekKey, ...deepseek } = state.profiles.deepseek;
+  return {
+    activeProvider: state.activeProvider,
+    profiles: { openai, deepseek },
+    hasKey: { openai: Boolean(openaiKey), deepseek: Boolean(deepseekKey) },
+  };
+}
+
+export function withProviderKey(config: ProviderConfig, savedKey: string, replacement: string): ProviderSettings {
+  return { ...config, apiKey: replacement.trim() || savedKey };
+}
+
+export function clearProviderKey(state: ProviderState, provider: ProviderId): ProviderState {
+  return { ...state, profiles: { ...state.profiles, [provider]: { ...state.profiles[provider], apiKey: '' } } };
+}
+
 export function createProviderState(): ProviderState {
   return {
     version: 2,

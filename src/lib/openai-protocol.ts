@@ -110,3 +110,28 @@ export function createEventStreamParser(onData: (data: string) => void) {
     },
   };
 }
+
+export async function readEventStream(body: ReadableStream<Uint8Array> | null, onData: (data: string) => boolean): Promise<boolean> {
+  if (!body) throw new Error('当前运行环境无法读取流式回复。');
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let completed = false;
+  const parser = createEventStreamParser((data) => {
+    if (!completed) completed = onData(data);
+  });
+  try {
+    while (!completed) {
+      const { value, done } = await reader.read();
+      if (done) {
+        parser.push(decoder.decode());
+        parser.finish();
+        break;
+      }
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    return completed;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
