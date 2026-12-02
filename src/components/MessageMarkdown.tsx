@@ -1,45 +1,14 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import MarkdownIt from 'markdown-it';
 import { memo, useMemo, useState } from 'react';
 import { Alert, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Markdown from 'react-native-markdown-display';
 import type { ASTNode, RenderRules } from 'react-native-markdown-display';
 
 import { colors, fonts } from '../theme';
+import { createMessageParser } from '../lib/message-markdown';
 import type { WebCitation } from '../types';
 
-const parserOptions = { html: false, linkify: false, typographer: false, breaks: true };
-const parser = new MarkdownIt(parserOptions);
 const monospace = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
-
-function createCitationParser(content: string, citations: WebCitation[]) {
-  const markdown = new MarkdownIt(parserOptions);
-  markdown.core.ruler.push('web_citations', (state) => {
-    const inlineBlocks = state.tokens.filter((token) => token.type === 'inline' && token.map && token.children);
-    const sourceLinks = new state.Token('inline', '', 0);
-    sourceLinks.children = [];
-    for (const [index, { url, title, end }] of citations.entries()) {
-      // Attach links after parsed inline content so they cannot split Markdown syntax.
-      const line = end === undefined ? -1 : content.slice(0, end).split(/\r\n?|\n/).length - 1;
-      const block = inlineBlocks.find(({ map }) => map && map[0] <= line && line < map[1]);
-      const prefix = new state.Token('text', '', 0);
-      prefix.content = ' ';
-      const link = new state.Token('link_open', 'a', 1);
-      link.attrSet('href', url);
-      link.attrSet('title', title);
-      const label = new state.Token('text', '', 0);
-      label.content = block ? `[来源 ${index + 1}]` : `[来源 ${index + 1}] ${title}`;
-      (block?.children ?? sourceLinks.children).push(prefix, link, label, new state.Token('link_close', 'a', -1));
-    }
-    if (sourceLinks.children.length > 0) {
-      const open = new state.Token('paragraph_open', 'p', 1);
-      const close = new state.Token('paragraph_close', 'p', -1);
-      open.block = close.block = true;
-      state.tokens.push(open, sourceLinks, close);
-    }
-  });
-  return markdown;
-}
 
 function renderCode(node: ASTNode) {
   return (
@@ -102,7 +71,7 @@ function WebSources({ citations }: { citations: WebCitation[] }) {
 }
 
 export const MessageMarkdown = memo(function MessageMarkdown({ content, citations }: { content: string; citations?: WebCitation[] }) {
-  const markdown = useMemo(() => citations?.length ? createCitationParser(content, citations) : parser, [content, citations]);
+  const markdown = useMemo(() => createMessageParser(content, citations), [content, citations]);
   return (
     <View style={styles.container}>
       <Markdown markdownit={markdown} rules={rules} style={markdownStyles} onLinkPress={openLink}>

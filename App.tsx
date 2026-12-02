@@ -43,12 +43,14 @@ export default function App() {
         provider={chat.settings.provider}
         settings={providerConfigs.profiles[providerConfigs.activeProvider]}
         exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa.monthlyLimit } : undefined}
+        searchPreference={chat.searchPreference}
         busy={chat.busy}
         error={chat.error}
         onSettings={() => setSettingsOpen(true)}
         onModels={() => setModelsOpen(true)}
         onHistory={() => setHistoryOpen(true)}
         onDismissError={chat.dismissError}
+        onSearchPreferenceChange={chat.changeSearchPreference}
         onSend={chat.send}
         onStop={chat.stop}
         onRetry={chat.retry}

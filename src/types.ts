@@ -34,6 +34,7 @@ export type WebCitation = { url: string; title: string; end?: number };
 export type WebSearch = {
   status: 'pending' | 'searched' | 'skipped' | 'failed';
   citations?: WebCitation[];
+  pageRead?: 'fresh' | 'limited' | 'unavailable';
 };
 
 export type ChatMessage = {

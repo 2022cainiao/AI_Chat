@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { ChatMessage } from '../src/types';
+import { makeExaQuery } from '../src/lib/exa-search';
+import { researchWithExa } from '../src/lib/exa-research';
+
+const key = 'mock-exa-secret';
+const question = '那什么时候生效？';
+const old = '查甲市新版交通规定，限定 2026 年，' + key;
+const target = { title: '甲市交通管理部门公告', url: 'https://example.org/notice', highlights: ['甲市交通规定于 12 月 15 日施行。'] };
+const wrong = { title: '乙市交通规定的生效日期', url: 'https://example.org/other', highlights: ['乙市交通规定于 12 月 10 日施行。'] };
+
+function turn(content: string, role: ChatMessage['role'] = 'user'): ChatMessage {
+  return { id: content, role, content, status: 'complete' };
+}
+
+function mockResearch(answers: unknown[], batches: unknown[][], current = question) {
+  const calls: string[] = [];
+  const queries: string[] = [];
+  const inputs: unknown[] = [];
+  const controller = new AbortController();
+  const now = new Date(2026, 11, 3);
+  const options: Parameters<typeof researchWithExa>[0] = {
+    signal: controller.signal, apiKey: key, apiKeys: [key], now,
+    plan: { ...makeExaQuery(current, [key], undefined, now), tokenBudget: 900 },
+    messages: [turn(old), turn('已经查到乙市规定', 'assistant'), turn(current)],
+    async decide(_instructions, input) {
+      calls.push('model');
+      inputs.push(input);
+      return JSON.stringify(answers.shift());
+    },
+    async reserve() { calls.push('reserve'); },
+    async fetchSearch(_url, request) {
+      calls.push('search');
+      queries.push(JSON.parse(String(request.body)).query);
+      return Response.json({ results: batches.shift() });
+    },
+  };
+  return { calls, queries, inputs, options, controller };
+}
+
+test('uses recent user context, then selects relevant evidence and counts one search when evidence is sufficient', async () => {
+  const run = mockResearch([{ query: '甲市 2026 年新版交通规定生效时间' }, { sources: [2], focus: '' }], [[wrong, target]]);
+  const response = await researchWithExa(run.options);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+  assert.match(run.queries[0], /甲市.*2026.*生效/);
+  assert.doesNotMatch(JSON.stringify(run.inputs[0]), /已经查到乙市|mock-exa-secret/);
+  assert.doesNotMatch(run.queries[0], /mock-exa-secret/);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }]);
+});
+
+test('counts each search before sending, retests combined evidence, and limits supplemental search to one', async () => {
+  const report = { ...target, url: 'https://example.org/report', title: '甲市交通规定发布', highlights: ['甲市发布了新版交通规定。'] };
+  const run = mockResearch([{ query: '甲市 2026 新版交通规定' }, { sources: [2], focus: '实施公告 生效日期' },
+    { sources: [2, 1], focus: '另一个问题' }], [[wrong, report], [target, report]]);
+  const response = await researchWithExa(run.options);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model', 'reserve', 'search', 'model']);
+  assert.match(run.queries[1], /甲市 2026 新版交通规定\n只补查：实施公告 生效日期/);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }, { url: report.url, title: `[2] ${report.title}` }]);
+});
+
+test('preserves the original query if the rewrite drops an explicit version', async () => {
+  const current = '`TypeScript` 6.0 decorators 怎么用？';
+  const run = mockResearch([{ query: 'TypeScript decorators' }, { sources: [1] }], [[target]], current);
+  await researchWithExa(run.options);
+  assert.equal(run.queries[0], current);
+});
+
+test('does not accept a rewrite that widens a version or changes a numeric rate', async () => {
+  for (const [current, rewritten] of [
+    ['查 TypeScript 6.0 的 decorators', 'TypeScript 16.0 decorators'],
+    ['甲市的 7.5% 费率什么时候生效？', '甲市 17.5% 费率生效时间'],
+    ['甲市的 7.5% 费率什么时候生效？', '甲市 7.5 费率生效时间'],
+  ]) {
+    const run = mockResearch([{ query: rewritten }, { sources: [1] }], [[target]], current);
+    await researchWithExa(run.options);
+    assert.equal(run.queries[0], current);
+  }
+});
+
+test('combines complementary passages from the same page without duplicating its citation', async () => {
+  const initial = { ...target, highlights: ['甲市公布新版交通规定，实施日期见公告。'] };
+  const extra = { ...target, url: `${target.url}?utm_source=search#dates` };
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '施行日期' }, { sources: [1] }], [[initial], [extra]]);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
+  assert.match(response.evidence, /12 月 15 日施行/);
+  assert.match(response.evidence, /实施日期见公告/);
+});
+
+test('asks for an unknown subject without using Exa', async () => {
+  const run = mockResearch([], []);
+  run.options.messages = [turn(question)];
+  const response = await researchWithExa(run.options);
+  assert.ok('clarification' in response);
+  assert.match(response.clarification, /想查的是哪一个/);
+  assert.deepEqual(run.calls, []);
+});
+
+test('recovers from an unrelated first batch through a targeted supplemental search', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [], focus: '甲市交通部门实施日期' },
+    { sources: [1] }], [[wrong], [target]]);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
+  assert.equal(run.queries.length, 2);
+});
+
+test('keeps first-pass evidence when the supplemental request cannot reserve quota', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告' }], [[target]]);
+  let reservations = 0;
+  run.options.reserve = async () => {
+    if (++reservations > 1) throw new Error('本月已达到本机 Exa 搜索上限');
+  };
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.equal(response.citations[0].url, target.url);
+  assert.equal(run.queries.length, 1);
+});
+
+test('cancelling during review prevents supplemental search and answer generation', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告' }], [[target]]);
+  const decide = run.options.decide;
+  run.options.decide = async (instructions, input, signal) => {
+    const response = await decide(instructions, input, signal);
+    if (run.queries.length) run.controller.abort();
+    return response;
+  };
+  await assert.rejects(researchWithExa(run.options), { name: 'AbortError' });
+  assert.equal(run.queries.length, 1);
+});
+
+test('reads a selected page by URL, reviews its newer evidence and avoids unnecessary supplemental search', async () => {
+  const source = { ...target, url: `${target.url}#article`, highlights: ['甲市公布新版规定，施行日见正文。'] };
+  const latest = '甲市新版交通规定第十条：自 2026 年 12 月 15 日起施行。';
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [2], open: [2, 1], focus: '具体生效日期' },
+    { sources: [2] }], [[wrong, source]]);
+  const search = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, request) => {
+    if (!url.endsWith('/contents')) return search(url, request);
+    run.calls.push('contents');
+    assert.equal(request.redirect, 'error');
+    assert.equal(new Headers(request.headers).get('x-api-key'), key);
+    assert.deepEqual(JSON.parse(String(request.body)), {
+      urls: [target.url], highlights: { query: '甲市新版交通规定\n具体生效日期', maxCharacters: 1800 },
+      maxAgeHours: 0, livecrawlTimeout: 8000,
+    });
+    return Response.json({ results: [{ ...target, highlights: [latest] }], statuses: [{ id: target.url, status: 'success', source: 'crawled' }] });
+  };
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model', 'reserve', 'contents', 'model']);
+  assert.deepEqual(response.citations.map(({ url }) => url), [source.url]);
+  assert.ok(JSON.stringify(run.inputs.at(-1)).includes(latest));
+  assert.ok(response.evidence.includes(latest));
+  assert.equal(response.pageRead, 'fresh');
+});
+
+test('keeps cached and unavailable source status distinct, with no invented citation for another URL', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1, 2], open: [1, 2], focus: '具体生效日期' },
+    { sources: [1, 2] }], [[target, wrong]]);
+  const search = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, request) => url.endsWith('/contents') ? Response.json({
+    results: [target, { ...wrong, url: 'https://unrequested.example/' }],
+    statuses: [{ id: target.url, status: 'success', source: 'cached' }, { id: wrong.url, status: 'error' }],
+  }) : search(url, request);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.equal(response.pageRead, 'limited');
+  assert.match(response.evidence, /"pageStatus":"cached"/);
+  assert.match(response.evidence, /"pageStatus":"unavailable"/);
+  assert.deepEqual(response.citations.map(({ url }) => url), [target.url, wrong.url]);
+});
+
+test('can search for a missing fact after reading pages and caps both actions', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '生效日期' },
+    { sources: [1], open: [1], focus: '过渡期豁免' }, { sources: [1, 2], open: [2], focus: '更新公告' }], [[target], [wrong]]);
+  const search = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, request) => {
+    if (!url.endsWith('/contents')) return search(url, request);
+    run.calls.push('contents');
+    return Response.json({ results: [target], statuses: [{ id: target.url, status: 'success', source: 'crawled' }] });
+  };
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(run.calls.filter((call) => call !== 'model'), ['reserve', 'search', 'reserve', 'contents', 'reserve', 'search']);
+  assert.match(run.queries[1], /过渡期豁免/);
+  assert.equal(response.pageRead, 'fresh');
+});
+
+test('does not reserve or read credential-bearing or local page URLs and keeps search evidence', async () => {
+  const sources = [{ ...target, url: 'https://example.org/?access_token=private' }, { ...wrong, url: 'http://10.0.0.7/other' }];
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1, 2], open: [1, 2], focus: '具体生效日期' }], [sources]);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.equal(response.pageRead, 'unavailable');
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+});
+
+test('keeps search evidence if the page request cannot reserve usage', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '具体生效日期' }], [[target]]);
+  let reserved = false;
+  run.options.reserve = async () => {
+    if (reserved) throw new Error('本月已达到本机 Exa 用量上限');
+    reserved = true;
+  };
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.equal(response.pageRead, 'unavailable');
+  assert.equal(response.citations[0].url, target.url);
+  assert.equal(run.queries.length, 1);
+});
+
+test('stopping during a page read cancels the whole research operation', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '具体生效日期' }], [[target]]);
+  const search = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, request) => {
+    if (!url.endsWith('/contents')) return search(url, request);
+    run.controller.abort();
+    assert.equal(request.signal?.aborted, true);
+    return Response.json({ results: [target] });
+  };
+  await assert.rejects(researchWithExa(run.options), { name: 'AbortError' });
+});

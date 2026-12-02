@@ -36,7 +36,7 @@ export async function readExaUsage(store: UsageStore, now = new Date()): Promise
 
 export function assertExaBudget(count: number, limit: number): void {
   if (!isExaMonthlyLimit(limit) || count >= limit) {
-    throw new Error('本月已达到本机 Exa 搜索上限。请关闭联网搜索，或在设置中调整上限。');
+    throw new Error('本月已达到本机 Exa 用量上限。请关闭联网搜索，或在设置中调整上限。');
   }
 }
 

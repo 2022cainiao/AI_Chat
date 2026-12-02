@@ -16,6 +16,7 @@ const SETTINGS_KEY = 'ai-chat.settings.v1';
 const SECRET_KEY = 'ai-chat.provider.v1';
 const PROVIDERS_KEY = 'ai-chat.providers.v2';
 const SECURE_PROVIDERS_KEY = 'ai-chat.providers.secure.v2';
+const WEB_SEARCH_PREFERENCE_KEY = 'ai-chat.web-search-preference.v1';
 
 export function secureStorageAvailable(): Promise<boolean> {
   return SecureStore.isAvailableAsync();
@@ -87,6 +88,16 @@ export async function saveSettings(state: ProviderState): Promise<void> {
 
 const enqueueWrite = createHistoryWriteQueue();
 const enqueueExaUsage = createHistoryWriteQueue();
+const enqueueWebSearchPreference = createHistoryWriteQueue();
+
+export async function loadWebSearchPreference(): Promise<boolean | undefined> {
+  const value = await AsyncStorage.getItem(WEB_SEARCH_PREFERENCE_KEY);
+  return value === 'true' ? true : value === 'false' ? false : undefined;
+}
+
+export function saveWebSearchPreference(enabled: boolean) {
+  return enqueueWebSearchPreference(() => AsyncStorage.setItem(WEB_SEARCH_PREFERENCE_KEY, String(enabled)));
+}
 
 export function loadExaUsage() {
   return enqueueExaUsage(() => readExaUsage(AsyncStorage));

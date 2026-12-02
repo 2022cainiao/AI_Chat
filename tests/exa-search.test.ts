@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { countTokens } from 'gpt-tokenizer';
 
-import { makeExaQuery, parseExaResults, requestExaSearch } from '../src/lib/exa-search';
+import { buildExaEvidence, exaEvidenceBudget, makeExaQuery, readExaCandidates, requestExaSearch } from '../src/lib/exa-search';
 
 const exaKey = 'exa-test-secret';
 const modelKey = 'model-test-secret';
@@ -11,26 +12,46 @@ const result = {
   highlights: ['活动于 12 月 3 日开始。'],
 };
 
+function parseExaResults(payload: unknown, question: string, apiKeys: readonly string[], tokenBudget?: number) {
+  return buildExaEvidence(readExaCandidates(payload, apiKeys), question, tokenBudget);
+}
+
 test('uses only the current search text and removes saved keys before sending it', () => {
-  assert.equal(makeExaQuery(`  最新公告 ${modelKey} ${exaKey}  `, keys), '最新公告 [已隐藏] [已隐藏]');
+  assert.equal(makeExaQuery(`  版本公告 ${modelKey} ${exaKey}  `, keys).query, '版本公告 [已隐藏] [已隐藏]');
   assert.throws(() => makeExaQuery(exaKey, keys), /需要文字问题/);
   assert.throws(() => makeExaQuery('长'.repeat(2001), keys), /过长/);
 });
 
+test('adds source and date hints without changing explicit question constraints', () => {
+  const now = new Date(2026, 11, 3, 8);
+  const question = '今天是否宣布加税？限定 2025 年已实施的政策';
+  const plan = makeExaQuery(question, keys, 'news', now);
+  assert.equal(plan.question, question);
+  const { query } = plan;
+  assert.ok(query.startsWith(`${question}\n`));
+  assert.match(query, /官方公告.*提问日期：2026-12-03/s);
+  assert.match(makeExaQuery('最新公告', keys, undefined, now).query, /2026-12-03/);
+  assert.doesNotMatch(makeExaQuery('TypeScript 6.0 的 API', keys, 'code', now).query, /2026-12-03/);
+  const longQuestion = '字'.repeat(2000);
+  assert.equal(makeExaQuery(longQuestion, keys, 'news', now).query, longQuestion);
+});
+
 test('sends one Lite request with excerpts and keeps the Exa Key in the auth header', async () => {
   const calls: string[] = [];
-  const output = await requestExaSearch(async (url, init) => {
+  const candidates = await requestExaSearch(async (url, init) => {
     calls.push(url);
     assert.equal(init.method, 'POST');
     assert.equal(init.redirect, 'error');
     assert.equal(new Headers(init.headers).get('x-api-key'), exaKey);
     assert.deepEqual(JSON.parse(String(init.body)), {
-      query: '最新版本公告', type: 'lite', numResults: 5, contents: { highlights: true },
+      query: '最新版本公告', type: 'lite', numResults: 10, contents: { highlights: { maxCharacters: 1200 } },
     });
     return Response.json({ results: [result] });
   }, { query: '最新版本公告', apiKey: exaKey, apiKeys: keys, signal: new AbortController().signal });
+  const output = buildExaEvidence(candidates, '最新版本公告');
   assert.deepEqual(calls, ['https://api.exa.ai/search']);
   assert.deepEqual(output.citations, [{ url: result.url, title: '[1] 版本公告' }]);
+  assert.match(output.evidence, /^\n\n---\n以下为 AI Chat 自动检索的网页摘录/);
   assert.match(output.evidence, /2026-12-02.*活动于 12 月 3 日开始/);
 });
 
@@ -41,19 +62,71 @@ test('filters untrusted links and duplicate results and limits excerpts', () => 
     { ...result, url: `https://example.org/?key=${exaKey}` },
     { ...result, title: modelKey, highlights: [`${exaKey} ${'字'.repeat(800)}`] },
     result,
-    ...Array.from({ length: 8 }, (_, index) => ({ ...result, url: `https://example.org/${index}` })),
-  ] }, keys);
+    ...Array.from({ length: 6 }, (_, index) => ({ ...result, url: `https://example.org/${index}`, highlights: [`补充资料 ${index}`] })),
+  ] }, '最新公告', keys);
   assert.equal(parsed.citations.length, 5);
   assert.equal(parsed.citations[0].title, '[1] [已隐藏]');
-  assert.doesNotMatch(parsed.evidence, /exa-test-secret|model-test-secret|字{401}/);
-  assert.throws(() => parseExaResults({ results: [{ ...result, highlights: [] }] }, keys), /没有找到可用/);
-  assert.throws(() => parseExaResults({}, keys), /无法读取/);
+  assert.doesNotMatch(parsed.evidence, /exa-test-secret|model-test-secret|字{1201}/);
+  assert.throws(() => parseExaResults({ results: [{ ...result, highlights: [] }] }, '最新公告', keys), /没有找到可用/);
+  assert.throws(() => parseExaResults({}, '最新公告', keys), /无法读取/);
+});
+
+test('deduplicates syndicated passages and makes room for independent sources from the ten candidates', () => {
+  const others = Array.from({ length: 6 }, (_, index) => ({
+    ...result, url: `https://example.org/${index}`, highlights: [`相关技术补充 ${index}`],
+  }));
+  const independent = { ...result, url: 'https://authority.example/notice', highlights: ['官方发布的实际生效时间。'] };
+  const repeat = { ...result, url: 'https://repost.example/story' };
+  const parsed = parseExaResults({ results: [result, repeat, ...others, independent] }, '最新公告', keys);
+  assert.deepEqual(parsed.citations.slice(0, 3).map(({ url }) => url), [result.url, independent.url, others[0].url]);
+  assert.equal(parsed.citations.length, 5);
+  assert.doesNotMatch(parsed.evidence, /repost\.example/);
+});
+
+test('keeps destination matches ahead of generic travel results and rejects an unrelated batch', () => {
+  const unrelated = { ...result, url: 'https://city.example/peking', title: '北京南站地铁换乘', highlights: ['北京南站的地铁换乘路线。'] };
+  const target = { ...result, url: 'https://city.example/shanghai', title: '上海虹桥站地铁换乘', highlights: ['上海虹桥站有多条地铁换乘路线。'] };
+  const question = '上海虹桥站怎么换乘地铁？';
+  assert.deepEqual(parseExaResults({ results: [unrelated, target] }, question, keys).citations.map(({ url }) => url), [target.url]);
+  assert.throws(() => parseExaResults({ results: [unrelated] }, question, keys), /足够相关/);
+  assert.throws(() => parseExaResults({ results: [unrelated] }, '杭州西湖雷峰塔本周开放吗？', keys), /足够相关/);
+});
+
+test('prefers the named tool and exact requested version over a higher-ranked older tutorial', () => {
+  const sources = [
+    { ...result, url: 'https://guide.example/old', title: 'TypeScript 5.9 的 decorators', highlights: ['TypeScript 5.9 decorators 教程。'] },
+    { ...result, url: 'https://docs.example/current', title: 'TypeScript 6.0 decorators', highlights: ['TypeScript 6.0 decorators 使用说明。'] },
+  ];
+  const parsed = parseExaResults({ results: sources }, '`TypeScript` 6.0 的 decorators 怎么用？', keys);
+  assert.deepEqual(parsed.citations.map(({ url }) => url), [sources[1].url]);
+  const comparison = parseExaResults({ results: sources }, '`TypeScript` v5.9 和 v6.0 的 decorators 有什么变化？', keys);
+  assert.equal(comparison.citations.length, 2);
+});
+
+test('keeps distinct reports for decimal rates in a news query', () => {
+  const sources = [
+    { ...result, url: 'https://news.example/proposal', title: '关税拟加征 7.5%', highlights: ['加征关税幅度为 7.5 个百分点。'] },
+    { ...result, url: 'https://news.example/total', title: '关税最高 40.5%', highlights: ['关税合计最高 40.5%。'] },
+  ];
+  assert.equal(parseExaResults({ results: sources }, '关税 7.5% 是什么意思？', keys).citations.length, 2);
+});
+
+test('fits longer excerpts into the evidence budget and avoids spending quota without room for evidence', () => {
+  const long = { ...result, highlights: ['简要介绍。'.repeat(82) + '重要例外是旧版仍可使用。'] };
+  const parsed = parseExaResults({ results: [long] }, '最新公告', keys, 900);
+  assert.match(parsed.evidence, /重要例外是旧版仍可使用/);
+  const small = parseExaResults({ results: [long] }, '最新公告', keys, 192);
+  assert.ok(countTokens(small.evidence) <= 192);
+  assert.throws(() => exaEvidenceBudget(2000, {
+    id: 'latest', role: 'user', status: 'complete', content: '解释这张图',
+    image: { id: 'image', uri: 'file:///test.jpg', width: 100, height: 100, mimeType: 'image/jpeg' },
+  }), /空间不足/);
 });
 
 test('reports an exhausted Exa balance without retrying or exposing the response error', async () => {
   let calls = 0;
   const controller = new AbortController();
-  const options = { query: '今日消息', apiKey: exaKey, apiKeys: keys, signal: controller.signal };
+  const options = { question: '今日消息', query: '今日消息', apiKey: exaKey, apiKeys: keys, signal: controller.signal };
   const fetchSearch = async () => {
     calls++;
     return Response.json({ error: exaKey }, { status: 402 });

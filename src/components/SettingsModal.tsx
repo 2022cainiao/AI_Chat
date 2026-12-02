@@ -469,7 +469,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>独立联网搜索 · Exa Lite</Text>
-                  <Text style={styles.hint}>开启后，联网消息的当前问题会发给 Exa，网页摘录交给所选聊天模型。每条联网消息最多查一次。</Text>
+                  <Text style={styles.hint}>模型用本条问题和少量近期提问生成查询。每条消息最多补查一次、读取两个原页。每个 Exa 请求计入月度上限，原页读取在 Exa 账单按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
                   accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}
@@ -522,14 +522,14 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
                 </>
               )}
 
-              <Text style={styles.label}>每月搜索上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
+              <Text style={styles.label}>每月 Exa 请求上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
               <TextInput
-                accessibilityLabel="每月 Exa 搜索上限" style={styles.input} value={exaLimit}
+                accessibilityLabel="每月 Exa 请求上限" style={styles.input} value={exaLimit}
                 onChangeText={(value) => setExaLimit(value.replace(/\D/g, ''))} maxLength={4}
                 keyboardType="number-pad" editable={!pending}
               />
               <Text accessibilityLiveRegion="polite" style={styles.hint}>
-                {exaUsed === null ? '暂时无法读取本机搜索用量。' : `本机本月已登记 ${exaUsed} / ${providers.exa.monthlyLimit} 次。`}
+                {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月已登记 ${exaUsed} / ${providers.exa.monthlyLimit} 次。`}
                 {' '}按 UTC 月份计数，账户总用量以 Exa 账单为准。
               </Text>
               {exaFeedback ? <Text accessibilityRole="alert" style={styles.hint}>{exaFeedback}</Text> : null}

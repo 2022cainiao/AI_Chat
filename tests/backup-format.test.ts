@@ -61,7 +61,7 @@ test('preserves question mode and web citations in backup and removes credential
   const content = '搜索结果。';
   const apiKey = 'private-test-key';
   conversation.messages.push({ id: 'message-2', role: 'assistant', content, status: 'complete', webSearch: {
-    status: 'searched', citations: [
+    status: 'searched', pageRead: 'limited', citations: [
       { url: 'https://example.org/results', title: `网页 ${apiKey}`, end: content.length },
       { url: `https://example.org/?key=${apiKey}`, title: '有凭证的链接' },
     ],
@@ -73,7 +73,7 @@ test('preserves question mode and web citations in backup and removes credential
   assert.equal(messages[0].questionMode, 'game');
   assert.equal(messages[0].content, conversation.messages[0].content);
   assert.deepEqual(messages[1].webSearch, {
-    status: 'searched', citations: [{ url: 'https://example.org/results', title: '网页 [已隐藏]', end: content.length }],
+    status: 'searched', pageRead: 'limited', citations: [{ url: 'https://example.org/results', title: '网页 [已隐藏]', end: content.length }],
   });
   assert.equal(messages[2].questionMode, 'code');
   assert.doesNotMatch(strFromU8(unzipSync(archive)[CONVERSATION_PATH]), /private-test-key/);

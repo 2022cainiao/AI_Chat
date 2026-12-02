@@ -26,12 +26,14 @@ type Props = {
   provider: ProviderId;
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   exa?: { used: number | null; limit: number };
+  searchPreference?: boolean;
   busy: boolean;
   error: string;
   onSettings: () => void;
   onModels: () => void;
   onHistory: () => void;
   onDismissError: () => void;
+  onSearchPreferenceChange: (enabled: boolean) => void;
   onSend: (text: string, image?: ImageAttachment, webSearch?: boolean, mode?: QuestionMode) => boolean;
   onStop: () => void;
   onRetry: (webSearch?: boolean) => void;
@@ -63,7 +65,11 @@ function QuestionModeOptions({ modes, selected, onSelect }: {
 
 function webSearchLabel(message: ChatMessage): string {
   switch (message.webSearch?.status) {
-    case 'searched': return '已联网搜索';
+    case 'searched':
+      if (message.webSearch.pageRead === 'fresh') return '已联网搜索 · 已读取原页';
+      if (message.webSearch.pageRead === 'limited') return '已联网搜索 · 原页资料有限';
+      if (message.webSearch.pageRead === 'unavailable') return '已联网搜索 · 本次仅采用搜索摘录';
+      return '已联网搜索';
     case 'skipped': return '本次未执行网页搜索';
     case 'failed': return '联网搜索未完成';
     case 'pending': return message.status === 'streaming' ? '正在联网查询…' : '联网查询已停止';
@@ -72,7 +78,7 @@ function webSearchLabel(message: ChatMessage): string {
 }
 
 export function ChatScreen(props: Props) {
-  const { conversation, configured, model, busy, error, settings, exa } = props;
+  const { conversation, configured, model, busy, error, settings, exa, searchPreference } = props;
   const [text, setText] = useState('');
   const [image, setImage] = useState<ImageAttachment>();
   const [picking, setPicking] = useState(false);
@@ -82,13 +88,13 @@ export function ChatScreen(props: Props) {
   const [contextPreview, setContextPreview] = useState('');
   const [mode, setMode] = useState<QuestionMode>();
   const [modePickerOpen, setModePickerOpen] = useState(false);
-  const [searchOverride, setSearchOverride] = useState<boolean>();
   const [searchHelp, setSearchHelp] = useState(false);
   const [actionError, setActionError] = useState('');
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
   const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
-  const webSearch = searchAvailable && (searchOverride ?? selectedMode?.useSearch ?? false);
+  const webSearch = searchAvailable && (searchPreference ?? selectedMode?.useSearch ?? false);
+  const searchUnavailable = searchPreference === true && !searchAvailable;
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
@@ -102,7 +108,6 @@ export function ChatScreen(props: Props) {
   draftImage.current = image;
 
   useEffect(() => {
-    setSearchOverride(undefined);
     setSearchHelp(false);
     setActionError('');
   }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, usingExa]);
@@ -160,7 +165,6 @@ export function ChatScreen(props: Props) {
 
   function selectMode(next: QuestionMode | undefined) {
     setMode(next);
-    setSearchOverride(undefined);
     setSearchHelp(false);
     setModePickerOpen(false);
   }
@@ -170,10 +174,24 @@ export function ChatScreen(props: Props) {
     setModePickerOpen(true);
   }
 
+  function toggleSearch() {
+    setActionError('');
+    if (searchAvailable || searchUnavailable) {
+      props.onSearchPreferenceChange(!(webSearch || searchUnavailable));
+      setSearchHelp(false);
+    } else {
+      setSearchHelp((visible) => !visible);
+    }
+  }
+
   function send() {
     setActionError('');
     if (!configured) {
       props.onSettings();
+      return;
+    }
+    if (searchUnavailable) {
+      setActionError('当前模型无法联网。请切换支持搜索的模型，或关闭联网后发送。');
       return;
     }
     try {
@@ -203,7 +221,10 @@ export function ChatScreen(props: Props) {
     <SafeAreaView style={styles.page}>
       <View style={styles.headerBar}>
         <View style={styles.header}>
-          <Pressable style={styles.iconButton} accessibilityLabel="打开历史对话" onPress={props.onHistory} disabled={picking}>
+          <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel="打开对话菜单" disabled={picking} onPress={() => {
+            Keyboard.dismiss();
+            props.onHistory();
+          }}>
             <Ionicons name="menu-outline" size={25} color={colors.text} />
           </Pressable>
           <View style={styles.headerTitle}>
@@ -370,23 +391,22 @@ export function ChatScreen(props: Props) {
               </Pressable>
             ) : null}
             <Pressable
-              accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: webSearch, disabled: busy }}
+              accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: webSearch || searchUnavailable, disabled: busy }}
               style={[styles.searchToggle, webSearch && styles.searchActive]} disabled={busy}
-              onPress={() => {
-                setActionError('');
-                if (searchAvailable) setSearchOverride(!webSearch);
-                else setSearchHelp((visible) => !visible);
-              }}
+              onPress={toggleSearch}
             >
               <Ionicons name="globe-outline" size={17} color={searchAvailable ? colors.primary : colors.muted} />
-              <Text style={[styles.searchText, !searchAvailable && styles.footer]}>{webSearch ? '联网搜索已开启' : '联网搜索'}</Text>
+              <Text style={[styles.searchText, !searchAvailable && styles.footer]}>
+                {searchUnavailable ? '联网暂不可用' : webSearch ? (searchPreference ? '联网搜索已开启' : '联网 · 随场景') : '联网搜索'}
+              </Text>
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
-              {searchHelp && !searchAvailable
+              {searchUnavailable ? '当前配置无法搜索。点按关闭联网，或切换模型。'
+                : searchHelp && !searchAvailable
                 ? (configured ? `${webSearchSetupHint(settings)} 也可在设置中启用 Exa。` : '请先配置聊天模型和 API Key。')
-                : webSearch && exaRemaining === 0 ? '本月 Exa 搜索已达本机上限。关闭联网可继续聊天。'
+                : webSearch && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。关闭联网可继续聊天。'
                   : webSearch && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
-                    : webSearch ? (usingExa ? '本条使用 Exa Lite，会消耗搜索额度。' : '仅本条开启，可能增加 API 用量。')
+                    : webSearch ? (usingExa ? 'Exa 联网，按需补查或读取原页。' : '联网搜索可能增加 API 用量。')
                   : selectedMode?.useSearch ? '本条未开启联网搜索，时效信息无法实时核实。'
                     : 'AI 可能会出错，请核实重要信息。'}
             </Text>

@@ -55,7 +55,12 @@ export function isQuestionMode(value: unknown): value is QuestionMode {
   return typeof value === 'string' && Object.hasOwn(QUESTION_MODES, value);
 }
 
-function localTimeReference(now: Date): string {
+export function localDate(now: Date): string {
+  const pad = (number: number) => String(number).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+export function localTimeReference(now: Date): string {
   const offset = -now.getTimezoneOffset();
   const local = new Date(now.getTime() + offset * 60_000).toISOString().slice(0, 16).replace('T', ' ');
   const pad = (number: number) => String(number).padStart(2, '0');

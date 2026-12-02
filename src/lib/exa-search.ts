@@ -1,67 +1,178 @@
-import type { WebCitation } from '../types';
+import { countTokens } from 'gpt-tokenizer';
+import type { ChatMessage, WebCitation, WebSearch } from '../types';
+import { estimateMessageTokens, usableInputBudget } from './context';
+import { selectRelevantSources } from './exa-relevance';
+import { localDate } from './question-modes';
+import type { QuestionMode } from './question-modes';
 import { redactSecrets } from './redact-secrets';
 import { containsCredential, sourceUrl } from './web-search';
 
-const EXA_SEARCH_URL = 'https://api.exa.ai/search';
-const MAX_RESULTS = 5;
+const EXA_API = 'https://api.exa.ai';
+const CANDIDATE_COUNT = 10;
+const MAX_SOURCES = 5;
 const MAX_QUERY_LENGTH = 2000;
-const MAX_EXCERPT_LENGTH = 400;
+const MAX_EXCERPT_LENGTH = 1200;
+const MAX_PAGE_EXCERPT_LENGTH = 1800;
+export const MAX_EXA_PAGES = 2;
+const MAX_EVIDENCE_TOKENS = 2400;
+const EVIDENCE_HEADER = '\n\n---\n以下为 AI Chat 自动检索的网页摘录（Exa，JSON）\n';
+const RECENT_QUESTION = /今天|今日|昨天|昨日|明天|本周|这周|周末|本月|最新|近期|目前|现在|刚刚|\b(?:today|yesterday|tomorrow|latest|currently|recent|this (?:week|month|weekend))\b/i;
+const SOURCE_PREFERENCES: Record<QuestionMode, string> = {
+  game: '优先找该游戏指定平台和版本的官方补丁、游戏内公告，以及注明版本的社区攻略。',
+  code: '优先找指定库和版本的官方 API 文档、发行说明或项目仓库中的示例。',
+  travel: '优先找目的地官方景点、票务预约和公共交通信息。',
+  entertainment: '优先找主办方、场馆和官方票务的场次、日期和地点信息。',
+  knowledge: '优先找相关领域的权威参考资料。',
+  news: '优先找官方公告、当事方原始材料和有明确发布日期的独立报道。',
+};
 
 type SearchFetch = (url: string, init: RequestInit) => Promise<Pick<Response, 'ok' | 'status' | 'json'>>;
+type ExaRequest = { apiKey: string; apiKeys: readonly string[]; signal: AbortSignal };
+export type ExaSource = {
+  url: string; title: string; domain: string; date?: string; excerpt: string;
+  pageStatus?: 'crawled' | 'cached' | 'unknown' | 'unavailable';
+};
 
-export function makeExaQuery(text: string, apiKeys: readonly string[]): string {
-  const query = redactSecrets(text, apiKeys).trim();
-  if (!query || !query.replace(/\[已隐藏(?:密钥)?\]/g, '').trim()) {
+export function makeExaQuery(text: string, apiKeys: readonly string[], mode?: QuestionMode, now = new Date()) {
+  const question = redactSecrets(text, apiKeys).trim();
+  if (!question || !question.replace(/\[已隐藏(?:密钥)?\]/g, '').trim()) {
     throw new Error('Exa 搜索需要文字问题。请补充要搜索的内容，或关闭联网搜索。');
   }
-  if (query.length > MAX_QUERY_LENGTH) {
+  if (question.length > MAX_QUERY_LENGTH) {
     throw new Error('Exa 搜索问题过长。请缩短至 2,000 字符以内，或关闭联网搜索。');
   }
-  return query;
+  const dateHint = mode === 'news' || RECENT_QUESTION.test(question) ? `提问日期：${localDate(now)}。` : '';
+  // Keep the original question and its explicit constraints intact.
+  const hints = [mode ? SOURCE_PREFERENCES[mode] : '', dateHint].filter(Boolean).join(' ');
+  const query = hints && question.length + hints.length < MAX_QUERY_LENGTH ? `${question}\n${hints}` : question;
+  return { question, query };
 }
 
-export function parseExaResults(payload: unknown, apiKeys: readonly string[]) {
+export function exaEvidenceBudget(inputBudgetTokens: number, current: ChatMessage): number {
+  const available = usableInputBudget(inputBudgetTokens);
+  const budget = Math.min(MAX_EVIDENCE_TOKENS, Math.floor(available / 3), available - estimateMessageTokens(current) - 24);
+  if (budget < 192) throw new Error('当前消息留给网页资料的空间不足。请缩短消息、提高输入预算或关闭联网搜索。');
+  return budget;
+}
+
+function clipExcerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const clipped = text.slice(0, limit - 1);
+  const sentenceEnd = Math.max(clipped.lastIndexOf('。'), clipped.lastIndexOf('. '), clipped.lastIndexOf('\n'));
+  return `${(sentenceEnd >= limit * 0.7 ? clipped.slice(0, sentenceEnd + 1) : clipped.replace(/[\uD800-\uDBFF]$/, '')).trimEnd()}…`;
+}
+
+function readExcerpt(highlights: unknown, apiKeys: readonly string[], limit: number): string {
+  if (!Array.isArray(highlights)) return '';
+  const text = highlights.filter((part): part is string => typeof part === 'string').join('\n');
+  return clipExcerpt(redactSecrets(text, apiKeys).trim(), limit);
+}
+
+function sourceIdentity(href: string): string {
+  const url = new URL(href);
+  url.hash = '';
+  for (const key of new Set(url.searchParams.keys())) {
+    if (/^(?:utm_[a-z_]+|gclid|fbclid|msclkid)$/i.test(key)) url.searchParams.delete(key);
+  }
+  return url.href;
+}
+
+function passageIdentity(excerpt: string) {
+  return excerpt.normalize('NFKC').replace(/\s+/g, ' ').trim();
+}
+
+export function mergeExaSources(selected: ExaSource[], extra: ExaSource[]) {
+  const merged = new Map(selected.map((source) => [sourceIdentity(source.url), source]));
+  for (const source of extra) {
+    const key = sourceIdentity(source.url);
+    const previous = merged.get(key);
+    if (previous) {
+      if (previous.pageStatus && previous.pageStatus !== 'unavailable') continue;
+      const newerPassage = passageIdentity(source.excerpt);
+      if (passageIdentity(previous.excerpt).includes(newerPassage)) continue;
+      // A focused search can surface a different passage on the same page.
+      merged.set(key, { ...previous, excerpt: clipExcerpt(`${source.excerpt}\n${previous.excerpt}`, MAX_EXCERPT_LENGTH) });
+    } else if (![...merged.values()].some(({ excerpt }) => passageIdentity(excerpt) === passageIdentity(source.excerpt))) {
+      merged.set(key, source);
+    }
+  }
+  return [...merged.values()].slice(0, CANDIDATE_COUNT);
+}
+
+export function readExaCandidates(payload: unknown, apiKeys: readonly string[]) {
   const results = (payload as { results?: unknown } | null)?.results;
   if (!Array.isArray(results)) throw new Error('Exa 返回了无法读取的搜索结果。');
-  const citations: WebCitation[] = [];
-  const evidence = [];
+  const candidates: ExaSource[] = [];
   const seen = new Set<string>();
-  for (const result of results) {
+  const seenPassages = new Set<string>();
+  for (const result of results.slice(0, CANDIDATE_COUNT)) {
     const url = sourceUrl(result?.url);
-    if (!url || containsCredential(result.url, apiKeys) || seen.has(url.href)) continue;
+    if (!url || containsCredential(result.url, apiKeys)) continue;
+    const key = sourceIdentity(url.href);
+    if (seen.has(key)) continue;
     const title = (typeof result.title === 'string' && redactSecrets(result.title, apiKeys).trim() || url.hostname).slice(0, 180);
-    const excerpt = Array.isArray(result.highlights)
-      ? redactSecrets(result.highlights.filter((part: unknown) => typeof part === 'string').join('\n'), apiKeys).trim().slice(0, MAX_EXCERPT_LENGTH)
-      : '';
+    const excerpt = readExcerpt(result.highlights, apiKeys, MAX_EXCERPT_LENGTH);
     if (!excerpt) continue;
+    const passage = passageIdentity(excerpt);
+    if (seenPassages.has(passage)) continue;
     const date = typeof result.publishedDate === 'string' ? result.publishedDate.slice(0, 10) : '';
-    seen.add(url.href);
-    const source = citations.length + 1;
-    citations.push({ url: url.href, title: `[${source}] ${title}` });
-    evidence.push({ source, title, domain: url.hostname, date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined, excerpt });
-    if (citations.length === MAX_RESULTS) break;
+    seen.add(key);
+    seenPassages.add(passage);
+    candidates.push({ url: url.href, title, domain: url.hostname, date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined, excerpt });
   }
-  if (!citations.length) throw new Error('Exa 没有找到可用的网页摘录，可以调整问题或改用普通回复。');
-  return { citations, evidence: `\n\nApp 检索到的网页资料（JSON）\n${JSON.stringify(evidence)}` };
+  return candidates;
 }
 
-export async function requestExaSearch(
+export function buildExaEvidence(candidates: ExaSource[], question: string, tokenBudget = MAX_EVIDENCE_TOKENS, reviewed?: ExaSource[], requestedPages = 0) {
+  if (!candidates.length) throw new Error('Exa 没有找到可用的网页摘录，可以调整问题或改用普通回复。');
+  const selected = reviewed?.slice(0, MAX_SOURCES) ?? selectRelevantSources(question, candidates, MAX_SOURCES);
+  if (!selected.length) throw new Error('Exa 没有找到与问题足够相关的来源。请补充具体名称、地点、版本或日期后再试。');
+  const evidence: (Omit<ExaSource, 'url'> & { source: number })[] = [];
+  const citations: WebCitation[] = [];
+  const serialize = (entries: typeof evidence) => `${EVIDENCE_HEADER}${JSON.stringify(entries)}`;
+  let usedTokens = countTokens(serialize(evidence));
+  for (const [index, { url, ...entry }] of selected.entries()) {
+    const available = tokenBudget - usedTokens;
+    const allowance = Math.min(available, Math.max(150, Math.floor(available / (selected.length - index))));
+    let limit = entry.pageStatus && entry.pageStatus !== 'unavailable' ? MAX_PAGE_EXCERPT_LENGTH : MAX_EXCERPT_LENGTH;
+    while (limit >= 75 && allowance > 0) {
+      const item = { ...entry, source: citations.length + 1, excerpt: clipExcerpt(entry.excerpt, limit) };
+      const nextTokens = countTokens(serialize([...evidence, item]));
+      if (nextTokens - usedTokens <= allowance) {
+        evidence.push(item);
+        citations.push({ url, title: `[${item.source}] ${item.title}` });
+        usedTokens = nextTokens;
+        break;
+      }
+      limit = Math.floor(limit / 2);
+    }
+  }
+  if (!citations.length) throw new Error('输入预算不足以附上网页摘录，请提高输入预算或缩短问题。');
+  const readPages = evidence.filter(({ pageStatus }) => pageStatus && pageStatus !== 'unavailable');
+  const pageRead: WebSearch['pageRead'] = requestedPages === 0 ? undefined
+    : readPages.length === 0 ? 'unavailable'
+      : readPages.length === requestedPages && readPages.every(({ pageStatus }) => pageStatus === 'crawled') ? 'fresh' : 'limited';
+  return { citations, evidence: serialize(evidence), pageRead };
+}
+
+async function requestExa(
   fetchSearch: SearchFetch,
-  options: { query: string; apiKey: string; apiKeys: readonly string[]; signal: AbortSignal },
+  endpoint: 'search' | 'contents',
+  body: object,
+  { apiKey, signal }: ExaRequest,
 ) {
-  const { query, apiKey, apiKeys, signal } = options;
   signal.throwIfAborted();
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort);
-  const timeout = setTimeout(abort, 30_000);
+  const timeout = setTimeout(abort, endpoint === 'search' ? 30_000 : 15_000);
   try {
     let response: Awaited<ReturnType<SearchFetch>>;
     try {
-      response = await fetchSearch(EXA_SEARCH_URL, {
+      response = await fetchSearch(`${EXA_API}/${endpoint}`, {
         method: 'POST', redirect: 'error', signal: controller.signal,
         headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ query, type: 'lite', numResults: MAX_RESULTS, contents: { highlights: true } }),
+        body: JSON.stringify(body),
       });
     } catch {
       signal.throwIfAborted();
@@ -82,9 +193,60 @@ export async function requestExaSearch(
       throw new Error(controller.signal.aborted ? 'Exa 搜索超时，可以手动重试。' : 'Exa 返回了无法读取的搜索结果。');
     }
     signal.throwIfAborted();
-    return parseExaResults(payload, apiKeys);
+    return payload;
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', abort);
+  }
+}
+
+export async function requestExaSearch(fetchSearch: SearchFetch, options: ExaRequest & { query: string }) {
+  const payload = await requestExa(fetchSearch, 'search', {
+    query: options.query, type: 'lite', numResults: CANDIDATE_COUNT, contents: { highlights: { maxCharacters: MAX_EXCERPT_LENGTH } },
+  }, options);
+  return readExaCandidates(payload, options.apiKeys);
+}
+
+function pageAddress(value: unknown, apiKeys: readonly string[]) {
+  const url = sourceUrl(value);
+  if (!url || url.port || !url.hostname.includes('.') || !/[a-z]$/.test(url.hostname) ||
+      /\.(?:local|localhost|internal|home|lan)$/i.test(url.hostname) || containsCredential(url.href, apiKeys) ||
+      [...url.searchParams.keys()].some((key) => /token|signature|api[_-]?key|password|credential|^auth$|^key$/i.test(key))) return undefined;
+  url.hash = '';
+  return url.href.length <= 2048 ? url.href : undefined;
+}
+
+export async function requestExaPages(fetchSearch: SearchFetch, options: ExaRequest & {
+  sources: ExaSource[]; query: string; reserve: () => Promise<void>;
+}): Promise<ExaSource[]> {
+  const { sources, signal, apiKeys } = options;
+  const targets = sources.slice(0, MAX_EXA_PAGES).map((source) => ({ source, address: pageAddress(source.url, apiKeys) }));
+  const fallback = targets.map(({ source }): ExaSource => ({ ...source, pageStatus: 'unavailable' }));
+  const urls = [...new Set(targets.flatMap(({ address }) => address ? [address] : []))];
+  signal.throwIfAborted();
+  if (!urls.length) return fallback;
+  try {
+    await options.reserve();
+    const payload = await requestExa(fetchSearch, 'contents', {
+      urls, highlights: { query: redactSecrets(options.query, apiKeys), maxCharacters: MAX_PAGE_EXCERPT_LENGTH },
+      maxAgeHours: 0, livecrawlTimeout: 8_000,
+    }, options) as { results?: unknown; statuses?: unknown } | null;
+    if (!Array.isArray(payload?.results)) return fallback;
+    const results = payload.results.slice(0, MAX_EXA_PAGES);
+    const statuses = Array.isArray(payload.statuses) ? payload.statuses.slice(0, MAX_EXA_PAGES) : [];
+    return targets.map(({ source, address }, index) => {
+      if (!address) return fallback[index];
+      const response = results.find((item) => pageAddress(item?.url, apiKeys) === address);
+      const status = statuses.find((item) => pageAddress(item?.id, apiKeys) === address);
+      const excerpt = readExcerpt(response?.highlights, apiKeys, MAX_PAGE_EXCERPT_LENGTH);
+      if (!excerpt || status?.status === 'error') return fallback[index];
+      const pageStatus = status?.status === 'success' && (status.source === 'crawled' || status.source === 'cached')
+        ? status.source : 'unknown';
+      const date = typeof response?.publishedDate === 'string' ? response.publishedDate.slice(0, 10) : '';
+      return { ...source, excerpt, pageStatus, date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : source.date };
+    });
+  } catch {
+    signal.throwIfAborted();
+    return fallback;
   }
 }

@@ -132,6 +132,7 @@ export function containsCredential(url: string, apiKeys: readonly string[]): boo
 export function redactWebSearchSources(search: WebSearch, apiKeys: readonly string[]): WebSearch {
   return {
     status: search.status,
+    pageRead: search.pageRead,
     citations: search.citations?.filter(({ url }) => !containsCredential(url, apiKeys)).map(({ url, title, end }) => ({
       url, title: redactSecrets(title, apiKeys).slice(0, 300), end,
     })),
@@ -140,8 +141,10 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
 
 export function isWebSearch(value: unknown, contentLength: number): value is WebSearch {
   if (!value || typeof value !== 'object') return false;
-  const { status, citations } = value as WebSearch;
-  return ['pending', 'searched', 'skipped', 'failed'].includes(status) && (citations === undefined || (
+  const { status, citations, pageRead } = value as WebSearch;
+  return ['pending', 'searched', 'skipped', 'failed'].includes(status) &&
+    (pageRead === undefined || (status === 'searched' && ['fresh', 'limited', 'unavailable'].includes(pageRead))) &&
+    (citations === undefined || (
     Array.isArray(citations) && citations.length <= MAX_CITATIONS && citations.every((citation) =>
       citation && Boolean(sourceUrl(citation.url)) && typeof citation.title === 'string' && citation.title.length <= 300 &&
       (citation.end === undefined || (Number.isInteger(citation.end) && citation.end > 0 && citation.end <= contentLength)))

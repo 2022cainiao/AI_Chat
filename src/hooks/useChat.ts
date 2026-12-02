@@ -4,8 +4,9 @@ import { fetch } from 'expo/fetch';
 
 import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
-import { fetchProviderModels, requestCompletion, validateSettings } from '../services/openai';
+import { fetchProviderModels, requestCompletion, requestSearchDecision, validateSettings } from '../services/openai';
 import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
+import { loadWebSearchPreference, saveWebSearchPreference } from '../services/storage';
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
@@ -18,7 +19,8 @@ import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import type { QuestionMode } from '../lib/question-modes';
 import { assertWebSearchAvailable, limitWebSearchInput } from '../lib/web-search';
-import { makeExaQuery, requestExaSearch } from '../lib/exa-search';
+import { exaEvidenceBudget, makeExaQuery } from '../lib/exa-search';
+import { researchWithExa } from '../lib/exa-research';
 import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
@@ -31,6 +33,8 @@ export function useChat() {
   const settings = providers.profiles[providers.activeProvider];
   const exaEnabled = providers.exa.enabled && Boolean(providers.exa.apiKey);
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
+  const [searchPreference, setSearchPreference] = useState<boolean>();
+  const searchPreferenceRevision = useRef(0);
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
   const [conversation, setConversation] = useState<Conversation | undefined>();
   const [ready, setReady] = useState(false);
@@ -73,7 +77,8 @@ export function useChat() {
     let mounted = true;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     void loadExaUsage().then((usage) => { if (mounted) setExaUsage(usage); }).catch(() => undefined);
-    Promise.allSettled([loadSettings(), loadHistory(), secureStorageAvailable()]).then(async ([config, saved, secureStorage]) => {
+    const startup = [loadSettings(), loadHistory(), secureStorageAvailable(), loadWebSearchPreference()] as const;
+    Promise.allSettled(startup).then(async ([config, saved, secureStorage, search]) => {
       if (!mounted) {
         return;
       }
@@ -82,6 +87,9 @@ export function useChat() {
       }
       if (secureStorage.status === 'fulfilled') {
         setSecureStorageReady(secureStorage.value);
+      }
+      if (search.status === 'fulfilled') {
+        setSearchPreference(search.value);
       }
       if (saved.status === 'fulfilled') {
         historyWritable.current = true;
@@ -104,6 +112,8 @@ export function useChat() {
         setError('聊天记录无法读取。为避免覆盖旧记录，已暂停发送和历史修改。请先重启应用或恢复本地数据。');
       } else if (config.status === 'rejected') {
         setError('API 配置读取失败，请检查后重新保存配置。');
+      } else if (search.status === 'rejected') {
+        setError('联网偏好读取失败，当前按提问场景决定是否联网。');
       }
       if (!mounted) return;
       setReady(true);
@@ -261,7 +271,7 @@ export function useChat() {
     existingMemory: ConversationMemory | undefined,
     preparedContext: PreparedContext,
     webSearch: boolean,
-    exaQuery?: string,
+    exaPlan?: ReturnType<typeof makeExaQuery> & { tokenBudget: number },
   ) {
     const controller = new AbortController();
     request.current = controller;
@@ -284,14 +294,22 @@ export function useChat() {
     let content = '';
     try {
       let exaEvidence: string | undefined;
-      if (exaQuery !== undefined) {
-        const usage = await recordExaSearch(providers.exa.monthlyLimit, controller.signal);
-        setExaUsage(usage);
-        const result = await requestExaSearch(fetch, {
-          query: exaQuery, apiKey: providers.exa.apiKey, apiKeys: configuredKeys(), signal: controller.signal,
+      if (exaPlan) {
+        const result = await researchWithExa({
+          fetchSearch: fetch, plan: exaPlan, messages, apiKey: providers.exa.apiKey,
+          apiKeys: configuredKeys(), signal: controller.signal, inputBudgetTokens: settings.inputBudgetTokens,
+          decide: (instructions, input, signal) => requestSearchDecision(settings, instructions, input, signal),
+          async reserve() {
+            const usage = await recordExaSearch(providers.exa.monthlyLimit, controller.signal);
+            setExaUsage(usage);
+          },
         });
+        if ('clarification' in result) {
+          updateReply({ content: result.clarification, status: 'complete', webSearch: { status: 'skipped' } });
+          return;
+        }
         exaEvidence = result.evidence;
-        searchResult = { status: 'searched', citations: result.citations };
+        searchResult = { status: 'searched', citations: result.citations, pageRead: result.pageRead };
         updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;
@@ -318,7 +336,7 @@ export function useChat() {
           content += text;
           updateReply({ content });
         },
-        onWebSearch: webSearch && exaQuery === undefined ? (result) => {
+        onWebSearch: webSearch && !exaPlan ? (result) => {
           content = result.content;
           searchResult = result.webSearch;
           updateReply(result);
@@ -345,11 +363,15 @@ export function useChat() {
     const useExa = webSearch && exaEnabled;
     const nativeSearch = webSearch && !useExa;
     if (useExa && exaUsage) assertExaBudget(exaUsageCount(exaUsage), providers.exa.monthlyLimit);
-    const exaQuery = useExa ? makeExaQuery(messages.at(-1)?.content ?? '', configuredKeys()) : undefined;
+    const current = messages.at(-1);
+    const exaPlan = useExa && current ? {
+      ...makeExaQuery(current.content, configuredKeys(), current.questionMode),
+      tokenBudget: exaEvidenceBudget(settings.inputBudgetTokens, current),
+    } : undefined;
     const context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory);
     assertImageCompatibility(settings, context.messages);
     if (nativeSearch) assertWebSearchAvailable(settings, context.messages);
-    return { context, exaQuery };
+    return { context, exaPlan };
   }
 
   function send(content: string, image?: ImageAttachment, webSearch = false, questionMode?: QuestionMode): boolean {
@@ -366,10 +388,10 @@ export function useChat() {
       id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode,
     };
     const messages = [...(current?.messages ?? []), message];
-    const { context, exaQuery } = prepareReply(messages, current?.memory, webSearch);
+    const { context, exaPlan } = prepareReply(messages, current?.memory, webSearch);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
-    void generateReply(conversationId, messages, current?.memory, context, webSearch, exaQuery);
+    void generateReply(conversationId, messages, current?.memory, context, webSearch, exaPlan);
     return true;
   }
 
@@ -382,8 +404,8 @@ export function useChat() {
     const lastMessage = current?.messages.at(-1);
     if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
       const messages = current.messages.slice(0, -1);
-      const { context, exaQuery } = prepareReply(messages, current.memory, webSearch);
-      void generateReply(current.id, messages, current.memory, context, webSearch, exaQuery);
+      const { context, exaPlan } = prepareReply(messages, current.memory, webSearch);
+      void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan);
     }
   }
 
@@ -530,9 +552,20 @@ export function useChat() {
     }));
   }
 
+  function changeSearchPreference(enabled: boolean) {
+    const revision = ++searchPreferenceRevision.current;
+    setSearchPreference(enabled);
+    void saveWebSearchPreference(enabled).catch(() => {
+      if (revision === searchPreferenceRevision.current) {
+        setError('联网偏好保存失败，当前选择在本次打开 App 期间生效。');
+      }
+    });
+  }
+
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
     exaEnabled, exaUsage, saveExaSettings, deleteExaKey,
+    searchPreference, changeSearchPreference,
     conversation,
     configured: Boolean(settings.apiKey && settings.model),
     saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateProvider,

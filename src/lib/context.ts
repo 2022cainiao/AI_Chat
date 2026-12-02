@@ -19,7 +19,7 @@ function estimateAll(messages: ChatMessage[], memoryText: string): number {
   return 12 + textTokens(memoryText) + messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
 }
 
-function words(value: string): string[] {
+export function searchTerms(value: string): string[] {
   const pieces = value.toLocaleLowerCase().match(/[\p{Script=Han}]+|[\p{L}\p{N}]+/gu) ?? [];
   return pieces.flatMap((piece) => {
     if (!/\p{Script=Han}/u.test(piece)) return [piece];
@@ -38,9 +38,9 @@ function turns(messages: ChatMessage[]): ChatMessage[][] {
 }
 
 function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[][] {
-  const queryTerms = [...new Set(words(query))];
+  const queryTerms = [...new Set(searchTerms(query))];
   if (queryTerms.length === 0 || candidates.length === 0) return [];
-  const documents = candidates.map((turn) => words(turn.filter((message) => message.role === 'user').map((message) => message.content).join(' ')));
+  const documents = candidates.map((turn) => searchTerms(turn.filter((message) => message.role === 'user').map((message) => message.content).join(' ')));
   const termSets = documents.map((document) => new Set(document));
   const averageLength = Math.max(1, documents.reduce((sum, document) => sum + document.length, 0) / documents.length);
   const documentFrequency = new Map(queryTerms.map((term) => [term, termSets.filter((document) => document.has(term)).length]));
@@ -94,13 +94,17 @@ function getMemoryText(facts: MemoryFact[]): string {
 
 export type PreparedContext = { messages: ChatMessage[]; systemContext: string; summary: ContextSummary };
 
+export function usableInputBudget(inputBudgetTokens: number): number {
+  return Math.floor(Math.max(2000, Math.min(256000, inputBudgetTokens || 6000)) * 0.85);
+}
+
 export function prepareContext(
   source: ChatMessage[],
   settings: Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>,
   memory?: ConversationMemory,
   additionalInput = '',
 ): PreparedContext {
-  const budget = Math.floor(Math.max(2000, Math.min(256000, settings.inputBudgetTokens || 6000)) * 0.85);
+  const budget = usableInputBudget(settings.inputBudgetTokens);
   const additionalTokens = additionalInput ? textTokens(additionalInput) : 0;
   const facts = settings.autoMemory ? validFacts(memory, source).slice(-40) : [];
   const current = source.at(-1);

@@ -378,7 +378,11 @@ function parseConversation(value: unknown): Conversation {
       image: image ? { id: image.id, uri: image.uri, width: image.width, height: image.height, mimeType: image.mimeType } : undefined,
       context: context === undefined ? undefined : parseContext(context),
       ...(questionMode === undefined ? {} : { questionMode }),
-      webSearch: webSearch && { status: webSearch.status, citations: webSearch.citations?.map(({ url, title, end }) => ({ url, title, end })) },
+      webSearch: webSearch && {
+        status: webSearch.status,
+        ...(webSearch.pageRead === undefined ? {} : { pageRead: webSearch.pageRead }),
+        citations: webSearch.citations?.map(({ url, title, end }) => ({ url, title, end })),
+      },
     };
     byId.set(id, checked);
     return checked;

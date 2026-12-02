@@ -219,6 +219,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
     : deleteConfirmation ? '确认删除'
       : selection?.mode === 'delete' ? '选择要删除的对话'
         : selection?.mode === 'export' ? '选择要导出的对话' : '历史对话';
+  const showBackups = !searchFocused && (!needle || backupTask !== null);
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={close}>
@@ -269,6 +270,15 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
               </View>
             </View>
           ) : <>
+            {!selection ? (
+              <Pressable
+                accessibilityRole="button" accessibilityState={{ disabled: pending }} disabled={pending}
+                style={({ pressed }) => [styles.newChat, pressed && styles.pressed, pending && styles.disabled]} onPress={() => select(null)}
+              >
+                <Ionicons name="add" size={24} color={colors.onPrimary} />
+                <Text style={styles.newChatText}>新建对话</Text>
+              </Pressable>
+            ) : null}
             <View style={styles.searchSection}>
               <View style={styles.searchRow}>
                 <Ionicons name="search" size={20} color={colors.muted} />
@@ -296,43 +306,36 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
               ) : null}
             </View>
             {!selection ? (
-              <View style={styles.historyActions}>
-                {!searchFocused && !needle ? (
-                  <Pressable accessibilityRole="button" style={styles.newChat} onPress={() => select(null)} disabled={pending}>
-                    <Ionicons name="add" size={22} color={colors.primary} />
-                    <Text style={styles.newChatText}>新建对话</Text>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  accessibilityRole="button" style={[styles.batchDelete, (pending || history.conversations.length === 0) && styles.disabled]}
-                  disabled={pending || history.conversations.length === 0} onPress={() => {
-                    Keyboard.dismiss();
-                    setSearchFocused(false);
-                    setSelection({ mode: 'delete', ids: new Set() });
-                  }}
-                >
-                  <Ionicons name="trash-outline" size={19} color={colors.danger} />
-                  <Text style={[styles.backupActionText, styles.dangerText]}>批量删除</Text>
-                </Pressable>
-              </View>
-            ) : null}
-            {!selection && !searchFocused && (!needle || backupTask !== null) ? (
               <View style={styles.backupSection}>
-                <View style={styles.backupActions}>
-                  <Pressable style={styles.backupAction} accessibilityRole="button" onPress={() => setSelection({ mode: 'export', ids: new Set() })} disabled={pending || Platform.OS === 'web' || history.conversations.length === 0}>
-                    <Ionicons name="archive-outline" size={19} color={colors.primary} />
-                    <Text style={styles.backupActionText}>导出备份</Text>
-                  </Pressable>
-                  <Pressable style={styles.backupAction} onPress={importBackup} disabled={pending || Platform.OS === 'web'}>
-                    {backupTask === 'import' ? <ActivityIndicator size="small" color={colors.primary} /> : <Ionicons name="download-outline" size={19} color={colors.primary} />}
-                    <Text style={styles.backupActionText}>恢复备份</Text>
+                <View style={styles.historyActions}>
+                  {showBackups ? <>
+                    <Pressable style={[styles.backupAction, styles.historyAction]} accessibilityRole="button" onPress={() => setSelection({ mode: 'export', ids: new Set() })} disabled={pending || Platform.OS === 'web' || history.conversations.length === 0}>
+                      <Ionicons name="archive-outline" size={18} color={colors.primary} />
+                      <Text style={[styles.backupActionText, styles.historyActionText]}>导出备份</Text>
+                    </Pressable>
+                    <Pressable style={[styles.backupAction, styles.historyAction]} accessibilityRole="button" onPress={importBackup} disabled={pending || Platform.OS === 'web'}>
+                      {backupTask === 'import' ? <ActivityIndicator size="small" color={colors.primary} /> : <Ionicons name="download-outline" size={18} color={colors.primary} />}
+                      <Text style={[styles.backupActionText, styles.historyActionText]}>恢复备份</Text>
+                    </Pressable>
+                  </> : null}
+                  <Pressable
+                    accessibilityRole="button" style={[styles.backupAction, styles.historyAction, styles.batchDelete, !showBackups && styles.loneHistoryAction,
+                      (pending || history.conversations.length === 0) && styles.disabled]}
+                    disabled={pending || history.conversations.length === 0} onPress={() => {
+                      Keyboard.dismiss();
+                      setSearchFocused(false);
+                      setSelection({ mode: 'delete', ids: new Set() });
+                    }}
+                  >
+                    <Ionicons name="trash-outline" size={18} color={colors.danger} />
+                    <Text style={[styles.backupActionText, styles.historyActionText, styles.dangerText]}>批量删除</Text>
                   </Pressable>
                 </View>
-                <Text style={styles.backupHint}>
+                {showBackups ? <Text style={styles.backupHint}>
                   {Platform.OS === 'web'
                     ? '备份和恢复请在手机端使用。'
                     : '备份上限 100 MB，恢复会跳过同一文件中已恢复的对话。'}
-                </Text>
+                </Text> : null}
               </View>
             ) : null}
             {selection ? (
@@ -421,11 +424,14 @@ const styles = StyleSheet.create({
   searchFeedback: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
   actionForm: { padding: 20, gap: 12 },
   renameInput: { minHeight: 48, paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: 13, color: colors.text, fontFamily: fonts.regular, fontSize: 16 },
-  historyActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, marginHorizontal: 20, marginVertical: 12 },
-  newChat: { flex: 1, flexDirection: 'row', gap: 8, alignItems: 'center', backgroundColor: colors.primarySoft, minHeight: 48, padding: 10, borderRadius: 13, borderWidth: 1, borderColor: colors.border },
-  newChatText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.primary },
-  batchDelete: { flexDirection: 'row', gap: 6, alignItems: 'center', minHeight: 48, paddingHorizontal: 10, borderRadius: 13, backgroundColor: colors.dangerSoft },
-  backupSection: { marginHorizontal: 20, marginBottom: 12 },
+  historyActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 },
+  historyAction: { flexBasis: 88, flexGrow: 1, paddingHorizontal: 6, paddingVertical: 6, gap: 4 },
+  loneHistoryAction: { flexGrow: 0, minWidth: 108 },
+  historyActionText: { flexShrink: 1 },
+  newChat: { flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', minHeight: 52, marginHorizontal: 20, marginTop: 12, padding: 10, borderRadius: 14, backgroundColor: colors.primary },
+  newChatText: { flexShrink: 1, fontFamily: fonts.semibold, fontSize: 16, color: colors.onPrimary },
+  batchDelete: { backgroundColor: colors.dangerSoft },
+  backupSection: { marginHorizontal: 20, marginVertical: 12 },
   backupActions: { flexDirection: 'row', gap: 10 },
   backupAction: { flex: 1, minHeight: 46, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 13 },
   backupActionText: { fontFamily: fonts.medium, fontSize: 13, color: colors.primary },
@@ -436,6 +442,7 @@ const styles = StyleSheet.create({
   selectionButtonText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.onPrimary },
   deleteButton: { backgroundColor: colors.danger },
   dangerText: { color: colors.danger },
+  pressed: { opacity: 0.85 },
   disabled: { opacity: 0.5 },
   hint: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, paddingHorizontal: 22, paddingBottom: 12 },
   list: { paddingHorizontal: 20, paddingBottom: 24 },
