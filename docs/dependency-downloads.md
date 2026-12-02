@@ -6,6 +6,9 @@
 
 | 名称 | 版本 | 来源 | 用途 | 保存位置 | 后续处理 |
 | --- | --- | --- | --- | --- | --- |
+| `expo` | 58.1.1（原 58.1.0），2026-12-03 | npm，见 `package-lock.json` | Expo SDK 补丁更新，满足 CI 依赖兼容性检查 | `node_modules/expo`、本机 npm 缓存 | 保留，应用运行与构建依赖。安装缓存可重新下载 |
+| `expo-file-system` | 58.0.16（原 58.0.15），2026-12-03 | npm，见 `package-lock.json` | 文件系统补丁更新，满足 CI 依赖兼容性检查，用于图片和备份读写 | `node_modules/expo-file-system`、本机 npm 缓存 | 保留，文件读写运行依赖。安装缓存可重新下载 |
+| Expo 补丁升级的间接依赖 | 2026-12-03，按 `package-lock.json` 锁定，含 Expo CLI、Expo Modules Core、Metro 和平台可选包 | npm，版本及来源见 `package-lock.json` | 为更新后的 Expo SDK 提供运行、打包与类型支持 | `node_modules`、本机 npm 缓存 | 由 npm 按锁文件管理。安装缓存可重新下载 |
 | `expo-sharing` | 58.0.24 | npm，见 `package-lock.json` | 通过 Android 与 iOS 系统分享菜单导出备份 ZIP | `node_modules/expo-sharing` | 保留，备份功能运行依赖 |
 | `fflate` | 0.8.3 | npm，见 `package-lock.json` | 生成和校验 ZIP 备份归档 | `node_modules/fflate` | 保留，备份格式运行依赖 |
 | `@types/node` | 26.6.11 | npm，见 `package-lock.json` | 为 `node:test` 自动化测试提供 TypeScript 类型 | `node_modules/@types/node` | 保留，开发时类型检查依赖 |
