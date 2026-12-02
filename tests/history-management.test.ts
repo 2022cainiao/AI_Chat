@@ -226,10 +226,13 @@ test('retries unfinished body cleanup without deleting conversations that are st
 });
 
 test('retains candidate images when a remaining conversation cannot be read', async () => {
-  const { store, data, fixture, kept, active, removedImages, load, removeImage } = setupDeletion();
+  const { store, data, fixture, kept, active, second, exclusive, reads, removedImages, load, removeImage } = setupDeletion();
+  const unverifiedImage = { ...exclusive, id: 'unverified', uri: 'file:///unverified.jpg' };
+  data.set(conversationKey(second.id), JSON.stringify({ ...second, messages: [{ ...second.messages[0], image: unverifiedImage }] }));
   data.delete(conversationKey(kept.id));
-  const result = await deleteConversationRecords(store, fixture, new Set(['second']), load, removeImage);
+  const result = await deleteConversationRecords(store, fixture, new Set([second.id]), load, removeImage);
   assert.equal(result.cleanupPending, true);
   assert.equal(result.history.activeId, active.id);
+  assert.deepEqual(reads, [second.id, active.id, kept.id]);
   assert.deepEqual(removedImages, []);
 });
