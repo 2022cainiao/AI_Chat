@@ -104,6 +104,8 @@ API 配置中的「整理较早对话」默认关闭。开启后，每当有足�
 
 ## 构建安卓 APK
 
+推送到 `main` 后，GitHub Actions 会自动构建可直接安装的 Android 预览 APK。登录 GitHub，打开成功的运行记录，在 Artifacts 区域下载 `AI-Chat-android-preview`，解压后安装 `AI-Chat-android-preview.apk`。压缩包内含 `SHA256SUMS.txt`，产物保留 7 天。也可以在工作流页面手动运行。 [Android preview APK 工作流](https://github.com/2022cainiao/AI_Chat/actions/workflows/android-apk.yml)
+
 项目已提供 EAS 的 `preview` 配置。使用自己的 Expo 账号登录并关联项目后，可以执行以下命令。
 
 ```sh

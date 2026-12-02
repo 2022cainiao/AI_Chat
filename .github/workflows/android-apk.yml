@@ -2,7 +2,7 @@ name: Android preview APK
 
 on:
   push:
-    branches: ['codex/android-apk-*']
+    branches: [main, 'codex/android-apk-*']
   workflow_dispatch:
 
 permissions:
