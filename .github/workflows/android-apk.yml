@@ -34,7 +34,13 @@ jobs:
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           export JAVA_HOME="$JAVA_HOME_17_X64"
-          sdkmanager --install 'platforms;android-37' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+          test -x "$sdkmanager"
+          packages=('build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1')
+          if [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ] && [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ]; then
+            packages+=('platforms;android-37.0')
+          fi
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "${packages[@]}"
 
       - name: Generate the Android project
         run: npx --no-install expo prebuild --platform android --no-install
