@@ -56,6 +56,8 @@ test('sends the relay model with web_search and requires evidence of a completed
   assert.deepEqual(body.tools, [{ type: 'web_search' }]);
   assert.ok('tool_choice' in body);
   assert.equal(body.tool_choice, 'required');
+  assert.equal(body.max_tool_calls, 3);
+  assert.equal(body.max_output_tokens, relay.outputBudgetTokens);
   assert.doesNotMatch(JSON.stringify(body), /test-key|apiKey/);
 
   const results: ReturnType<typeof parseWebSearchResult>[] = [];
@@ -70,6 +72,26 @@ test('sends the relay model with web_search and requires evidence of a completed
   assert.equal(results[1].webSearch.status, 'skipped');
   await assert.rejects(readWebSearchResponse(Response.json({ choices: [{ message: { content: answer } }] }), options), /Responses/);
   await assert.rejects(readWebSearchResponse(new Response('<html>'), options), /Responses/);
+});
+
+test('uses the verified minimal Responses request for the opted-in Hi-Code domestic endpoint', () => {
+  const relay = { ...openAI, model: 'gpt-6.1-sol', baseUrl: 'https://api-cn.hi-code.cc/v1', relayWebSearch: true };
+  const endpoint = assertWebSearchAvailable(relay, []);
+  assert.equal(endpoint.url, 'https://api-cn.hi-code.cc/v1/responses');
+  assert.equal(endpoint.requireSearch, true);
+  const messages = [{ role: 'user' as const, content: '查今天的公告' }];
+  const body = buildWebSearchBody(relay, endpoint, messages, '', true);
+  assert.deepEqual(Object.keys(body).sort(), ['input', 'instructions', 'model', 'store', 'stream', 'tools']);
+  assert.equal(body.model, relay.model);
+  assert.deepEqual(body.input, messages);
+  assert.deepEqual(body.tools, [{ type: 'web_search' }]);
+  assert.ok('store' in body);
+  assert.equal(body.store, false);
+  assert.equal(body.stream, true);
+
+  const differentHost = { ...relay, baseUrl: 'https://api-cn.hi-code.cc.example/v1' };
+  assert.ok('max_tool_calls' in buildWebSearchBody(differentHost, assertWebSearchAvailable(differentHost, []), messages, '', true));
+  assert.equal(getWebSearchEndpoint({ ...relay, relayWebSearch: false }), undefined);
 });
 
 test('uses provider-specific tools and preserves text and image input', () => {
@@ -122,6 +144,25 @@ test('streams partial Chinese text and applies final citations using Unicode off
   assert.deepEqual(finals, [{ content: answer, webSearch: { status: 'searched', citations: [
     { title: '官方资料', url: 'https://example.org/source', end: answer.length },
   ] } }]);
+});
+
+test('recognizes a completed search event when the relay final output only carries the cited answer', async () => {
+  const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  const options = {
+    apiKey: '', requireSearch: true, signal: new AbortController().signal,
+    onDelta: () => undefined, onResult: (final: ReturnType<typeof parseWebSearchResult>) => { finals.push(final); },
+  };
+  const final = { ...result, output: result.output.slice(1) };
+  await readWebSearchResponse(streamedEvents([
+    { type: 'response.web_search_call.completed', item_id: 'search-1' },
+    { type: 'response.completed', response: final },
+  ]), options);
+  assert.equal(finals[0].webSearch.status, 'searched');
+  assert.equal(finals[0].webSearch.citations?.[0].url, 'https://example.org/source');
+  await assert.rejects(readWebSearchResponse(streamedEvents([
+    { type: 'response.web_search_call.in_progress', item_id: 'search-1' },
+    { type: 'response.completed', response: final },
+  ]), options), /未完成网页搜索/);
 });
 
 test('labels skipped or failed searches and rejects unsafe citation URLs', () => {

@@ -23,8 +23,8 @@ type Props = {
   exaUsed: number | null;
   onSave: (config: ProviderConfig, replacement: string) => Promise<void>;
   onDeleteKey: (provider: ProviderId) => Promise<void>;
-  onSaveExa: (enabled: boolean, monthlyLimit: number, replacement: string) => Promise<void>;
-  onDeleteExaKey: () => Promise<void>;
+  onSaveExa: (provider: ProviderId, enabled: boolean, monthlyLimit: number, replacement: string) => Promise<void>;
+  onDeleteExaKey: (provider: ProviderId) => Promise<void>;
   onTestConnection: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<void>;
   onGetModels: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<ModelInfo[]>;
   onClose: () => void;
@@ -49,12 +49,14 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
   const [search, setSearch] = useState('');
   const activeRequest = useRef<AbortController | null>(null);
   const pending = task !== null || busy;
-  const [exaEnabled, setExaEnabled] = useState(providers.exa.enabled);
-  const [exaLimit, setExaLimit] = useState(String(providers.exa.monthlyLimit));
+  const exa = providers.exa[selectedProvider];
+  const [exaDrafts, setExaDrafts] = useState<Partial<Record<ProviderId, { enabled?: boolean; limit?: string }>>>({});
+  const exaEnabled = exaDrafts[selectedProvider]?.enabled ?? exa.enabled;
+  const exaLimit = exaDrafts[selectedProvider]?.limit ?? String(exa.monthlyLimit);
   const [exaReplacement, setExaReplacement] = useState('');
   const [exaKeyAction, setExaKeyAction] = useState<'replace' | 'delete' | null>(null);
   const [exaFeedback, setExaFeedback] = useState('');
-  const exaDirty = exaEnabled !== providers.exa.enabled || exaLimit !== String(providers.exa.monthlyLimit) || Boolean(exaReplacement.trim());
+  const exaDirty = exaEnabled !== exa.enabled || exaLimit !== String(exa.monthlyLimit) || Boolean(exaReplacement.trim());
   const canSaveExa = !pending && exaDirty && exaKeyAction !== 'delete' && (exaKeyAction !== 'replace' || Boolean(exaReplacement.trim()));
   const hasKey = providers.hasKey[selectedProvider];
   const canSave = !pending && !confirmingDelete && (!editingKey || Boolean(replacement.trim()));
@@ -80,8 +82,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
       setSelectingModel(false);
       setSearch('');
       setTask(null);
-      setExaEnabled(providers.exa.enabled);
-      setExaLimit(String(providers.exa.monthlyLimit));
+      setExaDrafts({});
       setExaReplacement('');
       setExaKeyAction(null);
       setExaFeedback('');
@@ -123,6 +124,9 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
     setEditingKey(false);
     setConfirmingDelete(false);
     setKeyFeedback('');
+    setExaReplacement('');
+    setExaKeyAction(null);
+    setExaFeedback('');
   }
 
   async function save() {
@@ -150,12 +154,11 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
     setExaFeedback('');
     try {
       if (remove) {
-        await onDeleteExaKey();
-        setExaEnabled(false);
-        setExaLimit(String(providers.exa.monthlyLimit));
+        await onDeleteExaKey(selectedProvider);
       } else {
-        await onSaveExa(exaEnabled, Number(exaLimit), exaReplacement);
+        await onSaveExa(selectedProvider, exaEnabled, Number(exaLimit), exaReplacement);
       }
+      setExaDrafts((previous) => ({ ...previous, [selectedProvider]: undefined }));
       setExaReplacement('');
       setExaKeyAction(null);
       setExaFeedback(remove ? 'Exa Key 已删除。' : 'Exa 搜索设置已保存。');
@@ -468,18 +471,20 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
             <View style={styles.exaSection}>
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
-                  <Text style={styles.providerName}>独立联网搜索 · Exa Lite</Text>
+                  <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · Exa 联网搜索</Text>
                   <Text style={styles.hint}>模型用本条问题和少量近期提问生成查询。每条消息最多补查一次、读取两个原页。每个 Exa 请求计入月度上限，原页读取在 Exa 账单按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
                   accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}
                   trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
-                  onValueChange={setExaEnabled}
+                  onValueChange={(enabled) => setExaDrafts((previous) => ({
+                    ...previous, [selectedProvider]: { ...previous[selectedProvider], enabled },
+                  }))}
                 />
               </View>
 
               <Text style={styles.label}>Exa API Key</Text>
-              {providers.exa.hasKey && exaKeyAction !== 'replace' ? (
+              {exa.hasKey && exaKeyAction !== 'replace' ? (
                 <>
                   <View style={styles.savedKey} accessible accessibilityLabel="Exa API Key 已保存，内容已隐藏">
                     <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
@@ -525,12 +530,14 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
               <Text style={styles.label}>每月 Exa 请求上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
               <TextInput
                 accessibilityLabel="每月 Exa 请求上限" style={styles.input} value={exaLimit}
-                onChangeText={(value) => setExaLimit(value.replace(/\D/g, ''))} maxLength={4}
+                onChangeText={(value) => setExaDrafts((previous) => ({
+                  ...previous, [selectedProvider]: { ...previous[selectedProvider], limit: value.replace(/\D/g, '') },
+                }))} maxLength={4}
                 keyboardType="number-pad" editable={!pending}
               />
               <Text accessibilityLiveRegion="polite" style={styles.hint}>
-                {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月已登记 ${exaUsed} / ${providers.exa.monthlyLimit} 次。`}
-                {' '}按 UTC 月份计数，账户总用量以 Exa 账单为准。
+                {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月合计 ${exaUsed} 次，${PROVIDER_NAMES[selectedProvider]} 的上限为 ${exa.monthlyLimit} 次。`}
+                {' '}两套配置都使用本机总用量计数，按 UTC 月份统计。
               </Text>
               {exaFeedback ? <Text accessibilityRole="alert" style={styles.hint}>{exaFeedback}</Text> : null}
               <Pressable accessibilityRole="button" style={[styles.primary, !canSaveExa && styles.disabled]} disabled={!canSaveExa} onPress={() => void saveExa()}>

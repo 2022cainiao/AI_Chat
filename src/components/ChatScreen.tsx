@@ -1,5 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef } from 'react';
 import {
   ActivityIndicator, Alert, FlatList, Image, Keyboard, KeyboardAvoidingView, Modal,
@@ -27,6 +27,7 @@ type Props = {
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   exa?: { used: number | null; limit: number };
   searchPreference?: boolean;
+  reopenChat: number;
   busy: boolean;
   error: string;
   onSettings: () => void;
@@ -43,6 +44,7 @@ const MODE_ICONS = {
   game: 'game-controller-outline', code: 'code-slash-outline',
   travel: 'map-outline', entertainment: 'ticket-outline', knowledge: 'bulb-outline', news: 'newspaper-outline',
 } as const;
+const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0, autoscrollToTopThreshold: 120 };
 
 function QuestionModeOptions({ modes, selected, onSelect }: {
   modes: readonly QuestionMode[];
@@ -98,14 +100,18 @@ export function ChatScreen(props: Props) {
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
+  // The latest message is at offset zero, even before older rows are measured.
+  const messages = useMemo(() => conversation?.messages.slice().reverse() ?? [], [conversation?.messages]);
   const { width } = useWindowDimensions();
   const imageWidth = Math.min(300, width - 116);
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
-  const lastLayoutMessages = useRef<ChatMessage[] | undefined>(undefined);
-  const followOutput = useRef(true);
   const draftImage = useRef(image);
   draftImage.current = image;
+
+  useEffect(() => {
+    list.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [props.reopenChat]);
 
   useEffect(() => {
     setSearchHelp(false);
@@ -201,7 +207,7 @@ export function ChatScreen(props: Props) {
         setInputHeight(46);
         setImage(undefined);
         selectMode(undefined);
-        followOutput.current = true;
+        list.current?.scrollToOffset({ offset: 0, animated: false });
       }
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : '无法发送消息，请检查 API 配置。');
@@ -254,20 +260,11 @@ export function ChatScreen(props: Props) {
       {/* Edge-to-edge Android windows can report the keyboard without resizing the chat area. */}
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
         <FlatList
-          ref={list} data={conversation?.messages ?? []} keyExtractor={(item) => item.id}
-          style={styles.flex} contentContainerStyle={styles.messages}
+          ref={list} data={messages} keyExtractor={(item) => item.id}
+          inverted={hasMessages}
+          maintainVisibleContentPosition={hasMessages && Platform.OS !== 'web' ? KEEP_VISIBLE_MESSAGE : undefined}
+          style={styles.flex} contentContainerStyle={[styles.messages, hasMessages && styles.invertedMessages]}
           keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-          onScroll={({ nativeEvent }) => {
-            followOutput.current = nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height - nativeEvent.contentOffset.y < 120;
-          }}
-          scrollEventThrottle={100}
-          onContentSizeChange={() => {
-            const messagesChanged = lastLayoutMessages.current !== conversation?.messages;
-            lastLayoutMessages.current = conversation?.messages;
-            if (hasMessages && messagesChanged && followOutput.current) {
-              list.current?.scrollToEnd({ animated: false });
-            }
-          }}
           ListEmptyComponent={
             <View style={styles.empty}>
               <Text accessibilityRole="header" style={styles.emptyTitle}>今天想查什么？</Text>
@@ -324,7 +321,7 @@ export function ChatScreen(props: Props) {
                   <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
                 ) : null}
                 {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
-                {!busy && index === (conversation?.messages.length ?? 0) - 1 && ['error', 'cancelled'].includes(item.status) ? (
+                {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
                   <View style={styles.retryActions}>
                     <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
                       <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>{item.webSearch ? '普通重试' : '重试'}</Text>
@@ -463,6 +460,7 @@ const styles = StyleSheet.create({
   errorBanner: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: colors.dangerSoft, padding: 12 },
   errorText: { flex: 1, fontFamily: fonts.regular, color: colors.danger, fontSize: 13 },
   messages: { flexGrow: 1, paddingHorizontal: 16, paddingTop: 24, paddingBottom: 12, maxWidth: 800, width: '100%', alignSelf: 'center' },
+  invertedMessages: { paddingTop: 12, paddingBottom: 24 },
   empty: { flex: 1, justifyContent: 'center', gap: 16, paddingBottom: 16 },
   emptyTitle: { fontFamily: fonts.semibold, fontSize: 23, color: colors.text },
   modeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },

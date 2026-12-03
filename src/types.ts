@@ -14,11 +14,13 @@ export type ProviderSettings = {
   outputBudgetTokens: number;
 };
 
+export type ExaSettings = { apiKey: string; enabled: boolean; monthlyLimit: number };
+
 export type ProviderState = {
   version: 2;
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderSettings>;
-  exa: { apiKey: string; enabled: boolean; monthlyLimit: number };
+  exaByProvider: Record<ProviderId, ExaSettings>;
 };
 
 export type ImageAttachment = {

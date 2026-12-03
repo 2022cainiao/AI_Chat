@@ -7,9 +7,9 @@ import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDe
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
 import { readExaUsage, reserveExaSearch } from '../lib/exa-usage';
-import { restoreProviderState, withoutApiKeys } from '../lib/providers';
+import { PROVIDERS, restoreProviderState, withoutApiKeys } from '../lib/providers';
 import { createId } from '../types';
-import type { ChatHistory, Conversation, ProviderState } from '../types';
+import type { ChatHistory, Conversation, ProviderId, ProviderState } from '../types';
 import { removeBackupImages, removeImage } from './images';
 
 const SETTINGS_KEY = 'ai-chat.settings.v1';
@@ -55,7 +55,7 @@ export async function loadSettings(): Promise<ProviderState> {
     const metadata = await AsyncStorage.getItem(PROVIDERS_KEY);
     const legacySettings = await AsyncStorage.getItem(SETTINGS_KEY);
     const state = restoreProviderState(metadata ? JSON.parse(metadata) : null);
-    state.exa = { ...state.exa, apiKey: '', enabled: false };
+    state.exaByProvider = withoutApiKeys(state).exaByProvider;
     if (metadata || legacySettings) {
       if (legacySettings) mergeMissingApiKeys(state, restoreProviderState(JSON.parse(legacySettings)));
       await SecureStore.setItemAsync(SECURE_PROVIDERS_KEY, JSON.stringify(state), {
@@ -90,13 +90,17 @@ const enqueueWrite = createHistoryWriteQueue();
 const enqueueExaUsage = createHistoryWriteQueue();
 const enqueueWebSearchPreference = createHistoryWriteQueue();
 
-export async function loadWebSearchPreference(): Promise<boolean | undefined> {
-  const value = await AsyncStorage.getItem(WEB_SEARCH_PREFERENCE_KEY);
-  return value === 'true' ? true : value === 'false' ? false : undefined;
+export async function loadWebSearchPreferences(): Promise<Partial<Record<ProviderId, boolean>>> {
+  const legacy = await AsyncStorage.getItem(WEB_SEARCH_PREFERENCE_KEY);
+  const entries = await Promise.all(PROVIDERS.map(async (provider) => {
+    const value = await AsyncStorage.getItem(`${WEB_SEARCH_PREFERENCE_KEY}.${provider}`) ?? legacy;
+    return [provider, value === 'true' ? true : value === 'false' ? false : undefined] as const;
+  }));
+  return Object.fromEntries(entries);
 }
 
-export function saveWebSearchPreference(enabled: boolean) {
-  return enqueueWebSearchPreference(() => AsyncStorage.setItem(WEB_SEARCH_PREFERENCE_KEY, String(enabled)));
+export function saveWebSearchPreference(provider: ProviderId, enabled: boolean) {
+  return enqueueWebSearchPreference(() => AsyncStorage.setItem(`${WEB_SEARCH_PREFERENCE_KEY}.${provider}`, String(enabled)));
 }
 
 export function loadExaUsage() {

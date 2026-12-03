@@ -53,15 +53,42 @@ test('stops a text-only model from sending images', () => {
   assert.doesNotThrow(() => assertImageCompatibility(settings, [{ image: undefined }]));
 });
 
-test('migrates old settings with Exa off and keeps the Exa Key out of settings views and plaintext metadata', () => {
+test('migrates a shared Exa configuration into separate provider settings', () => {
   const old = restoreProviderState({ version: 2, profiles: createProviderState().profiles });
-  assert.deepEqual(old.exa, { apiKey: '', enabled: false, monthlyLimit: 2000 });
-  const state = restoreProviderState({ ...old, exa: { apiKey: 'exa-secret', enabled: true, monthlyLimit: 800 } });
-  assert.equal(state.exa.apiKey, 'exa-secret');
+  const defaults = { apiKey: '', enabled: false, monthlyLimit: 2000 };
+  assert.deepEqual(old.exaByProvider, { openai: defaults, deepseek: defaults });
+  const shared = { apiKey: 'exa-secret', enabled: true, monthlyLimit: 800 };
+  const state = restoreProviderState({ version: 2, activeProvider: 'deepseek', profiles: old.profiles, exa: shared });
+  assert.equal(state.activeProvider, 'deepseek');
+  assert.deepEqual(state.exaByProvider, { openai: shared, deepseek: shared });
+  state.exaByProvider.deepseek.enabled = false;
+  assert.equal(state.exaByProvider.openai.enabled, true);
+  assert.deepEqual(restoreProviderState(JSON.parse(JSON.stringify(state))), state);
+});
+
+test('does not restore a shared Exa Key after clearing it for one provider', () => {
+  const state = createProviderState();
+  const shared = { apiKey: 'legacy-exa-secret', enabled: true, monthlyLimit: 600 };
+  state.exaByProvider.openai = shared;
+  const restored = restoreProviderState({ ...state, exa: shared });
+  assert.deepEqual(restored.exaByProvider.openai, shared);
+  assert.deepEqual(restored.exaByProvider.deepseek, { apiKey: '', enabled: false, monthlyLimit: 2000 });
+});
+
+test('keeps both Exa Keys out of views and plaintext metadata while preserving independent limits', () => {
+  const state = createProviderState();
+  state.exaByProvider.openai = { apiKey: 'openai-exa-secret', enabled: true, monthlyLimit: 800 };
+  state.exaByProvider.deepseek = { apiKey: 'deepseek-exa-secret', enabled: false, monthlyLimit: 1200 };
   const view = getProviderConfigView(state);
-  assert.deepEqual(view.exa, { hasKey: true, enabled: true, monthlyLimit: 800 });
+  assert.deepEqual(view.exa, {
+    openai: { hasKey: true, enabled: true, monthlyLimit: 800 },
+    deepseek: { hasKey: true, enabled: false, monthlyLimit: 1200 },
+  });
   assert.doesNotMatch(JSON.stringify(view), /exa-secret/);
-  assert.deepEqual(withoutApiKeys(state).exa, { apiKey: '', enabled: false, monthlyLimit: 800 });
+  assert.deepEqual(withoutApiKeys(state).exaByProvider, {
+    openai: { apiKey: '', enabled: false, monthlyLimit: 800 },
+    deepseek: { apiKey: '', enabled: false, monthlyLimit: 1200 },
+  });
 });
 
 test('keeps stored keys out of settings drafts and replaces only a supplied nonblank key', () => {

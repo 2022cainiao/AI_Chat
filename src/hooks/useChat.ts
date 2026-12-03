@@ -6,7 +6,7 @@ import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
 import { fetchProviderModels, requestCompletion, requestSearchDecision, validateSettings } from '../services/openai';
 import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
-import { loadWebSearchPreference, saveWebSearchPreference } from '../services/storage';
+import { loadWebSearchPreferences, saveWebSearchPreference } from '../services/storage';
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
@@ -31,10 +31,11 @@ const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: 
 export function useChat() {
   const [providers, setProviders] = useState(createProviderState);
   const settings = providers.profiles[providers.activeProvider];
-  const exaEnabled = providers.exa.enabled && Boolean(providers.exa.apiKey);
+  const exa = providers.exaByProvider[providers.activeProvider];
+  const exaEnabled = exa.enabled && Boolean(exa.apiKey);
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
-  const [searchPreference, setSearchPreference] = useState<boolean>();
-  const searchPreferenceRevision = useRef(0);
+  const [searchPreferences, setSearchPreferences] = useState<Partial<Record<ProviderId, boolean>>>({});
+  const searchPreferenceRevisions = useRef({ openai: 0, deepseek: 0 });
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
   const [conversation, setConversation] = useState<Conversation | undefined>();
   const [ready, setReady] = useState(false);
@@ -77,7 +78,7 @@ export function useChat() {
     let mounted = true;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     void loadExaUsage().then((usage) => { if (mounted) setExaUsage(usage); }).catch(() => undefined);
-    const startup = [loadSettings(), loadHistory(), secureStorageAvailable(), loadWebSearchPreference()] as const;
+    const startup = [loadSettings(), loadHistory(), secureStorageAvailable(), loadWebSearchPreferences()] as const;
     Promise.allSettled(startup).then(async ([config, saved, secureStorage, search]) => {
       if (!mounted) {
         return;
@@ -89,7 +90,7 @@ export function useChat() {
         setSecureStorageReady(secureStorage.value);
       }
       if (search.status === 'fulfilled') {
-        setSearchPreference(search.value);
+        setSearchPreferences(search.value);
       }
       if (saved.status === 'fulfilled') {
         historyWritable.current = true;
@@ -228,22 +229,25 @@ export function useChat() {
     return persistProviders((previous) => clearProviderKey(previous, provider));
   }
 
-  function saveExaSettings(enabled: boolean, monthlyLimit: number, replacement: string) {
+  function saveExaSettings(provider: ProviderId, enabled: boolean, monthlyLimit: number, replacement: string) {
     return persistProviders((previous) => {
       if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数。`);
-      const apiKey = replacement.trim() || previous.exa.apiKey;
+      const apiKey = replacement.trim() || previous.exaByProvider[provider].apiKey;
       if (!apiKey && enabled) throw new Error('请先填写 Exa API Key。');
       if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
-      return { ...previous, exa: { apiKey, enabled, monthlyLimit } };
+      return { ...previous, exaByProvider: { ...previous.exaByProvider, [provider]: { apiKey, enabled, monthlyLimit } } };
     });
   }
 
-  function deleteExaKey() {
-    return persistProviders((previous) => ({ ...previous, exa: { ...previous.exa, apiKey: '', enabled: false } }));
+  function deleteExaKey(provider: ProviderId) {
+    return persistProviders((previous) => ({
+      ...previous,
+      exaByProvider: { ...previous.exaByProvider, [provider]: { ...previous.exaByProvider[provider], apiKey: '', enabled: false } },
+    }));
   }
 
   function configuredKeys() {
-    return [providers.exa.apiKey, ...Object.values(providers.profiles).map((profile) => profile.apiKey)];
+    return [...Object.values(providers.exaByProvider), ...Object.values(providers.profiles)].map(({ apiKey }) => apiKey);
   }
 
   function testProviderConnection(config: ProviderConfig, replacement: string, signal: AbortSignal) {
@@ -296,11 +300,11 @@ export function useChat() {
       let exaEvidence: string | undefined;
       if (exaPlan) {
         const result = await researchWithExa({
-          fetchSearch: fetch, plan: exaPlan, messages, apiKey: providers.exa.apiKey,
+          fetchSearch: fetch, plan: exaPlan, messages, apiKey: exa.apiKey,
           apiKeys: configuredKeys(), signal: controller.signal, inputBudgetTokens: settings.inputBudgetTokens,
           decide: (instructions, input, signal) => requestSearchDecision(settings, instructions, input, signal),
           async reserve() {
-            const usage = await recordExaSearch(providers.exa.monthlyLimit, controller.signal);
+            const usage = await recordExaSearch(exa.monthlyLimit, controller.signal);
             setExaUsage(usage);
           },
         });
@@ -362,7 +366,7 @@ export function useChat() {
   function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, webSearch: boolean) {
     const useExa = webSearch && exaEnabled;
     const nativeSearch = webSearch && !useExa;
-    if (useExa && exaUsage) assertExaBudget(exaUsageCount(exaUsage), providers.exa.monthlyLimit);
+    if (useExa && exaUsage) assertExaBudget(exaUsageCount(exaUsage), exa.monthlyLimit);
     const current = messages.at(-1);
     const exaPlan = useExa && current ? {
       ...makeExaQuery(current.content, configuredKeys(), current.questionMode),
@@ -553,10 +557,11 @@ export function useChat() {
   }
 
   function changeSearchPreference(enabled: boolean) {
-    const revision = ++searchPreferenceRevision.current;
-    setSearchPreference(enabled);
-    void saveWebSearchPreference(enabled).catch(() => {
-      if (revision === searchPreferenceRevision.current) {
+    const provider = providers.activeProvider;
+    const revision = ++searchPreferenceRevisions.current[provider];
+    setSearchPreferences((previous) => ({ ...previous, [provider]: enabled }));
+    void saveWebSearchPreference(provider, enabled).catch(() => {
+      if (revision === searchPreferenceRevisions.current[provider]) {
         setError('联网偏好保存失败，当前选择在本次打开 App 期间生效。');
       }
     });
@@ -565,7 +570,7 @@ export function useChat() {
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
     exaEnabled, exaUsage, saveExaSettings, deleteExaKey,
-    searchPreference, changeSearchPreference,
+    searchPreference: searchPreferences[providers.activeProvider], changeSearchPreference,
     conversation,
     configured: Boolean(settings.apiKey && settings.model),
     saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateProvider,

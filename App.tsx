@@ -23,6 +23,7 @@ export default function App() {
   const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [reopenChat, setReopenChat] = useState(0);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
@@ -42,7 +43,8 @@ export default function App() {
         model={chat.settings.model}
         provider={chat.settings.provider}
         settings={providerConfigs.profiles[providerConfigs.activeProvider]}
-        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa.monthlyLimit } : undefined}
+        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[providerConfigs.activeProvider].monthlyLimit } : undefined}
+        reopenChat={reopenChat}
         searchPreference={chat.searchPreference}
         busy={chat.busy}
         error={chat.error}
@@ -81,7 +83,10 @@ export default function App() {
         visible={historyOpen}
         busy={chat.busy}
         history={chat.history}
-        onSelect={chat.selectConversation}
+        onSelect={(id) => {
+          if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
+          else void chat.selectConversation(id);
+        }}
         onDelete={chat.deleteConversations}
         onSearchMessages={chat.searchHistory}
         onRename={chat.renameConversation}
