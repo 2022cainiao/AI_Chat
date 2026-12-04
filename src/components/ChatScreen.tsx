@@ -18,6 +18,7 @@ import { FEATURED_QUESTION_MODES, QUESTION_MODE_GROUPS, QUESTION_MODES } from '.
 import type { QuestionMode } from '../lib/question-modes';
 import { getWebSearchEndpoint, limitWebSearchInput, webSearchSetupHint } from '../lib/web-search';
 import type { SearchSettings } from '../lib/web-search';
+import { resolveReplySearch } from '../lib/search-intent';
 
 type Props = {
   conversation?: Conversation;
@@ -36,7 +37,7 @@ type Props = {
   onHistory: () => void;
   onDismissError: () => void;
   onSearchPreferenceChange: (enabled: boolean) => void;
-  onSend: (text: string, image?: ImageAttachment, webSearch?: boolean, mode?: QuestionMode) => boolean;
+  onSend: (text: string, image?: ImageAttachment, mode?: QuestionMode) => boolean;
   onStop: () => void;
   onRetry: (mode?: ReplyRetryMode) => void;
 };
@@ -77,7 +78,7 @@ function webSearchLabel(message: ChatMessage): string {
       return '已联网搜索';
     case 'skipped': return '本次未执行网页搜索';
     case 'failed': return '联网搜索未完成';
-    case 'pending': return message.status === 'streaming' ? '正在联网查询…' : '联网查询已停止';
+    case 'pending': return message.status === 'streaming' ? '正在准备回复…' : '联网查询已停止';
     default: return '';
   }
 }
@@ -99,8 +100,9 @@ export function ChatScreen(props: Props) {
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
   const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
-  const webSearch = searchAvailable && (searchPreference ?? selectedMode?.useSearch ?? false);
-  const searchUnavailable = searchPreference === true && !searchAvailable;
+  const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
+  const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
+  const searchUnavailable = replySearch === 'required' && !searchAvailable;
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
@@ -136,7 +138,7 @@ export function ChatScreen(props: Props) {
           id: 'draft', role: 'user', content: text.trim(), image, status: 'complete',
         };
         setContextPreview(contextNotice(
-          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, webSearch && !usingExa), conversation?.memory).summary,
+          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, searchAvailable && replySearch !== 'off' && !usingExa), conversation?.memory).summary,
           '下次',
         ));
       } catch (cause) {
@@ -144,7 +146,7 @@ export function ChatScreen(props: Props) {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, webSearch, usingExa]);
+  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, searchAvailable, replySearch, usingExa]);
 
   useEffect(() => () => {
     if (draftImage.current) {
@@ -178,7 +180,6 @@ export function ChatScreen(props: Props) {
 
   function selectMode(next: QuestionMode | undefined) {
     setMode(next);
-    setSearchHelp(false);
     setModePickerOpen(false);
   }
 
@@ -189,8 +190,8 @@ export function ChatScreen(props: Props) {
 
   function toggleSearch() {
     setActionError('');
-    if (searchAvailable || searchUnavailable) {
-      props.onSearchPreferenceChange(!(webSearch || searchUnavailable));
+    if (searchAvailable || searchEnabled) {
+      props.onSearchPreferenceChange(!searchEnabled);
       setSearchHelp(false);
     } else {
       setSearchHelp((visible) => !visible);
@@ -208,7 +209,7 @@ export function ChatScreen(props: Props) {
       return;
     }
     try {
-      if (props.onSend(text, image, webSearch, mode)) {
+      if (props.onSend(text, image, mode)) {
         draftImage.current = undefined;
         setText('');
         setInputHeight(46);
@@ -426,23 +427,21 @@ export function ChatScreen(props: Props) {
               </Pressable>
             ) : null}
             <Pressable
-              accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: webSearch || searchUnavailable, disabled: busy }}
-              style={[styles.searchToggle, webSearch && styles.searchActive]} disabled={busy}
+              accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: searchEnabled, disabled: busy }}
+              style={[styles.searchToggle, searchEnabled && searchAvailable && styles.searchActive]} disabled={busy}
               onPress={toggleSearch}
             >
               <Ionicons name="globe-outline" size={17} color={searchAvailable ? colors.primary : colors.muted} />
               <Text style={[styles.searchText, !searchAvailable && styles.footer]}>
-                {searchUnavailable ? '联网暂不可用' : webSearch ? (searchPreference ? '联网搜索已开启' : '联网 · 随场景') : '联网搜索'}
+                {searchEnabled && !searchAvailable ? '联网暂不可用' : searchEnabled ? '按需联网已开启' : '联网搜索'}
               </Text>
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
-              {searchUnavailable ? '当前配置无法搜索。点按关闭联网，或切换模型。'
+              {searchUnavailable ? '当前配置无法搜索。可切换模型或关闭联网。'
                 : searchHelp && !searchAvailable
                 ? (configured ? `${webSearchSetupHint(settings)} 也可在设置中启用 Exa。` : '请先配置聊天模型和 API Key。')
-                : webSearch && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。关闭联网可继续聊天。'
-                  : webSearch && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
-                    : webSearch ? (usingExa ? 'Exa 联网，按需补查或读取原页。' : '联网搜索可能增加 API 用量。')
-                  : selectedMode?.useSearch ? '本条未开启联网搜索，时效信息无法实时核实。'
+                : replySearch !== 'off' && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。'
+                  : replySearch !== 'off' && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
                     : 'AI 可能会出错，请核实重要信息。'}
             </Text>
           </View>

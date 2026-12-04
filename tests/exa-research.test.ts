@@ -61,6 +61,19 @@ test('sends a self-contained terminology question directly to Exa and still revi
   assert.equal(response.citations[0].url, docs.url);
 });
 
+test('lets the planner skip optional Exa requests without reserving quota', async () => {
+  const run = mockResearch([{ skipSearch: true }], [], '给我举个类比，解释这段代码的作用');
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true });
+  assert.deepEqual(run.calls, ['model']);
+});
+
+test('an optional Exa request that needs sources reserves quota only when searching', async () => {
+  const run = mockResearch([{ query: '甲市新版交通规定生效日期' }, { sources: [1] }], [[target]], '甲市新版交通规定什么时候开始执行？');
+  const result = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('citations' in result);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+});
+
 test('keeps planning for versioned, time-sensitive or ambiguous questions', async () => {
   for (const current of ['React 19 的 use API 怎么用？', 'TypeScript 最新版本是什么？', 'what is latest?', '`TypeScript 怎么用？']) {
     const run = mockResearch([{ query: current }, { sources: [1] }], [[target]], current);
