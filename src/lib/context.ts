@@ -9,8 +9,9 @@ const MAX_RECENT_TURNS = 12;
 const MAX_IMAGES = 2;
 const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
 const CORRECTION = /更正|纠正|改成|改用|应为|应该是|(?:是|用).{1,35}[，,\s]*不是|不是.{1,35}(?:而是|是)|\b(?:correction|actually|I meant|instead of)\b/iu;
-const FOLLOW_UP_FILLERS = /^那|那么|这个|那个|这些|那些|刚才|之前|上面|前面|继续|用法|还能|可以|能否|能用|用吗|怎么|如何|有没有|什么时候|什么|是否|生效|写法|情况|\b(?:what|how|when|about|still|does|can|the|this|that|it|previous)\b/giu;
-const TOPIC_FILLERS = new Set(['的', '了', '和', '是', '吗', '用', '版', '改', '改用', '更正', '版本', 'actually', 'correction', 'use', 'version']);
+const FOLLOW_UP_FILLERS = /^那么?|这个|那个|这些|那些|刚才|之前|上面|前面|继续|请问|帮我|查询|查一下|用法|还能|可以|能否|能用|用吗|怎么|如何|有没有|什么时候|什么|是否|生效|写法|情况|\b(?:what|how|when|about|still|does|can|the|this|that|it|previous)\b/giu;
+const TOPIC_FILLERS = new Set(['的', '了', '和', '是', '吗', '用', '版', '改', '改成', '改用', '更正', '纠正', '版本', 'actually', 'correction', 'use', 'version']);
+const NAME_BOUNDARIES = /\b(?:a|an|and|or|for|to|in|on|of|is|are|do|you|i|one|please|which|why|where|will|would|could|actually|correction|use|using|used|instead|meant|version|v\d+(?:\.\d+)*|api|apis|setup|configure|configuration|config|example|examples|works?|docs|guide|patch|support|latest)\b/giu;
 
 function textTokens(text: string): number {
   return countTokens(text);
@@ -51,43 +52,84 @@ export function bareVersionCorrection(text: string): string | undefined {
   return /^(?:(?:更正|纠正|actually|correction)[：:,，\s]*(?:改用|改成|应为|应该是|use\s+)?|改用|改成|应为|应该是)\s*(?:版本\s*|v\s*)?(\d{1,3}(?:\.\d+){0,2})(?:\s*版)?[。.!！]?$/iu.exec(normalized)?.[1];
 }
 
+function topicNames(text: string): Set<string> {
+  const normalized = text.normalize('NFKC').replace(FOLLOW_UP_FILLERS, '|').replace(NAME_BOUNDARIES, '|').toLowerCase();
+  const names = normalized.match(/[a-z][a-z0-9_+#.-]*(?:[ \t]+[a-z][a-z0-9_+#.-]*)*/gu) ?? [];
+  return new Set(names.map((name) => name.replace(/[.-]+$/u, '').replace(/\s+/gu, ' ')).filter((name) => name.length >= 2));
+}
+
+function sharesTopicName(left: Set<string>, right: Set<string>): boolean {
+  return [...left].some((name) => right.has(name));
+}
+
+function hasConflictingTopicName(query: Set<string>, history: Set<string>): boolean {
+  if (sharesTopicName(query, history)) return false;
+  const roots = new Set([...query].map((name) => name.split(' ', 1)[0]));
+  return [...history].some((name) => roots.has(name.split(' ', 1)[0]));
+}
+
 export function referencedTurns(history: ChatMessage[], question: string): ChatMessage[][] {
-  if (!isFollowUp(question)) return [];
-  const topicTerms = (text: string) => [...new Set(searchTerms(text.replace(FOLLOW_UP_FILLERS, ' ')))].filter((term) => !TOPIC_FILLERS.has(term));
-  const query = topicTerms(question);
-  const previousTurns = turns(history);
-  const candidates = (query.length ? previousTurns : previousTurns.slice(-MAX_RECENT_TURNS))
-    .filter(([user]) => topicTerms(user.content).length || user.image);
-  const related = (text: string, terms: string[]) => {
-    const available = new Set(topicTerms(text));
-    const shared = terms.filter((term) => available.has(term));
-    return shared.some((term) => /^[a-z][a-z0-9]{2,}$/u.test(term)) || shared.length >= Math.min(2, Math.max(1, terms.length));
+  const followUp = isFollowUp(question);
+  if (!followUp && !history.some(({ role, content }) => role === 'user' && CORRECTION.test(content))) return [];
+  const topicTerms = (text: string) => new Set(searchTerms(text.normalize('NFKC').replace(FOLLOW_UP_FILLERS, ' '))
+    .filter((term) => /\p{L}/u.test(term) && !TOPIC_FILLERS.has(term)));
+  const query = [...topicTerms(question)];
+  const queryNames = topicNames(question);
+  if (!query.length && !followUp) return [];
+  const previous = turns(history).map((turn) => ({
+    turn, terms: topicTerms(turn[0].content), names: topicNames(turn[0].content), bareCorrection: Boolean(bareVersionCorrection(turn[0].content)),
+    correction: CORRECTION.test(turn[0].content),
+  }));
+  const candidates = previous.filter(({ turn, terms, bareCorrection }) => !bareCorrection && (terms.size || turn[0].image));
+  const match = (terms: Set<string>, target: string[]) => {
+    const shared = target.filter((term) => terms.has(term));
+    if (shared.length >= 2 || shared.some((term) => /^[a-z][a-z0-9]{2,}$/u.test(term))) return shared.length;
+    return shared.length === 1 && target.length === 1 && shared[0].length >= 2 ? 1 : 0;
   };
-  const latest = candidates.at(-1);
-  const namedTopic = candidates.findLast((turn) => related(turn[0].content, query))
-    ?? candidates.slice(-MAX_RECENT_TURNS).findLast((turn) => related(turn.slice(1).map(({ content }) => content.slice(0, 1500)).join(' '), query));
-  const anchor = namedTopic ?? latest;
+  // Prefer a turn that matches more of the named topic before using recency as a tie breaker.
+  let namedTopic: typeof candidates[number] | undefined;
+  let bestMatch = 0;
+  for (const candidate of candidates) {
+    if (queryNames.size && !sharesTopicName(queryNames, candidate.names)) continue;
+    const score = match(candidate.terms, query);
+    if (score > 0 && score >= bestMatch) {
+      namedTopic = candidate;
+      bestMatch = score;
+    }
+  }
+  const assistantTopic = followUp && !namedTopic && query.length && !queryNames.size
+    ? candidates.slice(-MAX_RECENT_TURNS).findLast(({ turn }) => match(topicTerms(turn.slice(1).map(({ content }) => content.slice(0, 1500)).join(' ')), query))
+    : undefined;
+  const anchor = namedTopic ?? assistantTopic ?? (followUp && !queryNames.size ? candidates.at(-1) : undefined);
   if (!anchor) return [];
 
-  // Resolve named follow-ups across intervening turns without carrying an unrelated correction forward.
-  const topic = topicTerms(anchor[0].content);
-  const correction = previousTurns.findLast(([user], index) => {
-    if (!CORRECTION.test(user.content)) return false;
-    if (related(user.content, topic)) return true;
-    const priorUser = previousTurns[index - 1]?.[0];
-    return Boolean(priorUser && bareVersionCorrection(user.content) && related(priorUser.content, topic));
-  });
+  const namedTerms = query.filter((term) => anchor.terms.has(term));
+  const anchorNames = queryNames.size ? new Set([...queryNames].filter((name) => anchor.names.has(name))) : anchor.names;
+  const sameTopic = (candidate: typeof anchor) => {
+    if (candidate === anchor) return true;
+    if (anchorNames.size) return sharesTopicName(anchorNames, candidate.names);
+    return namedTerms.length ? namedTerms.every((term) => candidate.terms.has(term)) : match(candidate.terms, [...anchor.terms]) > 0;
+  };
+  let subject: typeof namedTopic;
+  let correction: typeof namedTopic;
+  for (const entry of previous) {
+    if (!entry.bareCorrection) subject = entry;
+    if (entry.correction && subject && sameTopic(subject)) correction = entry;
+  }
+  // A self-contained new question only needs this extra context when a correction applies.
+  if (!followUp && !correction) return [];
   const preceding = candidates.slice(0, candidates.indexOf(anchor));
-  const previous = preceding.findLast(([user]) => related(user.content, topic));
-  const support = correction && correction !== anchor ? correction
-    : previous ?? (CORRECTION.test(anchor[0].content) ? preceding.at(-1) : undefined);
-  return previousTurns.filter((turn) => turn === anchor || turn === support);
+  const support = correction && correction !== anchor ? correction : preceding.findLast(sameTopic);
+  return previous.filter((entry) => entry === anchor || entry === support).map(({ turn }) => turn);
 }
 
 function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[][] {
   const queryTerms = [...new Set(searchTerms(query))];
   if (queryTerms.length === 0 || candidates.length === 0) return [];
-  const documents = candidates.map((turn) => searchTerms(turn.filter((message) => message.role === 'user').map((message) => message.content).join(' ')));
+  const queryNames = topicNames(query);
+  const compatible = queryNames.size ? candidates.filter(([user]) => !hasConflictingTopicName(queryNames, topicNames(user.content))) : candidates;
+  if (!compatible.length) return [];
+  const documents = compatible.map(([user]) => searchTerms(user.content));
   const termSets = documents.map((document) => new Set(document));
   const averageLength = Math.max(1, documents.reduce((sum, document) => sum + document.length, 0) / documents.length);
   const documentFrequency = new Map(queryTerms.map((term) => [term, termSets.filter((document) => document.has(term)).length]));
@@ -98,7 +140,7 @@ function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[
       const count = frequency.get(term) ?? 0;
       if (!count) return sum;
       const df = documentFrequency.get(term) ?? 0;
-      const inverse = Math.log(1 + (candidates.length - df + 0.5) / (df + 0.5));
+      const inverse = Math.log(1 + (compatible.length - df + 0.5) / (df + 0.5));
       return sum + inverse * (count * 2.5) / (count + 1.5 * (0.25 + 0.75 * document.length / averageLength));
     }, 0);
   });
@@ -118,7 +160,7 @@ function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[
     if (best < 0) break;
     selected.push(best);
   }
-  return selected.sort((left, right) => left - right).map((index) => candidates[index]);
+  return selected.sort((left, right) => left - right).map((index) => compatible[index]);
 }
 
 function validFacts(memory: ConversationMemory | undefined, messages: ChatMessage[]): MemoryFact[] {
@@ -139,7 +181,93 @@ function getMemoryText(facts: MemoryFact[]): string {
   return `${MEMORY_HEADER}\n${lines.join('\n')}`;
 }
 
-export type PreparedContext = { messages: ChatMessage[]; systemContext: string; summary: ContextSummary };
+const IMAGE_NOUN = '(?:图片|截图|照片|图(?!表|纸|书))';
+const IMAGE_REFERENCE_TAIL = /^(?:$|[?？!！、：:]|和|与|跟|及|相比|比较|对比|的|分别|有|哪|又|更)/u;
+const IMAGE_REFERENCE = new RegExp(
+  `(?:(?<ordinal>第)|(?<relative>最近(?:的)?|最后(?:的)?|前面(?:的)?|上面(?:的)?|之前(?:的)?|前|上)|(?<additional>另外|另|其余|剩下(?:的)?))?` +
+  `\\s*(?<number>\\d+|[一二两三四五六七八九十]+)\\s*张\\s*(?<noun>${IMAGE_NOUN})?`, 'gu',
+);
+const PREVIOUS_IMAGE_REFERENCE = '(?:(?:上|前)(?:一)?张|(?:上面|前面|之前)(?:的)?那张)';
+const PREVIOUS_IMAGE = new RegExp(`${PREVIOUS_IMAGE_REFERENCE}\\s*${IMAGE_NOUN}|\\b(?:previous|last) (?:image|screenshot|photo)\\b`, 'iu');
+const CURRENT_IMAGE = new RegExp(`这张\\s*${IMAGE_NOUN}|\\bthis (?:image|screenshot|photo)\\b`, 'iu');
+const IMAGE_PAIR_SHORTHAND = new RegExp(
+  `(?:这张\\s*(?:和|与|跟)\\s*${PREVIOUS_IMAGE_REFERENCE}|${PREVIOUS_IMAGE_REFERENCE}\\s*(?:和|与|跟)\\s*这张)(?=[?？！!]*$)`, 'u',
+);
+const IMAGE_COMPARISON = /对比|比较|区别|差别|差异|相同|不同|\b(?:compare|difference)\b/iu;
+const ALL_IMAGES = /(?:所有|全部)(?:的)?\s*(?:图片|截图|照片)|\ball (?:the )?(?:images|screenshots|photos)\b/iu;
+const ENGLISH_IMAGE_PAIR = /\b(?:both|two) (?:images|screenshots|photos)\b/iu;
+const IMAGE_WORD = /图片|截图|照片|张图|附图|\b(?:images?|screenshots?|photos?)\b/iu;
+const TOO_MANY_IMAGES = `一次最多发送 ${MAX_IMAGES} 张图片。请指定要看的两张，例如「对比第 1 张和第 3 张」，或分开提问。`;
+
+function imageNumber(text: string): number {
+  const digits = '零一二三四五六七八九';
+  const value = text.replaceAll('两', '二');
+  if (/^\d+$/u.test(value)) return Number(value);
+  if (value.length === 1 && value !== '十') return digits.indexOf(value);
+  const [tens, ones] = value.split('十');
+  return value.includes('十') ? (tens ? digits.indexOf(tens) : 1) * 10 + (ones ? digits.indexOf(ones) : 0) : 0;
+}
+
+function referencedImages(history: ChatMessage[], current: ChatMessage | undefined) {
+  const question = current?.content.normalize('NFKC') ?? '';
+  const comparison = IMAGE_COMPARISON.test(question);
+  const required = new Set<ChatMessage>();
+  if (!comparison && !IMAGE_WORD.test(question) && !current?.image) return { images: [], required };
+  const images = history.filter(({ image }) => image);
+  const allImages = current?.image ? [...images, current] : images;
+  if (!allImages.length) return { images: allImages, required };
+  const missing = '找不到提问中引用的图片。请确认图片在此对话中，或重新添加后发送。';
+
+  function addLast(items: ChatMessage[], count: number) {
+    if (count > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
+    if (count < 1 || items.length < count) throw new Error(missing);
+    for (const item of items.slice(-count)) required.add(item);
+  }
+
+  const clauses = question.split(/[，,。；;\n]/u).map((clause) => clause.trim())
+    .filter((clause) => !/^\s*(?:不要|别|不用|无需|排除|不看|不比较|不对比|\b(?:exclude|ignore)\b)/iu.test(clause));
+  const shorthandPair = comparison && clauses.some((clause) => IMAGE_PAIR_SHORTHAND.test(clause));
+  const currentReference = shorthandPair || clauses.some((clause) => CURRENT_IMAGE.test(clause) || /(?:和|与|跟)这张[?？！!]*$/u.test(clause));
+  const priorImages = currentReference && !current?.image ? images.slice(0, -1) : images;
+  if (currentReference) addLast(allImages, 1);
+  if (shorthandPair) addLast(priorImages, 1);
+  let totalCount = 0;
+  let additionalCount = 0;
+  for (const clause of clauses) {
+    const references = [...clause.matchAll(IMAGE_REFERENCE)];
+    // A noun after one of the references can qualify the entire list, e.g. 第一张和第三张显卡.
+    const allowShorthand = (comparison || Boolean(current?.image) || references.some(({ groups }) => groups?.noun)) &&
+      references.every((match) => match.groups?.noun || IMAGE_REFERENCE_TAIL.test(clause.slice(match.index + match[0].length)));
+    for (const { groups, index } of references) {
+      if (!groups || (!groups.noun && !allowShorthand)) continue;
+      const count = imageNumber(groups.number);
+      if (count < 1) throw new Error(missing);
+      const joinedToImages = groups.noun && comparison && required.size > 0 && /(?:和|与|跟|及|加上)\s*$/u.test(clause.slice(0, index));
+      if (groups.ordinal) {
+        const item = allImages[count - 1];
+        if (!item) throw new Error(missing);
+        required.add(item);
+      } else if (groups.relative) {
+        addLast(/^(?:最近|最后)/u.test(groups.relative) ? allImages : priorImages, count);
+      } else if (groups.additional || joinedToImages) {
+        additionalCount += count;
+      } else if (comparison && groups.noun) {
+        totalCount = Math.max(totalCount, count);
+      }
+    }
+    if (PREVIOUS_IMAGE.test(clause)) addLast(priorImages, 1);
+    if (comparison && ALL_IMAGES.test(clause)) totalCount = Math.max(totalCount, allImages.length);
+    if (comparison && ENGLISH_IMAGE_PAIR.test(clause)) totalCount = Math.max(totalCount, 2);
+  }
+  if (totalCount > MAX_IMAGES || required.size + additionalCount > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
+  const remainingCount = Math.max(totalCount - required.size, additionalCount);
+  if (remainingCount > 0) addLast(allImages.filter((message) => !required.has(message)), remainingCount);
+  if (required.size && current?.image) required.add(current);
+  if (required.size > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
+  return { images: allImages, required };
+}
+
+export type PreparedContext = { messages: ChatMessage[]; systemContext: string; summary: ContextSummary; minimumInputTokens: number };
 
 export function usableInputBudget(inputBudgetTokens: number): number {
   return Math.floor(Math.max(2000, Math.min(256000, inputBudgetTokens || 6000)) * 0.85);
@@ -161,17 +289,24 @@ export function prepareContext(
   const recent = older.slice(Math.max(0, recentStart));
   const archived = older.slice(0, Math.max(0, recentStart));
   const query = current?.content ?? '';
+  const { images, required: requiredImages } = referencedImages(older, current);
+  const requiredImageTurns = requiredImages.size ? turns(older).filter((turn) => turn.some((message) => requiredImages.has(message))) : [];
+  const requiredTurnIds = new Set(requiredImageTurns.flat().map(({ id }) => id));
+  const imageOrdinals = images.flatMap((message, index) => requiredImages.has(message) ? [index + 1] : []);
+  const imageContext = imageOrdinals.length
+    ? `会话图片从最早到最新编号。本次附图按消息顺序对应会话中的第 ${imageOrdinals.join('、')} 张。`
+    : '';
   const referenced = referencedTurns(older, query);
   const protectedIds = new Set(referenced.flatMap((turn) => turn.map(({ id }) => id)));
   const retrievedTurns = retrieveTurns(query, turns(archived));
   const ranked = retrievedTurns.flat();
   const retrievedIds = new Set(ranked.map((message) => message.id));
   const recentIds = new Set(recent.map((message) => message.id));
-  const recentWithRetrieved = older.filter(({ id }) => retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id));
+  const recentWithRetrieved = older.filter(({ id }) => retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id) || requiredTurnIds.has(id));
   const imageCount = (messages: ChatMessage[]) => messages.filter((message) => message.image).length;
   const trimImages = (messages: ChatMessage[], maxImages: number) => {
     const withImages = messages.filter(({ image }) => image).reverse();
-    const retained = new Set([
+    const retained = requiredImages.size ? new Set([...requiredImages].map(({ id }) => id)) : new Set([
       ...withImages.filter(({ id }) => protectedIds.has(id)),
       ...withImages.filter(({ id }) => !protectedIds.has(id)),
     ].slice(0, maxImages).map(({ id }) => id));
@@ -185,7 +320,8 @@ export function prepareContext(
   let selected = trimImages(retainedHistory, historyImageLimit);
   let memoryText = getMemoryText(facts);
   const all = () => [...selected, ...(current ? [current] : [])];
-  const cost = () => estimateAll(all(), memoryText) + additionalTokens;
+  const systemContext = () => [memoryText, imageContext].filter(Boolean).join('\n\n');
+  const cost = () => estimateAll(all(), systemContext()) + additionalTokens;
 
   if (current && estimateMessageTokens(current) + 12 > budget) {
     throw new Error(`当前消息约需 ${estimateMessageTokens(current)} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
@@ -196,13 +332,23 @@ export function prepareContext(
   }
   while (cost() > budget && selected.length > 0) {
     const selectedTurns = turns(retainedHistory);
-    const oldestTurn = selectedTurns[0] ?? [selected[0]];
-    const unprotected = selectedTurns.filter(([{ id }]) => !protectedIds.has(id));
-    const removableTurn = unprotected.find(([{ id }]) => !recentIds.has(id)) ?? unprotected[0] ?? oldestTurn;
-    const removedIds = new Set(removableTurn.map(({ id }) => id));
+    const removableTurns = (selectedTurns.length ? selectedTurns : [[selected[0]]]).filter((turn) =>
+      !turn.some(({ id }) => requiredTurnIds.has(id)),
+    );
+    const unprotected = removableTurns.filter(([{ id }]) => !protectedIds.has(id));
+    const removableTurn = unprotected.find(([{ id }]) => !recentIds.has(id)) ?? unprotected[0] ?? removableTurns[0];
+    if (!removableTurn) break;
+    // Keep the original subject and its correction together when a budget forces either turn out.
+    const removedTurns = protectedIds.has(removableTurn[0].id)
+      ? removableTurns.filter(([{ id }]) => protectedIds.has(id))
+      : [removableTurn];
+    const removedIds = new Set(removedTurns.flat().map(({ id }) => id));
     retainedHistory = retainedHistory.filter(({ id }) => !removedIds.has(id));
     selected = trimImages(retainedHistory, historyImageLimit);
   }
+  if (cost() > budget && requiredImages.size) throw new Error(
+    '本次引用的图片及相关消息超出输入预算。请提高输入预算、减少比较图片数量，或关闭联网搜索后重试。',
+  );
   if (cost() > budget) throw new Error(additionalInput
     ? '当前消息和网页资料超出输入预算。请缩短消息、提高输入预算或关闭联网搜索。'
     : '当前消息超出输入预算，请缩短消息或降低图片尺寸后重试。');
@@ -212,7 +358,8 @@ export function prepareContext(
   const outgoingImageIds = new Set(outgoing.filter((message) => message.image).map((message) => message.id));
   return {
     messages: outgoing,
-    systemContext: memoryText,
+    systemContext: systemContext(),
+    minimumInputTokens: estimateAll(outgoing.filter((message) => message === current || requiredTurnIds.has(message.id)), imageContext),
     summary: {
       sentMessages: outgoing.length,
       omittedMessages: source.length - sentIds.size,

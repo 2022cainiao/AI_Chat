@@ -83,6 +83,15 @@ test('preserves question mode and web citations in backup and removes credential
   assert.doesNotMatch(strFromU8(unzipSync(archive)[CONVERSATION_PATH]), /private-test-key/);
 });
 
+test('round-trips the saved position of a partially summarized user message', async () => {
+  const conversation = sampleConversation();
+  conversation.memory = {
+    updatedAt: 90, summarizedThrough: null, facts: [], partialMessage: { messageId: 'message-1', offset: 2 },
+  };
+  const restored = await readArchive(await exportArchive([conversation]));
+  assert.deepEqual((await restored.conversations[0].read()).memory, conversation.memory);
+});
+
 test('creates separate local image files for conversations sharing one archived attachment', async () => {
   const conversation = sampleConversation();
   const second = { ...conversation, id: 'conversation-2', messages: [...conversation.messages, {
@@ -234,6 +243,9 @@ test('rejects unsafe message, memory and image data', async () => {
   await assert.rejects(withConversation({ ...original, memory: { updatedAt: 1, summarizedThrough: 'message-1', facts: [
     { id: 'fact', kind: 'fact', text: '这是未经引用的记忆', quote: '不存在', sourceIds: ['message-1'] },
   ] } }), /记忆或原文引用无效/);
+  await assert.rejects(withConversation({ ...original, memory: {
+    updatedAt: 1, summarizedThrough: null, facts: [], partialMessage: { messageId: 'message-1', offset: 100 },
+  } }), /记忆或原文引用无效/);
   const image = original.messages[0].image!;
   await assert.rejects(withConversation({ ...original, messages: [{ ...original.messages[0], image: { ...image, uri: 'file:///elsewhere.jpg' } }] }), /无效图片引用/);
 

@@ -77,6 +77,7 @@ export type MemoryFact = {
 export type ConversationMemory = {
   facts: MemoryFact[];
   summarizedThrough: string | null;
+  partialMessage?: { messageId: string; offset: number };
   updatedAt: number;
 };
 

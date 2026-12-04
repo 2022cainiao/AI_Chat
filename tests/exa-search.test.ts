@@ -3,6 +3,8 @@ import test from 'node:test';
 import { countTokens } from 'gpt-tokenizer';
 
 import { buildExaEvidence, exaEvidenceBudget, makeExaQuery, readExaCandidates, requestExaSearch } from '../src/lib/exa-search';
+import { prepareContext, usableInputBudget } from '../src/lib/context';
+import type { ChatMessage } from '../src/types';
 
 const exaKey = 'exa-test-secret';
 const modelKey = 'model-test-secret';
@@ -151,10 +153,39 @@ test('fits longer excerpts into the evidence budget and avoids spending quota wi
   assert.match(parsed.evidence, /重要例外是旧版仍可使用/);
   const small = parseExaResults({ results: [long] }, '最新公告', keys, 192);
   assert.ok(countTokens(small.evidence) <= 192);
-  assert.throws(() => exaEvidenceBudget(2000, {
-    id: 'latest', role: 'user', status: 'complete', content: '解释这张图',
-    image: { id: 'image', uri: 'file:///test.jpg', width: 100, height: 100, mimeType: 'image/jpeg' },
-  }), /空间不足/);
+  assert.throws(() => exaEvidenceBudget(2000, 1800), /空间不足/);
+});
+
+test('keeps evidence under the minimum budget even when a long title does not fit', () => {
+  const title = Array.from({ length: 180 }, (_, index) => String.fromCharCode(0x3400 + index)).join('');
+  const excerpt = '活动于 12 月 3 日开始。';
+  const sources = readExaCandidates({ results: [{ ...result, title, highlights: [excerpt] }] }, keys);
+  assert.ok(countTokens(JSON.stringify(sources[0])) > 192);
+  const { citations, evidence } = buildExaEvidence(sources, '活动开始时间', 192, sources);
+  assert.ok(countTokens(evidence) <= 192);
+  assert.match(evidence, /活动于 12 月 3 日开始/);
+  assert.ok(!evidence.includes(title));
+  assert.deepEqual(citations, [{ url: result.url, title: `[1] ${title}` }]);
+});
+
+test('reserves Exa evidence space around both required images and their history turn', () => {
+  const image = { id: 'image', uri: 'file:///test.jpg', width: 100, height: 100, mimeType: 'image/jpeg' as const };
+  const messages: ChatMessage[] = [
+    { id: 'old', role: 'user', status: 'complete', content: '第一个版本', image },
+    { id: 'old-answer', role: 'assistant', status: 'complete', content: '这个版本的说明。'.repeat(25) },
+    { id: 'new', role: 'user', status: 'complete', content: '对比这张图和上一张截图', image: { ...image, id: 'new-image' } },
+  ];
+  const settings = { inputBudgetTokens: 6000, autoMemory: false };
+  const context = prepareContext(messages, settings);
+  const evidenceBudget = exaEvidenceBudget(settings.inputBudgetTokens, context.minimumInputTokens);
+  assert.equal(context.minimumInputTokens, context.summary.estimatedTokens);
+  assert.equal(evidenceBudget, usableInputBudget(settings.inputBudgetTokens) - context.minimumInputTokens - 12);
+  const evidence = parseExaResults({ results: [result] }, '最新公告', keys, evidenceBudget).evidence;
+  assert.deepEqual(prepareContext(messages, settings, undefined, evidence).messages, messages);
+
+  const narrowSettings = { ...settings, inputBudgetTokens: Math.ceil((context.minimumInputTokens + 64) / 0.85) };
+  const narrow = prepareContext(messages, narrowSettings);
+  assert.throws(() => exaEvidenceBudget(narrowSettings.inputBudgetTokens, narrow.minimumInputTokens), /空间不足/);
 });
 
 test('reports an exhausted Exa balance without retrying or exposing the response error', async () => {

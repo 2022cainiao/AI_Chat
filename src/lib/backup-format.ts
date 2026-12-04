@@ -332,6 +332,16 @@ function parseMemory(memory: ConversationMemory, messages: ReadonlyMap<string, C
     (memory.summarizedThrough !== null && messages.get(memory.summarizedThrough)?.role !== 'user')) {
     throw invalidMemory();
   }
+  const partial = memory.partialMessage;
+  if (partial !== undefined) {
+    if (!partial || typeof partial !== 'object' || !validId(partial.messageId) || !Number.isSafeInteger(partial.offset) || partial.offset <= 0) {
+      throw invalidMemory();
+    }
+    const eligible = [...messages.values()].filter(({ role, status, content }) => role === 'user' && status === 'complete' && content.trim());
+    const lastCompleted = eligible.findIndex(({ id }) => id === memory.summarizedThrough);
+    const next = eligible[lastCompleted + 1];
+    if (next?.id !== partial.messageId || partial.offset >= redactSecrets(next.content).length) throw invalidMemory();
+  }
   const factIds = new Set<string>();
   const facts = memory.facts.map((fact) => {
     if (!fact || typeof fact !== 'object' || !validId(fact.id) || factIds.has(fact.id) || !MEMORY_KINDS.includes(fact.kind) ||
@@ -349,7 +359,10 @@ function parseMemory(memory: ConversationMemory, messages: ReadonlyMap<string, C
     factIds.add(fact.id);
     return { id: fact.id, kind: fact.kind, text: fact.text, quote: fact.quote, sourceIds: fact.sourceIds };
   });
-  return { facts, summarizedThrough: memory.summarizedThrough, updatedAt: memory.updatedAt };
+  return {
+    facts, summarizedThrough: memory.summarizedThrough, updatedAt: memory.updatedAt,
+    ...(partial ? { partialMessage: { messageId: partial.messageId, offset: partial.offset } } : {}),
+  };
 }
 
 function parseConversation(value: unknown): Conversation {

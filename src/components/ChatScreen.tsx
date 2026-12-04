@@ -101,8 +101,7 @@ export function ChatScreen(props: Props) {
   const usingExa = exa !== undefined;
   const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
   const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
-  const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
-  const searchUnavailable = replySearch === 'required' && !searchAvailable;
+  const replySearch = resolveReplySearch(searchEnabled, text);
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
@@ -202,10 +201,6 @@ export function ChatScreen(props: Props) {
     setActionError('');
     if (!configured) {
       props.onSettings();
-      return;
-    }
-    if (searchUnavailable) {
-      setActionError('当前模型无法联网。请切换支持搜索的模型，或关闭联网后发送。');
       return;
     }
     try {
@@ -437,8 +432,7 @@ export function ChatScreen(props: Props) {
               </Text>
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
-              {searchUnavailable ? '当前配置无法搜索。可切换模型或关闭联网。'
-                : searchHelp && !searchAvailable
+              {searchHelp && !searchAvailable
                 ? (configured ? `${webSearchSetupHint(settings)} 也可在设置中启用 Exa。` : '请先配置聊天模型和 API Key。')
                 : replySearch !== 'off' && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。'
                   : replySearch !== 'off' && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`

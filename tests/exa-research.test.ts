@@ -93,6 +93,76 @@ test('counts each search before sending, retests combined evidence, and limits s
   assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }, { url: report.url, title: `[2] ${report.title}` }]);
 });
 
+test('supplements missing coverage using the same workflow across different topics', async () => {
+  for (const { question, checks, primary, secondary } of [
+    {
+      question: '开拓者接下来的比赛有哪些？', checks: ['开拓者近期常规赛对阵', '开拓者同期 NBA 杯对阵与待定安排'],
+      primary: '开拓者常规赛安排在周五。', secondary: '开拓者 NBA 杯比赛安排在周三。',
+    },
+    {
+      question: '下周去当地博物馆，什么时候开馆？', checks: ['博物馆平日开放时间', '出行期间的节假日开放例外'],
+      primary: '平日开放时间为 9:00 至 17:00。', secondary: '节假日期间周一照常开放。',
+    },
+    {
+      question: '这个工具更新后在哪些环境可以用？', checks: ['新版工具的官方桌面支持', '新版工具的移动端限制'],
+      primary: '桌面版支持本次更新。', secondary: '移动端功能仍处于测试阶段。',
+    },
+  ]) {
+    const first = { ...target, highlights: [primary] };
+    const second = { ...wrong, highlights: [secondary] };
+    const mainEvidence = { id: 1, quote: primary };
+    const run = mockResearch([
+      { query: question, checks },
+      { sources: [1], coverage: [mainEvidence, null], focus: '' },
+      { sources: [1], coverage: [mainEvidence, { id: 2, quote: secondary }], focus: '' },
+    ], [[first], [second]], question);
+    const response = await researchWithExa({ ...run.options, optionalSearch: true });
+    assert.ok('citations' in response);
+    assert.deepEqual(response.citations.map(({ url }) => url), [first.url, second.url]);
+    assert.deepEqual(response.unverifiedChecks, []);
+    assert.ok(run.queries[0].includes(checks[0]) && run.queries[0].includes(checks[1]));
+    assert.ok(run.queries[1].endsWith(`只补查：${checks[1]}`));
+    assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model', 'reserve', 'search', 'model']);
+  }
+});
+
+test('accepts direct coverage and flags unsupported claims if the Exa budget prevents a second search', async () => {
+  const current = '这个展览下周开放吗？';
+  const check = '下周节假日是否开放';
+  const quote = '展览在节假日照常开放。';
+  const source = { ...target, highlights: [quote] };
+  for (const covered of [true, false]) {
+    const run = mockResearch([
+      { query: current, checks: [check] },
+      { sources: [1], coverage: [{ id: 1, quote: covered ? quote : '节假日整个星期闭馆。' }], focus: '' },
+    ], [[source]], current);
+    let requests = 0;
+    run.options.reserve = async () => {
+      if (++requests > 1) throw new Error('本月已达到本机 Exa 搜索上限');
+    };
+    const response = await researchWithExa(run.options);
+    assert.ok('citations' in response);
+    assert.deepEqual(response.unverifiedChecks, covered ? [] : [check]);
+    assert.equal(requests, covered ? 1 : 2);
+    assert.equal(run.queries.length, 1);
+  }
+});
+
+test('reports a gap discovered during review beyond the original checks', async () => {
+  const current = '新版工具适用哪些环境？';
+  const check = '桌面系统支持范围';
+  const gap = '离线环境是否也能使用';
+  const quote = 'Windows 和 macOS 均支持。';
+  const run = mockResearch([
+    { query: current, checks: [check] },
+    { sources: [1], coverage: [{ id: 1, quote }], focus: gap },
+  ], [[{ ...target, highlights: [quote] }], []], current);
+  const response = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('citations' in response);
+  assert.ok(run.queries[1].endsWith(`只补查：${gap}`));
+  assert.deepEqual(response.unverifiedChecks, [gap]);
+});
+
 test('preserves the original query if the rewrite drops an explicit version', async () => {
   const current = '`TypeScript` 6.0 decorators 怎么用？';
   const run = mockResearch([{ query: 'TypeScript decorators' }, { sources: [1] }], [[target]], current);
@@ -118,17 +188,22 @@ test('keeps explicit platform, region and exclusions in the query and removes co
   const pc = { ...wrong, title: '甲市 MapleStory PC 版 2.4', highlights: ['仅适用 PC 版'] };
   const earlier = { ...wrong, url: 'https://example.org/earlier', title: '甲市 MapleStory PS5 补丁 2.3', highlights: ['旧补丁内容'] };
   const otherCity = { ...wrong, url: 'https://example.org/other-city', title: '乙市 MapleStory PS5 补丁 2.4', highlights: ['乙市限定活动'] };
-  const run = mockResearch([{ query: '《冒险岛》 MapleStory PS5 2.4 攻略' }, { sources: [1] }], [[pc, earlier, otherCity, guide]], current);
+  const run = mockResearch([
+    { query: '《冒险岛》 MapleStory PS5 2.4 攻略', checks: ['PS5 版 2.4 活动', 'PC 版活动'] },
+    { sources: [1], coverage: [{ id: 1, quote: guide.highlights[0] }] },
+  ], [[pc, earlier, otherCity, guide]], current);
   const response = await researchWithExa(run.options);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations.map(({ url }) => url), [guide.url]);
   assert.ok(run.queries[0].startsWith(current));
   assert.match(run.queries[0], /MapleStory/);
+  assert.equal(run.queries.length, 1);
+  assert.doesNotMatch(run.queries[0], /PC 版活动/);
   assert.doesNotMatch(JSON.stringify(run.inputs[1]), /PC 版 2\.4|补丁 2\.3|乙市/);
 });
 
 test('finds the named older topic and rejects a rewrite using the superseded version', async () => {
-  const current = '那 React 的写法还能用吗？';
+  const current = 'React 的 API 写法还能用吗？';
   for (const version of [18, 19]) {
     const run = mockResearch([{ query: `React ${version} API 写法` }, { sources: [1] }], [[target]], current);
     run.options.messages = [turn('React 18 的 API 写法'), turn('更正：改用 React 19'),
@@ -146,22 +221,35 @@ test('finds the named older topic and rejects a rewrite using the superseded ver
   }
 });
 
+test('does not constrain React Native queries to a version corrected for React', async () => {
+  const current = '那 React Native 的配置怎么写？';
+  const docs = { ...target, title: 'React Native 版本 0.78 配置', highlights: ['React Native 版本 0.78 的配置步骤。'] };
+  const run = mockResearch([{ query: 'React Native 版本 0.78 配置' }, { sources: [1] }], [[docs]], current);
+  run.options.messages = [turn('React 18 的 API 写法'), turn('更正，改用 React 19'), turn(current)];
+  const response = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('citations' in response);
+  assert.deepEqual((run.inputs[0] as { recentUserQuestions: string[] }).recentUserQuestions, []);
+  assert.match(run.queries[0], /React Native 版本 0\.78/);
+  assert.doesNotMatch(run.queries[0], /React 19/);
+});
+
 test('rejects the superseded version after a nearby correction that omits the library name', async () => {
-  const current = '那 React 的写法还能用吗？';
   const docs = { ...target, title: 'React 19 use API', highlights: ['React 19 supports use.'] };
-  for (const version of [18, 19]) {
-    const run = mockResearch([{ query: `React ${version} API 写法` }, { sources: [1] }], [[docs]], current);
-    run.options.messages = [turn('React 18 的 API 写法'), turn('更正，改用 19'),
-      turn('Python 安装步骤'), turn('更正，改用 3.12'), turn('地铁首班车几点'), turn(current)];
-    const response = await researchWithExa(run.options);
-    assert.match(JSON.stringify(run.inputs[0]), /更正，改用 19/);
-    assert.doesNotMatch(JSON.stringify(run.inputs[0]), /3\.12/);
-    if (version === 18) {
-      assert.ok('clarification' in response);
-      assert.equal(run.queries.length, 0);
-    } else {
-      assert.ok('citations' in response);
-      assert.match(run.queries[0], /React 19/);
+  for (const current of ['那 React 的写法还能用吗？', 'React 的写法还能用吗？']) {
+    for (const version of [18, 19]) {
+      const run = mockResearch([{ query: `React ${version} API 写法` }, { sources: [1] }], [[docs]], current);
+      run.options.messages = [turn('React 18 的 API 写法'), turn('更正，改用 19'),
+        turn('Python 安装步骤'), turn('更正，改用 3.12'), turn('地铁首班车几点'), turn(current)];
+      const response = await researchWithExa(run.options);
+      assert.match(JSON.stringify(run.inputs[0]), /更正，改用 19/);
+      assert.doesNotMatch(JSON.stringify(run.inputs[0]), /3\.12/);
+      if (version === 18) {
+        assert.ok('clarification' in response);
+        assert.equal(run.queries.length, 0);
+      } else {
+        assert.ok('citations' in response);
+        assert.match(run.queries[0], /React 19/);
+      }
     }
   }
 });

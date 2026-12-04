@@ -1,21 +1,9 @@
-import type { ProviderId } from '../types';
-
 export type ReplySearch = 'off' | 'auto' | 'required';
 
-const EXPLICIT_SEARCH = /(?:联网|上网)\s*(?:帮我\s*)?(?:查|搜|核实)|(?:请|帮我|给我)\s*(?:搜索|检索)(?:网页|网上|网络)|\b(?:search|browse) (?:on |the )?(?:web|internet)\b/iu;
-const CURRENT_INFORMATION = /(?:今天|今日|昨晚|昨天|明天|本周|这周|今晚|现在|目前|最新|实时|正在进行).{0,32}(?:战况|比分|赛果|赛程|比赛|新闻|公告|政策|票价|余票|天气|股价|汇率|版本|补丁|营业|开放|打得怎么样|谁赢了)|(?:比赛实况|最新消息|现在还开门)|\b(?:live|current|latest|today.s)\s+(?:nba\s+)?(?:scores?|news|results?|weather|prices?|version)\b/iu;
-const LOCAL_EDIT = /^(?:(?:请|帮我|请帮我)?\s*(?:翻译|润色|改写|总结|提取)[：:这以下上前我给发附]|(?:translate|rewrite|summarize) (?:this|the following|my)\b)/iu;
-const CONCEPT = /^(?:什么是[^？?。\n]+|[^？?。\n]+(?:是什么意思|是什么))[？?。]?$/u;
-const NEEDS_CONTEXT = /这[个条段]|那个|刚才|前面|最近|最新|目前|现在|今日|今天|实况|实时|比分|赛程|营业时间|开放时间|时刻表|票价|余票|预约|新闻|公告|发布|政策|法规|\b(?:latest|current|today|recent|live)\b/iu;
+export const SEARCH_COVERAGE_GUIDANCE = '检索时根据原问题列出会改变结论的核查项，保留用户明确指定的对象、时段、范围和排除条件。宽泛问题先找官方总览，再核对适用的子类、例外和后来发布的变更。按每个核查项检查所获证据，资料只覆盖部分范围或相互冲突时，针对缺口补查。合并重复信息。写明仍未核实的范围，区分暂未公布、待定与已确认不存在。';
+
 const NO_SEARCH = /^(?:请)?\s*(?:不要|不用|无需|别)\s*(?:再)?\s*(?:联网|上网|搜索网页)|^\s*(?:please )?(?:do not|don.t) (?:browse|search)(?: the web)?\b/iu;
 
-export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enabled: boolean, text: string, retry = false): ReplySearch {
-  const question = text.trim();
-  if (!enabled || (!retry && NO_SEARCH.test(question))) return 'off';
-  if (retry) return provider === 'deepseek' && !usingExa ? 'auto' : 'required';
-  if (provider === 'deepseek') return 'auto';
-  if (LOCAL_EDIT.test(question)) return 'off';
-  if (EXPLICIT_SEARCH.test(question) || CURRENT_INFORMATION.test(question)) return 'required';
-  if (CONCEPT.test(question) && !NEEDS_CONTEXT.test(question)) return 'off';
-  return 'auto';
+export function resolveReplySearch(enabled: boolean, text: string): Exclude<ReplySearch, 'required'> {
+  return enabled && !NO_SEARCH.test(text.trim()) ? 'auto' : 'off';
 }

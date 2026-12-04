@@ -1,6 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
-import type { ChatMessage, WebCitation, WebSearch } from '../types';
-import { estimateMessageTokens, usableInputBudget } from './context';
+import type { WebCitation, WebSearch } from '../types';
+import { usableInputBudget } from './context';
 import { conflictsWithSearchScope, selectRelevantSources } from './exa-relevance';
 import { localDate } from './question-modes';
 import type { QuestionMode } from './question-modes';
@@ -16,7 +16,7 @@ const MAX_PAGE_EXCERPT_LENGTH = 1800;
 export const MAX_EXA_PAGES = 2;
 const MAX_EVIDENCE_TOKENS = 2400;
 const EVIDENCE_HEADER = '\n\n---\n以下为 AI Chat 自动检索的网页摘录（Exa，JSON）\n';
-const RECENT_QUESTION = /今天|今日|昨天|昨日|明天|本周|这周|周末|本月|最新|近期|目前|现在|刚刚|\b(?:today|yesterday|tomorrow|latest|currently|recent|this (?:week|month|weekend))\b/i;
+const RECENT_QUESTION = /今天|今日|昨天|昨日|明天|本周|这周|周末|本月|最新|近期|目前|现在|刚刚|接下来|即将|\b(?:today|yesterday|tomorrow|latest|currently|recent|upcoming|(?:this|next) (?:week|month|weekend))\b/i;
 const SOURCE_PREFERENCES: Record<QuestionMode, string> = {
   game: '优先找该游戏指定平台和版本的官方补丁、游戏内公告，以及注明版本的社区攻略。',
   code: '优先找指定库和版本的官方 API 文档、发行说明或项目仓库中的示例。',
@@ -32,6 +32,7 @@ export type ExaSource = {
   url: string; title: string; domain: string; date?: string; excerpt: string;
   pageStatus?: 'crawled' | 'cached' | 'unknown' | 'unavailable';
 };
+type ExaEvidenceEntry = Pick<ExaSource, 'excerpt' | 'date' | 'pageStatus'> & Partial<Pick<ExaSource, 'title' | 'domain'>> & { source: number };
 
 export function makeExaQuery(text: string, apiKeys: readonly string[], mode?: QuestionMode, now = new Date()) {
   const question = redactSecrets(text, apiKeys).trim();
@@ -48,10 +49,10 @@ export function makeExaQuery(text: string, apiKeys: readonly string[], mode?: Qu
   return { question, query };
 }
 
-export function exaEvidenceBudget(inputBudgetTokens: number, current: ChatMessage): number {
+export function exaEvidenceBudget(inputBudgetTokens: number, minimumInputTokens: number): number {
   const available = usableInputBudget(inputBudgetTokens);
-  const budget = Math.min(MAX_EVIDENCE_TOKENS, Math.floor(available / 3), available - estimateMessageTokens(current) - 24);
-  if (budget < 192) throw new Error('当前消息留给网页资料的空间不足。请缩短消息、提高输入预算或关闭联网搜索。');
+  const budget = Math.min(MAX_EVIDENCE_TOKENS, Math.floor(available / 3), available - minimumInputTokens - 12);
+  if (budget < 192) throw new Error('当前消息和引用内容留给网页资料的空间不足。请缩短消息、提高输入预算或关闭联网搜索。');
   return budget;
 }
 
@@ -135,24 +136,35 @@ export function buildExaEvidence(candidates: ExaSource[], question: string, toke
     });
   });
   if (!selected.length) throw new Error('Exa 没有找到与问题足够相关的来源。请补充具体名称、地点、版本或日期后再试。');
-  const evidence: (Omit<ExaSource, 'url'> & { source: number })[] = [];
+  const evidence: ExaEvidenceEntry[] = [];
   const citations: WebCitation[] = [];
   const serialize = (entries: typeof evidence) => `${EVIDENCE_HEADER}${JSON.stringify(entries)}`;
   let usedTokens = countTokens(serialize(evidence));
-  for (const [index, { url, ...entry }] of selected.entries()) {
+  for (const [index, { url, title, domain, date, pageStatus, excerpt }] of selected.entries()) {
     const available = tokenBudget - usedTokens;
     const allowance = Math.min(available, Math.max(150, Math.floor(available / (selected.length - index))));
-    let limit = entry.pageStatus && entry.pageStatus !== 'unavailable' ? MAX_PAGE_EXCERPT_LENGTH : MAX_EXCERPT_LENGTH;
-    while (limit >= 75 && allowance > 0) {
-      const item = { ...entry, source: citations.length + 1, excerpt: clipExcerpt(entry.excerpt, limit) };
-      const nextTokens = countTokens(serialize([...evidence, item]));
-      if (nextTokens - usedTokens <= allowance) {
-        evidence.push(item);
-        citations.push({ url, title: `[${item.source}] ${item.title}` });
-        usedTokens = nextTokens;
-        break;
+    if (allowance <= 0) break;
+    const source = citations.length + 1;
+    const variants = [
+      { title, domain, minimumExcerpt: 75 },
+      { title: clipExcerpt(title, 32), domain: domain.length <= 48 ? domain : undefined, minimumExcerpt: 48 },
+      { minimumExcerpt: 24 },
+    ];
+    for (const { title: evidenceTitle, domain: evidenceDomain, minimumExcerpt } of variants) {
+      let limit = Math.min(excerpt.length, pageStatus && pageStatus !== 'unavailable' ? MAX_PAGE_EXCERPT_LENGTH : MAX_EXCERPT_LENGTH);
+      while (true) {
+        const item = { source, title: evidenceTitle, domain: evidenceDomain, date, pageStatus, excerpt: clipExcerpt(excerpt, limit) };
+        const nextTokens = countTokens(serialize([...evidence, item]));
+        if (nextTokens - usedTokens <= allowance) {
+          evidence.push(item);
+          citations.push({ url, title: `[${source}] ${title}` });
+          usedTokens = nextTokens;
+          break;
+        }
+        if (limit <= minimumExcerpt) break;
+        limit = Math.max(minimumExcerpt, Math.floor(limit / 2));
       }
-      limit = Math.floor(limit / 2);
+      if (citations.length === source) break;
     }
   }
   if (!citations.length) throw new Error('输入预算不足以附上网页摘录，请提高输入预算或缩短问题。');
@@ -160,7 +172,8 @@ export function buildExaEvidence(candidates: ExaSource[], question: string, toke
   const pageRead: WebSearch['pageRead'] = requestedPages === 0 ? undefined
     : readPages.length === 0 ? 'unavailable'
       : readPages.length === requestedPages && readPages.every(({ pageStatus }) => pageStatus === 'crawled') ? 'fresh' : 'limited';
-  return { citations, evidence: serialize(evidence), pageRead };
+  const packedExcerpts = new Map(citations.map(({ url }, index) => [url, evidence[index].excerpt]));
+  return { citations, evidence: serialize(evidence), pageRead, packedExcerpts };
 }
 
 async function requestExa(

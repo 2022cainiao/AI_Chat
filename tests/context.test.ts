@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { prepareContext } from '../src/lib/context';
+import { prepareContext, referencedTurns } from '../src/lib/context';
 import { createProviderState } from '../src/lib/providers';
 import type { ChatMessage } from '../src/types';
 
@@ -43,7 +43,7 @@ test('keeps the referenced turn and the latest related correction ahead of unrel
   const original = message('react-question', 'user', 'React 18 的 API 写法');
   const response = message('react-answer', 'assistant', 'React API 的示例');
   const correction = message('react-correction', 'user', '更正：改用 React 19');
-  const followUp = message('follow-up', 'user', '那 React 的写法还能用吗？');
+  const followUp = message('follow-up', 'user', 'React 的 API 写法还能用吗？');
   const unrelated = Array.from({ length: 14 }, (_, index) => [
     message(`travel-${index}`, 'user', '旅行路线'),
     message(`travel-answer-${index}`, 'assistant', '路线说明 '.repeat(500)),
@@ -67,6 +67,94 @@ test('preserves a version-only correction next to the referenced topic without a
   const history = [original, response, correction, message('python', 'user', 'Python 的安装步骤'), unrelatedCorrection];
   const { messages } = prepareContext([...history, ...recent, followUp], settings);
   assert.deepEqual(messages.filter(({ id }) => !id.startsWith('travel')), [original, response, correction, followUp]);
+});
+
+test('recalls a named older topic without a follow-up prefix and follows consecutive corrections', () => {
+  const original = message('native', 'user', 'React Native 版本 0.76 的配置写法');
+  const firstCorrection = message('native-77', 'user', '更正，改用 0.77');
+  const latestCorrection = message('native-78', 'user', '更正，改用 0.78');
+  const unrelated = Array.from({ length: 13 }, (_, index) => message(`travel-${index}`, 'user', '旅行路线'));
+  const history = [original, firstCorrection, latestCorrection, ...unrelated,
+    message('react', 'user', 'React 18 的配置写法'), message('react-19', 'user', '更正，改用 19')];
+  const current = message('current', 'user', 'React Native 的配置写法还能用吗？');
+  const settings = createProviderState().profiles.openai;
+  const { messages } = prepareContext([...history, current], settings);
+  assert.ok(messages.includes(original));
+  assert.ok(messages.includes(latestCorrection));
+  assert.ok(!messages.includes(firstCorrection));
+});
+
+test('does not import a version correction across names that share only a word', () => {
+  const recent = Array.from({ length: 13 }, (_, index) => message(`recent-${index}`, 'user', '旅行路线'));
+  const settings = createProviderState().profiles.openai;
+  for (const [olderName, currentName] of [['React', 'React Native'], ['React Native', 'React']]) {
+    const original = message('question', 'user', `${olderName} 版本 18 的配置写法`);
+    const correction = message('correction', 'user', `更正，改用 ${olderName} 19`);
+    const current = message('current', 'user', `那 ${currentName} 的配置怎么写？`);
+    const history = [original, correction, ...recent];
+    assert.deepEqual(referencedTurns(history, current.content), []);
+    const { messages } = prepareContext([...history, current], settings);
+    assert.ok(!messages.includes(original));
+    assert.ok(!messages.includes(correction));
+  }
+});
+
+function screenshot(id: string, content = ''): ChatMessage {
+  return { ...message(id, 'user', content), image: { id, uri: `file:///${id}.jpg`, width: 640, height: 480, mimeType: 'image/jpeg' } };
+}
+
+test('recalls explicitly numbered images after the recent-turn window and keeps their original numbering', () => {
+  const first = screenshot('first');
+  const second = screenshot('second');
+  const third = screenshot('third');
+  const recent = Array.from({ length: 13 }, (_, index) => message(`recent-${index}`, 'user', '其他话题'));
+  const question = message('compare', 'user', '对比第 1 张和第三张，不看第二张');
+  const context = prepareContext([first, second, third, ...recent, question], createProviderState().profiles.openai);
+  assert.deepEqual(context.messages.filter(({ image }) => image), [first, third]);
+  assert.match(context.systemContext, /第 1、3 张/);
+  assert.equal(context.summary.omittedImages, 1);
+});
+
+test('rejects a new image compared with two historical images before either can be omitted', () => {
+  const first = screenshot('first');
+  const second = screenshot('second');
+  const current = screenshot('current', '对比这张图和前两张截图');
+  const settings = createProviderState().profiles.openai;
+  assert.throws(() => prepareContext([first, second, current], settings), /一次最多发送 2 张图片/);
+  for (const content of ['对比这三张截图', '对比全部截图']) {
+    assert.throws(() => prepareContext([first, second, { ...current, content }], settings), /一次最多发送 2 张图片/);
+  }
+
+  const question = { ...current, content: '对比这张图和上一张截图' };
+  assert.deepEqual(prepareContext([first, second, question], settings).messages.filter(({ image }) => image), [second, question]);
+  assert.throws(() => prepareContext([first, second, question], { ...settings, inputBudgetTokens: 4000 }), /图片及相关消息超出输入预算/);
+});
+
+test('leaves numbered text comparisons alone in a chat containing screenshots', () => {
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 2000 };
+  const image = screenshot('old-image');
+  for (const content of ['比较第一张和第三张显卡的功耗', '比较第二张和第三张演唱会门票的价格']) {
+    const question = message('compare', 'user', content);
+    const context = prepareContext([image, question], settings);
+    assert.equal(context.messages.at(-1), question);
+    assert.equal(context.summary.sentImages, 0);
+    assert.equal(context.systemContext, '');
+  }
+});
+
+test('counts explicitly numbered images and additional images before sending', () => {
+  const first = screenshot('first');
+  const second = screenshot('second');
+  const third = screenshot('third');
+  const settings = createProviderState().profiles.openai;
+  const history = [first, second, third];
+  for (const content of ['对比第一张截图和另外两张截图', '对比第一张和两张截图']) {
+    assert.throws(() => prepareContext([...history, message('compare', 'user', content)], settings), /一次最多发送 2 张图片/);
+  }
+  const pair = message('compare', 'user', '对比第一张截图和另一张截图');
+  assert.deepEqual(prepareContext([...history, pair], settings).messages.filter(({ image }) => image), [first, third]);
+  const shorthand = message('compare', 'user', '对比这张和上张');
+  assert.deepEqual(prepareContext([...history, shorthand], settings).messages.filter(({ image }) => image), [second, third]);
 });
 
 test('rejects a current message that exceeds its input allowance instead of trimming it', () => {

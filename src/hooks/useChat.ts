@@ -426,19 +426,23 @@ export function useChat() {
           memory = await refreshConversationMemory(settings, messages, existingMemory, controller.signal);
           if (memory && memory !== existingMemory) {
             updateConversation((current) => current?.id === conversationId ? { ...current, memory } : current);
+            await persistCurrentState().catch(() => {
+              setError('记忆进度保存失败，请检查手机存储空间。本次仍会使用刚整理的记忆。');
+            });
           }
         } catch {
           if (controller.signal.aborted) throw new Error('记忆更新已取消');
           setError('旧对话记忆整理失败，本次仍会使用近期消息和相关历史。');
         }
       }
+      controller.signal.throwIfAborted();
       await requestCompletion({
         settings,
         messages,
         memory,
         preparedContext: memory === existingMemory ? preparedContext : undefined,
         exaEvidence: evidence?.result.evidence,
-        requireSearch: webSearch === 'required',
+        unverifiedSearchChecks: evidence?.result.unverifiedChecks,
         signal: controller.signal,
         onContext(context) {
           replyContext = context;
@@ -486,24 +490,23 @@ export function useChat() {
 
   function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, requestedSearch: ReplySearch, evidence?: SearchEvidence) {
     let webSearch = requestedSearch;
-    const current = messages.at(-1);
+    const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
+    const nativeSearch = webSearch !== 'off' && !exaQuestion && Boolean(getWebSearchEndpoint(settings));
+    if (!exaQuestion && !nativeSearch) webSearch = 'off';
+    let context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory, evidence?.result.evidence);
     let exaPlan: (ReturnType<typeof makeExaQuery> & { tokenBudget: number }) | undefined;
-    if (webSearch !== 'off' && exaEnabled && current) {
+    if (exaQuestion) {
       if (webSearch === 'required' && exaUsage) assertExaBudget(exaUsageCount(exaUsage), exa.monthlyLimit);
       try {
         exaPlan = {
-          ...makeExaQuery(current.content, configuredKeys(), current.questionMode),
-          tokenBudget: exaEvidenceBudget(settings.inputBudgetTokens, current),
+          ...makeExaQuery(exaQuestion.content, configuredKeys(), exaQuestion.questionMode),
+          tokenBudget: exaEvidenceBudget(settings.inputBudgetTokens, context.minimumInputTokens),
         };
       } catch (cause) {
         if (webSearch === 'required') throw cause;
         webSearch = 'off';
       }
     }
-    const searchEndpoint = webSearch !== 'off' && !exaPlan ? getWebSearchEndpoint(settings) : undefined;
-    if (webSearch === 'auto' && !exaPlan && !searchEndpoint) webSearch = 'off';
-    const nativeSearch = webSearch !== 'off' && !exaPlan;
-    let context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory, evidence?.result.evidence);
     if (nativeSearch) {
       try {
         assertWebSearchAvailable(settings, context.messages);
@@ -532,7 +535,7 @@ export function useChat() {
     };
     const messages = [...(current?.messages ?? []), message];
     const enabled = searchPreference ?? Boolean(questionMode && QUESTION_MODES[questionMode].useSearch);
-    const search = resolveReplySearch(provider, exaEnabled, enabled, message.content);
+    const search = resolveReplySearch(enabled, message.content);
     const { context, exaPlan, webSearch } = prepareReply(messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
@@ -554,7 +557,7 @@ export function useChat() {
       const messages = current.messages.slice(0, -1);
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
-      const search = resolveReplySearch(provider, exaEnabled, mode === 'search', '', true);
+      const search = mode === 'search' && exaEnabled ? 'required' : resolveReplySearch(mode === 'search', '');
       const { context, exaPlan, webSearch } = prepareReply(messages, current.memory, search, reuse);
       void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan, reuse, lastMessage);
     }
