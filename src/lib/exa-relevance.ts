@@ -63,9 +63,8 @@ export function conflictsWithSearchScope(question: string, title: string, excerp
   const titleVersions = explicitVersions(title, versionContext);
   if (versions.length !== 1 || !titleVersions.length) return false;
   const [version] = versions;
-  const matches = (found: string) => found === version || found.startsWith(`${version}.`);
-  const samePrecision = titleVersions.some((found) => found.includes('.') === version.includes('.'));
-  return samePrecision && ![...titleVersions, ...explicitVersions(excerpt, versionContext)].some(matches);
+  const matches = (found: string) => found === version || found.startsWith(`${version}.`) || version.startsWith(`${found}.`);
+  return ![...titleVersions, ...explicitVersions(excerpt, versionContext)].some(matches);
 }
 
 export function selectRelevantSources<T extends { title: string; domain: string; excerpt: string }>(question: string, candidates: T[], limit: number): T[] {

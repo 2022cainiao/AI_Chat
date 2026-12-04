@@ -53,6 +53,22 @@ test('keeps the referenced turn and the latest related correction ahead of unrel
   assert.deepEqual(messages.filter(({ id }) => !id.startsWith('travel')), [original, response, correction, followUp]);
 });
 
+test('preserves a version-only correction next to the referenced topic without attaching an unrelated correction', () => {
+  const original = message('react-question', 'user', 'React 18 的 API 写法');
+  const response = message('react-answer', 'assistant', 'React API 的示例');
+  const correction = message('react-correction', 'user', '更正，改用 19');
+  const unrelatedCorrection = message('python-correction', 'user', '更正，改用 3.12');
+  const followUp = message('follow-up', 'user', '那 React 的写法还能用吗？');
+  const recent = Array.from({ length: 14 }, (_, index) => [
+    message(`travel-${index}`, 'user', '旅行路线'),
+    message(`travel-answer-${index}`, 'assistant', '路线说明 '.repeat(500)),
+  ]).flat();
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 2000 };
+  const history = [original, response, correction, message('python', 'user', 'Python 的安装步骤'), unrelatedCorrection];
+  const { messages } = prepareContext([...history, ...recent, followUp], settings);
+  assert.deepEqual(messages.filter(({ id }) => !id.startsWith('travel')), [original, response, correction, followUp]);
+});
+
 test('rejects a current message that exceeds its input allowance instead of trimming it', () => {
   const settings = createProviderState().profiles.openai;
   settings.inputBudgetTokens = 2000;

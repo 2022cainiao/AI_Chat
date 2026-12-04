@@ -342,6 +342,7 @@ export function useChat() {
     webSearch: boolean,
     exaPlan?: ReturnType<typeof makeExaQuery> & { tokenBudget: number },
     reuse?: SearchEvidence,
+    previousReply?: ChatMessage,
   ) {
     const controller = new AbortController();
     request.current = controller;
@@ -350,9 +351,10 @@ export function useChat() {
     setRetryEvidence(undefined);
     let searchResult: WebSearch | undefined = webSearch ? { status: 'pending' } : undefined;
     const reply: ChatMessage = {
-      id: createId(), role: 'assistant', content: '', status: 'streaming',
-      provider: settings.provider, model: settings.model, webSearch: searchResult,
+      id: previousReply?.id ?? createId(), role: 'assistant', content: '', status: 'streaming',
+      provider: settings.provider, model: settings.model,
     };
+    const retainedReply = previousReply?.content.trim() ? previousReply : undefined;
     function updateReply(update: Partial<ChatMessage>) {
       updateConversation((current) => current?.id === conversationId
         ? { ...current, updatedAt: Date.now(), messages: current.messages.map((message) => message.id === reply.id ? { ...message, ...update } : message) }
@@ -360,17 +362,25 @@ export function useChat() {
     }
 
     updateConversation((current) => current?.id === conversationId
-      ? { ...current, messages: [...messages, reply], modelSelection: { provider: settings.provider, model: settings.model } }
+      ? {
+        ...current,
+        messages: [...messages, { ...(retainedReply ?? { ...reply, webSearch: searchResult }), status: 'streaming', error: undefined }],
+        modelSelection: { provider: settings.provider, model: settings.model },
+      }
       : current);
     let content = '';
     let displayedContent = '';
+    let replyContext: ChatMessage['context'];
+    const generatedReply = () => ({
+      content, provider: reply.provider, model: reply.model, context: replyContext, webSearch: searchResult,
+    });
     let updateTimer: ReturnType<typeof setTimeout> | undefined;
     function flush() {
       clearTimeout(updateTimer);
       updateTimer = undefined;
-      if (displayedContent === content) return;
+      if (displayedContent === content || (!displayedContent && !content.trim())) return;
       displayedContent = content;
-      updateReply({ content });
+      updateReply(generatedReply());
     }
     flushStream.current = flush;
     let evidence = reuse;
@@ -386,7 +396,11 @@ export function useChat() {
           },
         });
         if ('clarification' in result) {
-          updateReply({ content: result.clarification, status: 'complete', webSearch: { status: 'skipped' } });
+          content = result.clarification;
+          searchResult = { status: 'skipped' };
+          updateReply(retainedReply
+            ? { status: 'error', error: content }
+            : { ...generatedReply(), status: 'complete' });
           return;
         }
         evidence = { result, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
@@ -394,7 +408,7 @@ export function useChat() {
       if (evidence) {
         const { citations, pageRead } = evidence.result;
         searchResult = { status: 'searched', citations, pageRead };
-        updateReply({ webSearch: searchResult });
+        if (!retainedReply) updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;
       if (settings.autoMemory) {
@@ -415,38 +429,42 @@ export function useChat() {
         preparedContext: memory === existingMemory ? preparedContext : undefined,
         exaEvidence: evidence?.result.evidence,
         signal: controller.signal,
-        onContext: (context) => updateReply({ context }),
+        onContext(context) {
+          replyContext = context;
+          if (!retainedReply) updateReply({ context });
+        },
         onDelta(text) {
           if (controller.signal.aborted) return;
           content += text;
           if (!displayedContent) flush();
-          if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
+          else if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
         },
         onWebSearch: webSearch && !exaPlan && !evidence ? (result) => {
           clearTimeout(updateTimer);
           updateTimer = undefined;
           content = result.content;
-          displayedContent = content;
           searchResult = result.webSearch;
-          updateReply(result);
+          if (content.trim()) {
+            displayedContent = content;
+            updateReply(generatedReply());
+          }
         } : undefined,
       });
       controller.signal.throwIfAborted();
-      updateReply({ content, status: 'complete' });
+      if (!content.trim()) throw new Error('模型没有返回可显示的文字，可以重试。');
+      updateReply({ ...generatedReply(), status: 'complete' });
     } catch (cause) {
       if (evidence && evidence.expiresAt > Date.now()) {
         setRetryEvidence({ ...evidence, conversationId, replyId: reply.id, profile, exa, model: settings.model });
       }
-      if (controller.signal.aborted) {
-        updateReply({ content, status: 'cancelled', error: '已停止生成，可以重试。' });
-      } else {
-        updateReply({
-          content,
-          status: 'error',
-          error: cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。',
-          webSearch: searchResult?.status === 'pending' ? { status: 'failed' } : searchResult,
-        });
-      }
+      const stopped = controller.signal.aborted;
+      if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
+      updateReply({
+        ...(retainedReply && !displayedContent && !content.trim() ? retainedReply : generatedReply()),
+        status: stopped ? 'cancelled' : 'error',
+        error: stopped ? '已停止生成，可以重试。'
+          : cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。',
+      });
     } finally {
       clearTimeout(updateTimer);
       flushStream.current = null;
@@ -506,7 +524,7 @@ export function useChat() {
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
       const { context, exaPlan } = prepareReply(messages, current.memory, mode === 'search', reuse);
-      void generateReply(current.id, messages, current.memory, context, mode !== 'ordinary', exaPlan, reuse);
+      void generateReply(current.id, messages, current.memory, context, mode !== 'ordinary', exaPlan, reuse, lastMessage);
     }
   }
 

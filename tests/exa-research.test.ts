@@ -133,6 +133,26 @@ test('finds the named older topic and rejects a rewrite using the superseded ver
   }
 });
 
+test('rejects the superseded version after a nearby correction that omits the library name', async () => {
+  const current = '那 React 的写法还能用吗？';
+  const docs = { ...target, title: 'React 19 use API', highlights: ['React 19 supports use.'] };
+  for (const version of [18, 19]) {
+    const run = mockResearch([{ query: `React ${version} API 写法` }, { sources: [1] }], [[docs]], current);
+    run.options.messages = [turn('React 18 的 API 写法'), turn('更正，改用 19'),
+      turn('Python 安装步骤'), turn('更正，改用 3.12'), turn('地铁首班车几点'), turn(current)];
+    const response = await researchWithExa(run.options);
+    assert.match(JSON.stringify(run.inputs[0]), /更正，改用 19/);
+    assert.doesNotMatch(JSON.stringify(run.inputs[0]), /3\.12/);
+    if (version === 18) {
+      assert.ok('clarification' in response);
+      assert.equal(run.queries.length, 0);
+    } else {
+      assert.ok('citations' in response);
+      assert.match(run.queries[0], /React 19/);
+    }
+  }
+});
+
 test('combines complementary passages from the same page without duplicating its citation', async () => {
   const initial = { ...target, highlights: ['甲市公布新版交通规定，实施日期见公告。'] };
   const extra = { ...target, url: `${target.url}?utm_source=search#dates` };
@@ -278,6 +298,17 @@ test('looks for the same missing fact elsewhere if the selected page cannot be r
   assert.ok('citations' in response);
   assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
   assert.match(run.queries[1], /只补查：正式生效日期/);
+});
+
+test('narrows the search to primary sources when the missing fact already appears in the query', async () => {
+  const current = '甲市新版交通规定的正式生效日期';
+  const initial = { ...target, url: 'https://example.org/draft', highlights: ['甲市发布征求意见稿，实施日另行通知。'] };
+  const run = mockResearch([{ query: current }, { sources: [1], focus: '正式生效日期' }, { sources: [2] }], [[initial], [target]], current);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
+  assert.match(run.queries[1], /只补查：正式生效日期.*原始公告/);
+  assert.equal(run.calls.filter((call) => call === 'reserve').length, 2);
 });
 
 test('stopping during a page read cancels the whole research operation', async () => {

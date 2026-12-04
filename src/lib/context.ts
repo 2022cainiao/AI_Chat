@@ -46,6 +46,11 @@ export function isFollowUp(question: string): boolean {
   return FOLLOW_UP.test(question.trim());
 }
 
+export function bareVersionCorrection(text: string): string | undefined {
+  const normalized = text.normalize('NFKC').trim();
+  return /^(?:(?:更正|纠正|actually|correction)[：:,，\s]*(?:改用|改成|应为|应该是|use\s+)?|改用|改成|应为|应该是)\s*(?:版本\s*|v\s*)?(\d{1,3}(?:\.\d+){0,2})(?:\s*版)?[。.!！]?$/iu.exec(normalized)?.[1];
+}
+
 export function referencedTurns(history: ChatMessage[], question: string): ChatMessage[][] {
   if (!isFollowUp(question)) return [];
   const topicTerms = (text: string) => [...new Set(searchTerms(text.replace(FOLLOW_UP_FILLERS, ' ')))].filter((term) => !TOPIC_FILLERS.has(term));
@@ -66,12 +71,17 @@ export function referencedTurns(history: ChatMessage[], question: string): ChatM
 
   // Resolve named follow-ups across intervening turns without carrying an unrelated correction forward.
   const topic = topicTerms(anchor[0].content);
-  const correction = candidates.findLast(([user]) => CORRECTION.test(user.content) && related(user.content, topic));
+  const correction = previousTurns.findLast(([user], index) => {
+    if (!CORRECTION.test(user.content)) return false;
+    if (related(user.content, topic)) return true;
+    const priorUser = previousTurns[index - 1]?.[0];
+    return Boolean(priorUser && bareVersionCorrection(user.content) && related(priorUser.content, topic));
+  });
   const preceding = candidates.slice(0, candidates.indexOf(anchor));
   const previous = preceding.findLast(([user]) => related(user.content, topic));
   const support = correction && correction !== anchor ? correction
     : previous ?? (CORRECTION.test(anchor[0].content) ? preceding.at(-1) : undefined);
-  return candidates.filter((turn) => turn === anchor || turn === support);
+  return previousTurns.filter((turn) => turn === anchor || turn === support);
 }
 
 function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[][] {

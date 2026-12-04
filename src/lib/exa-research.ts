@@ -1,6 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage } from '../types';
-import { isFollowUp, referencedTurns, usableInputBudget } from './context';
+import { bareVersionCorrection, isFollowUp, referencedTurns, usableInputBudget } from './context';
 import { buildExaEvidence, makeExaQuery, MAX_EXA_PAGES, mergeExaSources, requestExaPages, requestExaSearch } from './exa-search';
 import type { ExaSource } from './exa-search';
 import { conflictsWithSearchScope, explicitVersions, selectRelevantSources } from './exa-relevance';
@@ -28,6 +28,8 @@ function shortField(value: unknown, keys: readonly string[], maxLength: number) 
 }
 
 function replacementVersion(text: string) {
+  const bareVersion = bareVersionCorrection(text);
+  if (bareVersion) return bareVersion;
   const correction = text.match(/(?:更正[：:]?|改用|改成|应为|应该是|而是|\b(?:actually|I meant)\b)\s*([^，,。；;\n]+)/iu)?.[1];
   if (!correction) return undefined;
   const versions = explicitVersions(correction);
@@ -160,9 +162,12 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
       continue;
     }
 
-    const followUpQuery = `${refined.query}\n只补查：${focus}`;
-    if (!canSearchAgain || !focus || followUpQuery.length > 2000 ||
-        refined.query.normalize('NFKC').toLowerCase().includes(focus.normalize('NFKC').toLowerCase())) break;
+    if (!canSearchAgain || !focus) break;
+    const normalizeQuery = (value: string) => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+    const existingFocus = normalizeQuery(refined.query).includes(normalizeQuery(focus));
+    const focusQuery = existingFocus ? `${focus}。优先找能直接核实这一点的原始公告或官方文档。` : focus;
+    const followUpQuery = `${refined.query}\n只补查：${focusQuery}`;
+    if (followUpQuery.length > 2000) break;
     canSearchAgain = false;
     let extra: ExaSource[];
     try {

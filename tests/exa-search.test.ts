@@ -133,6 +133,18 @@ test('keeps different decimal figures available for comparison outside a version
   assert.equal(readExaCandidates({ results: entries }, keys, '汇率达到 7.25 是真的吗？').length, 2);
 });
 
+test('compares version segments when the question and source use different precision', () => {
+  const entries = ['18.3', '19', '19.1', '19.2'].map((version) => ({
+    ...result,
+    url: `https://docs.example/react/${version}`,
+    title: `React ${version} 的 use API`,
+    highlights: [`React ${version} API 使用说明。`],
+  }));
+  const candidates = (scope: string) => readExaCandidates({ results: entries }, keys, scope).map(({ url }) => url);
+  assert.deepEqual(candidates('React 19 的 use API 怎么用？'), [entries[1].url, entries[2].url, entries[3].url]);
+  assert.deepEqual(candidates('React 19.1 的 use API 怎么用？'), [entries[1].url, entries[2].url]);
+});
+
 test('fits longer excerpts into the evidence budget and avoids spending quota without room for evidence', () => {
   const long = { ...result, highlights: ['简要介绍。'.repeat(82) + '重要例外是旧版仍可使用。'] };
   const parsed = parseExaResults({ results: [long] }, '最新公告', keys, 900);
