@@ -4,8 +4,13 @@ import type { ChatMessage, ContextSummary, ConversationMemory, MemoryFact, Provi
 const IMAGE_TOKEN_ESTIMATE = 1800;
 const IMAGE_TEXT = '（较早消息中的图片未附在本次请求中。）';
 const MEMORY_HEADER = '以下记忆来自用户较早的原文。引号内是原文依据，摘要只用于索引，可能有损。回答事实时以引号内原文为准，不要从摘要扩展推断。记忆按时间从旧到新排列，冲突时优先较新的用户原文，当前消息中的明确更正优先。';
+export const USER_CORRECTION_GUIDANCE = '沿用当前问题指向的对话原文。对象、版本、日期或其他条件有冲突时，以该对象最近一次明确的用户更正为准。用户换了话题时只沿用仍适用的条件。';
 const MAX_RECENT_TURNS = 12;
 const MAX_IMAGES = 2;
+const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
+const CORRECTION = /更正|纠正|改成|改用|应为|应该是|(?:是|用).{1,35}[，,\s]*不是|不是.{1,35}(?:而是|是)|\b(?:correction|actually|I meant|instead of)\b/iu;
+const FOLLOW_UP_FILLERS = /^那|那么|这个|那个|这些|那些|刚才|之前|上面|前面|继续|用法|还能|可以|能否|能用|用吗|怎么|如何|有没有|什么时候|什么|是否|生效|写法|情况|\b(?:what|how|when|about|still|does|can|the|this|that|it|previous)\b/giu;
+const TOPIC_FILLERS = new Set(['的', '了', '和', '是', '吗', '用', '版', '改', '改用', '更正', '版本', 'actually', 'correction', 'use', 'version']);
 
 function textTokens(text: string): number {
   return countTokens(text);
@@ -35,6 +40,38 @@ function turns(messages: ChatMessage[]): ChatMessage[][] {
     else if (result.length) result[result.length - 1].push(message);
   });
   return result;
+}
+
+export function isFollowUp(question: string): boolean {
+  return FOLLOW_UP.test(question.trim());
+}
+
+export function referencedTurns(history: ChatMessage[], question: string): ChatMessage[][] {
+  if (!isFollowUp(question)) return [];
+  const topicTerms = (text: string) => [...new Set(searchTerms(text.replace(FOLLOW_UP_FILLERS, ' ')))].filter((term) => !TOPIC_FILLERS.has(term));
+  const query = topicTerms(question);
+  const previousTurns = turns(history);
+  const candidates = (query.length ? previousTurns : previousTurns.slice(-MAX_RECENT_TURNS))
+    .filter(([user]) => topicTerms(user.content).length || user.image);
+  const related = (text: string, terms: string[]) => {
+    const available = new Set(topicTerms(text));
+    const shared = terms.filter((term) => available.has(term));
+    return shared.some((term) => /^[a-z][a-z0-9]{2,}$/u.test(term)) || shared.length >= Math.min(2, Math.max(1, terms.length));
+  };
+  const latest = candidates.at(-1);
+  const namedTopic = candidates.findLast((turn) => related(turn[0].content, query))
+    ?? candidates.slice(-MAX_RECENT_TURNS).findLast((turn) => related(turn.slice(1).map(({ content }) => content.slice(0, 1500)).join(' '), query));
+  const anchor = namedTopic ?? latest;
+  if (!anchor) return [];
+
+  // Resolve named follow-ups across intervening turns without carrying an unrelated correction forward.
+  const topic = topicTerms(anchor[0].content);
+  const correction = candidates.findLast(([user]) => CORRECTION.test(user.content) && related(user.content, topic));
+  const preceding = candidates.slice(0, candidates.indexOf(anchor));
+  const previous = preceding.findLast(([user]) => related(user.content, topic));
+  const support = correction && correction !== anchor ? correction
+    : previous ?? (CORRECTION.test(anchor[0].content) ? preceding.at(-1) : undefined);
+  return candidates.filter((turn) => turn === anchor || turn === support);
 }
 
 function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[][] {
@@ -114,25 +151,30 @@ export function prepareContext(
   const recent = older.slice(Math.max(0, recentStart));
   const archived = older.slice(0, Math.max(0, recentStart));
   const query = current?.content ?? '';
+  const referenced = referencedTurns(older, query);
+  const protectedIds = new Set(referenced.flatMap((turn) => turn.map(({ id }) => id)));
   const retrievedTurns = retrieveTurns(query, turns(archived));
   const ranked = retrievedTurns.flat();
   const retrievedIds = new Set(ranked.map((message) => message.id));
   const recentIds = new Set(recent.map((message) => message.id));
-  const recentWithRetrieved = older.filter((message) => retrievedIds.has(message.id) || recentIds.has(message.id));
+  const recentWithRetrieved = older.filter(({ id }) => retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id));
   const imageCount = (messages: ChatMessage[]) => messages.filter((message) => message.image).length;
   const trimImages = (messages: ChatMessage[], maxImages: number) => {
-    let included = 0;
-    return [...messages].reverse().map((message) => {
-      if (!message.image) return message;
-      if (included++ < maxImages) return message;
+    const withImages = messages.filter(({ image }) => image).reverse();
+    const retained = new Set([
+      ...withImages.filter(({ id }) => protectedIds.has(id)),
+      ...withImages.filter(({ id }) => !protectedIds.has(id)),
+    ].slice(0, maxImages).map(({ id }) => id));
+    return messages.map((message) => {
+      if (!message.image || retained.has(message.id)) return message;
       return { ...message, image: undefined, content: `${message.content}\n${IMAGE_TEXT}`.trim() };
-    }).reverse();
+    });
   };
   const historyImageLimit = current?.image ? MAX_IMAGES - 1 : MAX_IMAGES;
-  let selected = trimImages(recentWithRetrieved, historyImageLimit);
+  let retainedHistory = recentWithRetrieved;
+  let selected = trimImages(retainedHistory, historyImageLimit);
   let memoryText = getMemoryText(facts);
-  const userCurrent = current ? trimImages([current], Math.max(0, MAX_IMAGES - imageCount(selected)))[0] : undefined;
-  const all = () => [...selected, ...(userCurrent ? [userCurrent] : [])];
+  const all = () => [...selected, ...(current ? [current] : [])];
   const cost = () => estimateAll(all(), memoryText) + additionalTokens;
 
   if (current && estimateMessageTokens(current) + 12 > budget) {
@@ -143,11 +185,13 @@ export function prepareContext(
     memoryText = getMemoryText(facts);
   }
   while (cost() > budget && selected.length > 0) {
-    const selectedTurns = turns(selected);
+    const selectedTurns = turns(retainedHistory);
     const oldestTurn = selectedTurns[0] ?? [selected[0]];
-    const removableTurn = selectedTurns.find((turn) => turn.some((message) => !recentIds.has(message.id))) ?? oldestTurn;
-    const oldestIds = new Set(removableTurn.map((message) => message.id));
-    selected = selected.filter((message) => !oldestIds.has(message.id));
+    const unprotected = selectedTurns.filter(([{ id }]) => !protectedIds.has(id));
+    const removableTurn = unprotected.find(([{ id }]) => !recentIds.has(id)) ?? unprotected[0] ?? oldestTurn;
+    const removedIds = new Set(removableTurn.map(({ id }) => id));
+    retainedHistory = retainedHistory.filter(({ id }) => !removedIds.has(id));
+    selected = trimImages(retainedHistory, historyImageLimit);
   }
   if (cost() > budget) throw new Error(additionalInput
     ? '当前消息和网页资料超出输入预算。请缩短消息、提高输入预算或关闭联网搜索。'

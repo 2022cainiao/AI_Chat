@@ -18,10 +18,11 @@ import { ProviderIcon } from './ProviderIcon';
 type Props = {
   visible: boolean;
   providers: ProviderConfigView;
+  conversationProvider: ProviderId;
   busy: boolean;
   secureStorageReady: boolean | null;
   exaUsed: number | null;
-  onSave: (config: ProviderConfig, replacement: string) => Promise<void>;
+  onSave: (config: ProviderConfig, replacement: string, applyModel: boolean) => Promise<void>;
   onDeleteKey: (provider: ProviderId) => Promise<void>;
   onSaveExa: (provider: ProviderId, enabled: boolean, monthlyLimit: number, replacement: string) => Promise<void>;
   onDeleteExaKey: (provider: ProviderId) => Promise<void>;
@@ -30,9 +31,10 @@ type Props = {
   onClose: () => void;
 };
 
-export function SettingsModal({ visible, providers, busy, secureStorageReady, exaUsed, onSave, onDeleteKey, onSaveExa, onDeleteExaKey, onTestConnection, onGetModels, onClose }: Props) {
-  const [selectedProvider, setSelectedProvider] = useState(providers.activeProvider);
+export function SettingsModal({ visible, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onDeleteKey, onSaveExa, onDeleteExaKey, onTestConnection, onGetModels, onClose }: Props) {
+  const [selectedProvider, setSelectedProvider] = useState(conversationProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
+  const [editedModels, setEditedModels] = useState<Partial<Record<ProviderId, boolean>>>({});
   const draft = drafts[selectedProvider];
   const relayResponsesUrl = selectedProvider === 'openai' ? getRelayResponsesUrl(draft.baseUrl) : undefined;
   const [replacement, setReplacement] = useState('');
@@ -71,7 +73,8 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
   useEffect(() => {
     if (visible && !wasVisible.current) {
       setDrafts(providers.profiles);
-      setSelectedProvider(providers.activeProvider);
+      setSelectedProvider(conversationProvider);
+      setEditedModels({});
       setFeedback('');
       setEditingKey(false);
       setConfirmingDelete(false);
@@ -88,7 +91,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
       setExaFeedback('');
     }
     wasVisible.current = visible;
-  }, [visible, providers]);
+  }, [visible, providers, conversationProvider]);
 
   useEffect(() => {
     return () => {
@@ -98,6 +101,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
   }, [visible]);
 
   function update(field: 'baseUrl' | 'model', value: string) {
+    if (field === 'model') setEditedModels((previous) => ({ ...previous, [selectedProvider]: true }));
     setDrafts((previous) => {
       const current = previous[selectedProvider];
       const relayWebSearch = current.relayWebSearch && (
@@ -134,7 +138,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
     writing.current = true;
     setTask('save');
     try {
-      await onSave(draft, replacement);
+      await onSave(draft, replacement, editedModels[selectedProvider] === true);
       setReplacement('');
       setExaReplacement('');
       Keyboard.dismiss();
@@ -258,6 +262,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
   }
 
   function chooseModel(id: string) {
+    setEditedModels((previous) => ({ ...previous, [selectedProvider]: true }));
     const metadata = modelDetails[id];
     setDrafts((previous) => {
       const current = previous[selectedProvider];
@@ -348,7 +353,7 @@ export function SettingsModal({ visible, providers, busy, secureStorageReady, ex
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <View style={styles.intro}>
               <Text style={styles.introTitle}>连接你自己的模型</Text>
-              <Text style={styles.description}>选择服务商，分别保存地址、Key 和模型。保存后可在聊天顶部切换。</Text>
+              <Text style={styles.description}>选择服务商，分别保存地址、Key 和默认模型。修改模型后保存，也会应用到当前对话。</Text>
             </View>
 
             <View style={styles.providers}>

@@ -36,7 +36,10 @@ function manifest(conversationFiles: string[] = []): Uint8Array {
 }
 
 test('round-trips the mobile export and excludes provider credentials', async () => {
-  const conversation = { ...sampleConversation(), apiKey: 'settings-secret' };
+  const conversation = {
+    ...sampleConversation(), apiKey: 'settings-secret',
+    modelSelection: { provider: 'openai' as const, model: 'gpt-example', apiKey: 'nested-secret' },
+  };
   conversation.messages.push({ id: 'message-2', role: 'assistant', content: '', status: 'error', error: 'Invalid API key error-secret' });
   const withMemory: Conversation = { ...conversation, memory: { updatedAt: 90, summarizedThrough: 'message-1', facts: [
     { id: 'fact-1', kind: 'goal', text: '描述图片', sourceIds: ['message-1'], quote: '请描述图片' },
@@ -50,9 +53,10 @@ test('round-trips the mobile export and excludes provider credentials', async ()
   assert.equal(restoredConversation.messages[0].image?.uri, 'backup://attachments/000000.jpg');
   assert.equal(await restored.readImage('attachments/000000.jpg'), IMAGE_BASE64);
   assert.equal(restoredConversation.messages[1].error, 'Invalid API key [已隐藏]');
+  assert.deepEqual(restoredConversation.modelSelection, { provider: 'openai', model: 'gpt-example' });
   assert.deepEqual((await restoredWithMemory.conversations[0].read()).memory, withMemory.memory);
   const archivedConversation = strFromU8(unzipSync(archive)[CONVERSATION_PATH]);
-  assert.doesNotMatch(archivedConversation, /apiKey|settings-secret|error-secret|file:\/\//);
+  assert.doesNotMatch(archivedConversation, /apiKey|settings-secret|nested-secret|error-secret|file:\/\//);
 });
 
 test('preserves question mode and web citations in backup and removes credentials from citation metadata', async () => {

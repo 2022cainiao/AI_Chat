@@ -5,12 +5,22 @@ import { createMessageParser } from '../src/lib/message-markdown';
 
 const source = { url: 'https://example.org/report', title: '[1] 新闻报道的完整标题' };
 
-test('excludes unpositioned search titles from the answer body, including saved Exa citations', () => {
+test('links the short number of a saved Exa citation where it occurs in the answer', () => {
   const content = '## 结论\n\n公告仍处于征求意见阶段 [1]。';
   const withCitations = createMessageParser(content, [source]).render(content);
-  assert.equal(withCitations, createMessageParser(content).render(content));
-  assert.match(withCitations, /征求意见阶段 \[1\]/);
-  assert.doesNotMatch(withCitations, /完整标题|example\.org|来源 1/);
+  assert.match(withCitations, /征求意见阶段 <a href="https:\/\/example\.org\/report"[^>]*>\[1\]<\/a>。/);
+  assert.doesNotMatch(withCitations, />\[1\] 新闻报道的完整标题/);
+});
+
+test('links only existing citation numbers and preserves code, escaped brackets and existing links', () => {
+  const content = '公告 **已生效[1][2]**，[3] 无结果。`items[1]`，\\[1]，[原链接 [1]](https://example.com)\n\n```js\nitems[1]\n```';
+  const citations = [source, { url: 'https://example.org/official', title: '[2] 官方公告' }];
+  const rendered = createMessageParser(content, citations).render(content);
+  assert.match(rendered, /<strong>已生效<a[^>]*>\[1\]<\/a><a[^>]*>\[2\]<\/a><\/strong>/);
+  assert.equal((rendered.match(/href=/g) ?? []).length, 3);
+  assert.match(rendered, /\[3\] 无结果/);
+  assert.match(rendered, /<code>items\[1\]<\/code>/);
+  assert.match(rendered, /<a href="https:\/\/example\.com">原链接 \[1\]<\/a>/);
 });
 
 test('renders positioned citations alongside their paragraph and keeps other sources out of the body', () => {

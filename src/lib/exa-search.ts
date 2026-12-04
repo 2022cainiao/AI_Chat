@@ -1,7 +1,7 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage, WebCitation, WebSearch } from '../types';
 import { estimateMessageTokens, usableInputBudget } from './context';
-import { selectRelevantSources } from './exa-relevance';
+import { conflictsWithSearchScope, selectRelevantSources } from './exa-relevance';
 import { localDate } from './question-modes';
 import type { QuestionMode } from './question-modes';
 import { redactSecrets } from './redact-secrets';
@@ -99,7 +99,7 @@ export function mergeExaSources(selected: ExaSource[], extra: ExaSource[]) {
   return [...merged.values()].slice(0, CANDIDATE_COUNT);
 }
 
-export function readExaCandidates(payload: unknown, apiKeys: readonly string[]) {
+export function readExaCandidates(payload: unknown, apiKeys: readonly string[], scope = '') {
   const results = (payload as { results?: unknown } | null)?.results;
   if (!Array.isArray(results)) throw new Error('Exa 返回了无法读取的搜索结果。');
   const candidates: ExaSource[] = [];
@@ -112,7 +112,7 @@ export function readExaCandidates(payload: unknown, apiKeys: readonly string[]) 
     if (seen.has(key)) continue;
     const title = (typeof result.title === 'string' && redactSecrets(result.title, apiKeys).trim() || url.hostname).slice(0, 180);
     const excerpt = readExcerpt(result.highlights, apiKeys, MAX_EXCERPT_LENGTH);
-    if (!excerpt) continue;
+    if (!excerpt || (scope && conflictsWithSearchScope(scope, title, excerpt))) continue;
     const passage = passageIdentity(excerpt);
     if (seenPassages.has(passage)) continue;
     const date = typeof result.publishedDate === 'string' ? result.publishedDate.slice(0, 10) : '';
@@ -125,7 +125,15 @@ export function readExaCandidates(payload: unknown, apiKeys: readonly string[]) 
 
 export function buildExaEvidence(candidates: ExaSource[], question: string, tokenBudget = MAX_EVIDENCE_TOKENS, reviewed?: ExaSource[], requestedPages = 0) {
   if (!candidates.length) throw new Error('Exa 没有找到可用的网页摘录，可以调整问题或改用普通回复。');
-  const selected = reviewed?.slice(0, MAX_SOURCES) ?? selectRelevantSources(question, candidates, MAX_SOURCES);
+  const selected = (reviewed ?? selectRelevantSources(question, candidates, MAX_SOURCES)).slice(0, MAX_SOURCES).filter((entry, index, sources) => {
+    const passage = passageIdentity(entry.excerpt);
+    return !sources.slice(0, index).some((previous) => {
+      const other = passageIdentity(previous.excerpt);
+      if (passage === other) return true;
+      // Only merge a long, substantially identical excerpt. A shared paragraph alone is not enough.
+      return passage.length >= 120 && other.length >= passage.length && passage.length >= other.length * 0.85 && other.includes(passage);
+    });
+  });
   if (!selected.length) throw new Error('Exa 没有找到与问题足够相关的来源。请补充具体名称、地点、版本或日期后再试。');
   const evidence: (Omit<ExaSource, 'url'> & { source: number })[] = [];
   const citations: WebCitation[] = [];
@@ -200,11 +208,11 @@ async function requestExa(
   }
 }
 
-export async function requestExaSearch(fetchSearch: SearchFetch, options: ExaRequest & { query: string }) {
+export async function requestExaSearch(fetchSearch: SearchFetch, options: ExaRequest & { query: string; scope?: string }) {
   const payload = await requestExa(fetchSearch, 'search', {
     query: options.query, type: 'lite', numResults: CANDIDATE_COUNT, contents: { highlights: { maxCharacters: MAX_EXCERPT_LENGTH } },
   }, options);
-  return readExaCandidates(payload, options.apiKeys);
+  return readExaCandidates(payload, options.apiKeys, options.scope);
 }
 
 function pageAddress(value: unknown, apiKeys: readonly string[]) {

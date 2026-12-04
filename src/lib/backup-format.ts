@@ -5,6 +5,7 @@ import type { ChatHistory, ChatMessage, ContextSummary, Conversation, Conversati
 import { redactSecrets } from './redact-secrets';
 import { isWebSearch, redactWebSearchSources } from './web-search';
 import { isQuestionMode } from './question-modes';
+import { isModelSelection } from './providers';
 
 const BACKUP_FORMAT = 'ai-chat-backup';
 const BACKUP_VERSION = 1;
@@ -122,7 +123,7 @@ export async function writeChatBackupArchive(
   }
 
   try {
-    for await (const { id, title, updatedAt, messages, memory } of conversations) {
+    for await (const { id, title, updatedAt, messages, memory, modelSelection } of conversations) {
       if (conversationFiles.length >= MAX_CONVERSATIONS) throw new Error('备份包含的会话过多。');
       const archivedMessages: Conversation['messages'] = [];
       const conversationImages = new Set<string>();
@@ -153,7 +154,8 @@ export async function writeChatBackupArchive(
         });
       }
       const path = backupConversationPath(conversationFiles.length);
-      const archivedConversation = parseConversation({ id, title, updatedAt, messages: archivedMessages, memory });
+      const safeSelection = modelSelection && redactSecrets(modelSelection.model, apiKeys) === modelSelection.model ? modelSelection : undefined;
+      const archivedConversation = parseConversation({ id, title, updatedAt, messages: archivedMessages, memory, modelSelection: safeSelection });
       addEntry(path, JSON.stringify(archivedConversation));
       conversationFiles.push(path);
     }
@@ -352,8 +354,9 @@ function parseMemory(memory: ConversationMemory, messages: ReadonlyMap<string, C
 
 function parseConversation(value: unknown): Conversation {
   if (!value || typeof value !== 'object') throw new Error('备份中包含无效会话。');
-  const { id, title, updatedAt, messages, memory } = value as Conversation;
-  if (!validId(id) || typeof title !== 'string' || !validTimestamp(updatedAt) || !Array.isArray(messages)) {
+  const { id, title, updatedAt, messages, memory, modelSelection } = value as Conversation;
+  if (!validId(id) || typeof title !== 'string' || !validTimestamp(updatedAt) || !Array.isArray(messages) ||
+      (modelSelection !== undefined && !isModelSelection(modelSelection))) {
     throw new Error('备份中包含不完整的会话记录。');
   }
   const byId = new Map<string, ChatMessage>();
@@ -387,7 +390,10 @@ function parseConversation(value: unknown): Conversation {
     byId.set(id, checked);
     return checked;
   });
-  return { id, title, updatedAt, messages: checkedMessages, memory: memory === undefined ? undefined : parseMemory(memory, byId) };
+  return {
+    id, title, updatedAt, messages: checkedMessages, memory: memory === undefined ? undefined : parseMemory(memory, byId),
+    ...(modelSelection ? { modelSelection: { provider: modelSelection.provider, model: modelSelection.model } } : {}),
+  };
 }
 
 function validId(id: unknown): id is string {

@@ -21,6 +21,9 @@ export default function App() {
   const chat = useChat();
   const exaUsed = chat.exaUsage ? exaUsageCount(chat.exaUsage) : null;
   const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
+  const chatProfile = providerConfigs.profiles[chat.settings.provider];
+  const chatModel = chat.settings.model;
+  const chatConfig = useMemo(() => ({ ...chatProfile, model: chatModel }), [chatProfile, chatModel]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reopenChat, setReopenChat] = useState(0);
@@ -42,11 +45,12 @@ export default function App() {
         configured={chat.configured}
         model={chat.settings.model}
         provider={chat.settings.provider}
-        settings={providerConfigs.profiles[providerConfigs.activeProvider]}
-        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[providerConfigs.activeProvider].monthlyLimit } : undefined}
+        settings={chatConfig}
+        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[chat.settings.provider].monthlyLimit } : undefined}
         reopenChat={reopenChat}
         searchPreference={chat.searchPreference}
         busy={chat.busy}
+        canReuseSearchEvidence={chat.canReuseSearchEvidence}
         error={chat.error}
         onSettings={() => setSettingsOpen(true)}
         onModels={() => setModelsOpen(true)}
@@ -60,6 +64,7 @@ export default function App() {
       <SettingsModal
         visible={settingsOpen}
         providers={providerConfigs}
+        conversationProvider={chat.settings.provider}
         busy={chat.busy}
         secureStorageReady={chat.secureStorageReady}
         exaUsed={exaUsed}
@@ -74,8 +79,9 @@ export default function App() {
       <ProviderPicker
         visible={modelsOpen}
         providers={providerConfigs}
+        activeModel={{ provider: chat.settings.provider, model: chat.settings.model }}
         busy={chat.busy}
-        onActivate={chat.activateProvider}
+        onActivate={chat.activateModel}
         onClose={() => setModelsOpen(false)}
         onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}
       />

@@ -8,7 +8,7 @@ const key = 'mock-exa-secret';
 const question = '那什么时候生效？';
 const old = '查甲市新版交通规定，限定 2026 年，' + key;
 const target = { title: '甲市交通管理部门公告', url: 'https://example.org/notice', highlights: ['甲市交通规定于 12 月 15 日施行。'] };
-const wrong = { title: '乙市交通规定的生效日期', url: 'https://example.org/other', highlights: ['乙市交通规定于 12 月 10 日施行。'] };
+const wrong = { title: '旧交通规定的生效日期', url: 'https://example.org/other', highlights: ['旧交通规定于 12 月 10 日施行。'] };
 
 function turn(content: string, role: ChatMessage['role'] = 'user'): ChatMessage {
   return { id: content, role, content, status: 'complete' };
@@ -50,6 +50,25 @@ test('uses recent user context, then selects relevant evidence and counts one se
   assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }]);
 });
 
+test('sends a self-contained terminology question directly to Exa and still reviews the evidence', async () => {
+  const current = 'TypeScript 是什么？';
+  const docs = { ...target, title: 'What is TypeScript?', highlights: ['TypeScript is JavaScript with syntax for types.'] };
+  const run = mockResearch([{ sources: [1] }], [[docs]], current);
+  const response = await researchWithExa(run.options);
+  assert.deepEqual(run.calls, ['reserve', 'search', 'model']);
+  assert.equal(run.queries[0], current);
+  assert.ok('citations' in response);
+  assert.equal(response.citations[0].url, docs.url);
+});
+
+test('keeps planning for versioned, time-sensitive or ambiguous questions', async () => {
+  for (const current of ['React 19 的 use API 怎么用？', 'TypeScript 最新版本是什么？', 'what is latest?', '`TypeScript 怎么用？']) {
+    const run = mockResearch([{ query: current }, { sources: [1] }], [[target]], current);
+    await researchWithExa(run.options);
+    assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+  }
+});
+
 test('counts each search before sending, retests combined evidence, and limits supplemental search to one', async () => {
   const report = { ...target, url: 'https://example.org/report', title: '甲市交通规定发布', highlights: ['甲市发布了新版交通规定。'] };
   const run = mockResearch([{ query: '甲市 2026 新版交通规定' }, { sources: [2], focus: '实施公告 生效日期' },
@@ -77,6 +96,40 @@ test('does not accept a rewrite that widens a version or changes a numeric rate'
     const run = mockResearch([{ query: rewritten }, { sources: [1] }], [[target]], current);
     await researchWithExa(run.options);
     assert.equal(run.queries[0], current);
+  }
+});
+
+test('keeps explicit platform, region and exclusions in the query and removes conflicting candidates before review', async () => {
+  const current = '查《冒险岛》，限定甲市 PS5 版本 2.4 攻略，排除 PC 版';
+  const guide = { ...target, title: '甲市 MapleStory PS5 补丁 2.4', highlights: ['甲市活动适用 PS5 补丁 2.4'] };
+  const pc = { ...wrong, title: '甲市 MapleStory PC 版 2.4', highlights: ['仅适用 PC 版'] };
+  const earlier = { ...wrong, url: 'https://example.org/earlier', title: '甲市 MapleStory PS5 补丁 2.3', highlights: ['旧补丁内容'] };
+  const otherCity = { ...wrong, url: 'https://example.org/other-city', title: '乙市 MapleStory PS5 补丁 2.4', highlights: ['乙市限定活动'] };
+  const run = mockResearch([{ query: '《冒险岛》 MapleStory PS5 2.4 攻略' }, { sources: [1] }], [[pc, earlier, otherCity, guide]], current);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations.map(({ url }) => url), [guide.url]);
+  assert.ok(run.queries[0].startsWith(current));
+  assert.match(run.queries[0], /MapleStory/);
+  assert.doesNotMatch(JSON.stringify(run.inputs[1]), /PC 版 2\.4|补丁 2\.3|乙市/);
+});
+
+test('finds the named older topic and rejects a rewrite using the superseded version', async () => {
+  const current = '那 React 的写法还能用吗？';
+  for (const version of [18, 19]) {
+    const run = mockResearch([{ query: `React ${version} API 写法` }, { sources: [1] }], [[target]], current);
+    run.options.messages = [turn('React 18 的 API 写法'), turn('更正：改用 React 19'),
+      turn('地铁首班车几点'), turn('这周天气'), turn('景点预约怎么查'), turn(current)];
+    const response = await researchWithExa(run.options);
+    assert.match(JSON.stringify(run.inputs[0]), /改用 React 19/);
+    assert.doesNotMatch(JSON.stringify(run.inputs[0]), /景点预约/);
+    if (version === 18) {
+      assert.ok('clarification' in response);
+      assert.equal(run.queries.length, 0);
+    } else {
+      assert.ok('citations' in response);
+      assert.match(run.queries[0], /React 19/);
+    }
   }
 });
 
@@ -212,6 +265,19 @@ test('keeps search evidence if the page request cannot reserve usage', async () 
   assert.equal(response.pageRead, 'unavailable');
   assert.equal(response.citations[0].url, target.url);
   assert.equal(run.queries.length, 1);
+});
+
+test('looks for the same missing fact elsewhere if the selected page cannot be read', async () => {
+  const initial = { ...target, url: 'https://example.org/announcement', highlights: ['甲市发布新版规定，实施日另行通知。'] };
+  const focus = '正式生效日期';
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus },
+    { sources: [2] }], [[initial], [target]]);
+  const fetchSearch = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, request) => url.endsWith('/contents') ? Response.json({}, { status: 503 }) : fetchSearch(url, request);
+  const response = await researchWithExa(run.options);
+  assert.ok('citations' in response);
+  assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
+  assert.match(run.queries[1], /只补查：正式生效日期/);
 });
 
 test('stopping during a page read cancels the whole research operation', async () => {

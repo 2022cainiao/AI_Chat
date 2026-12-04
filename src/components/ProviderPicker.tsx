@@ -6,19 +6,20 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfigView } from '../lib/providers';
 import { colors, fonts } from '../theme';
-import type { ProviderId } from '../types';
+import type { ModelSelection } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
   visible: boolean;
   providers: ProviderConfigView;
+  activeModel: ModelSelection;
   busy: boolean;
-  onActivate: (provider: ProviderId) => Promise<void>;
+  onActivate: (selection: ModelSelection) => Promise<void>;
   onSettings: () => void;
   onClose: () => void;
 };
 
-export function ProviderPicker({ visible, providers, busy, onActivate, onSettings, onClose }: Props) {
+export function ProviderPicker({ visible, providers, activeModel, busy, onActivate, onSettings, onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -28,11 +29,17 @@ export function ProviderPicker({ visible, providers, busy, onActivate, onSetting
     }
   }, [visible]);
 
-  async function activate(provider: ProviderId) {
+  const models = PROVIDERS.flatMap((provider) => {
+    const defaultModel = { provider, model: providers.profiles[provider].model };
+    return provider === activeModel.provider && activeModel.model && activeModel.model !== defaultModel.model
+      ? [activeModel, defaultModel] : [defaultModel];
+  });
+
+  async function activate(selection: ModelSelection) {
     setSaving(true);
     setError('');
     try {
-      await onActivate(provider);
+      await onActivate(selection);
       onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '切换失败，请重试。');
@@ -52,23 +59,22 @@ export function ProviderPicker({ visible, providers, busy, onActivate, onSetting
               <Ionicons name="close" size={22} color={colors.text} />
             </Pressable>
           </View>
-          <Text style={styles.hint}>{busy ? '正在生成回复，请先停止生成再切换。' : '切换后，下一条消息会带上当前对话的历史。'}</Text>
-          {PROVIDERS.map((provider) => {
-            const profile = providers.profiles[provider];
-            const configured = providers.hasKey[provider] && Boolean(profile.model);
-            const selected = providers.activeProvider === provider;
+          <Text style={styles.hint}>{busy ? '正在生成回复，请先停止生成再切换。' : '当前对话会记住所选模型。下一条消息会带上当前对话的历史。'}</Text>
+          {models.map(({ provider, model }) => {
+            const configured = providers.hasKey[provider] && Boolean(model);
+            const selected = activeModel.provider === provider && activeModel.model === model;
             return (
               <Pressable
-                key={provider} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]}`}
+                key={`${provider}:${model}`} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${model}`}
                 accessibilityRole="radio" aria-checked={selected}
                 disabled={busy || saving || !configured}
                 style={[styles.row, selected && styles.selected, !configured && styles.unconfigured]}
-                onPress={() => activate(provider)}
+                onPress={() => activate({ provider, model })}
               >
                 <ProviderIcon provider={provider} size={30} />
                 <View style={styles.info}>
                   <Text style={styles.name}>{PROVIDER_NAMES[provider]}</Text>
-                  <Text style={styles.model} numberOfLines={2}>{configured ? profile.model : '请先填写并保存配置'}</Text>
+                  <Text style={styles.model} numberOfLines={2}>{model || '请先填写并保存配置'}</Text>
                 </View>
                 {selected ? <Ionicons name="checkmark-circle" size={23} color={colors.primary} /> : null}
               </Pressable>

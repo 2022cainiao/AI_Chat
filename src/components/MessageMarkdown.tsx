@@ -71,7 +71,8 @@ function WebSources({ citations }: { citations: WebCitation[] }) {
 }
 
 export const MessageMarkdown = memo(function MessageMarkdown({ content, citations }: { content: string; citations?: WebCitation[] }) {
-  const markdown = useMemo(() => createMessageParser(content, citations), [content, citations]);
+  const positionedContent = citations?.some(({ end }) => end !== undefined) ? content : '';
+  const markdown = useMemo(() => createMessageParser(positionedContent, citations), [positionedContent, citations]);
   return (
     <View style={styles.container}>
       <Markdown markdownit={markdown} rules={rules} style={markdownStyles} onLinkPress={openLink}>

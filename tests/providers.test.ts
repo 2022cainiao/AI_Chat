@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, clearProviderKey, createProviderState, getProviderConfigView, restoreProviderState, withoutApiKeys, withProviderKey } from '../src/lib/providers';
+import { assertImageCompatibility, clearProviderKey, createProviderState, getConversationModel, getProviderConfigView, restoreProviderState, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
+import type { Conversation } from '../src/types';
+
+test('restores the model from each chat independently and prefers a saved switch over past replies', () => {
+  const chat: Conversation = { id: 'chat', title: '历史', updatedAt: 100, messages: [
+    { id: 'first', role: 'assistant', content: '旧回复', status: 'complete', provider: 'openai', model: 'gpt-old' },
+    { id: 'second', role: 'assistant', content: '较新回复', status: 'complete', provider: 'deepseek', model: 'deepseek-flash' },
+    { id: 'third', role: 'assistant', content: '没有模型记录', status: 'complete' },
+  ] };
+  const switched = { ...chat, id: 'switched', modelSelection: { provider: 'openai' as const, model: 'gpt-new' } };
+  assert.deepEqual(getConversationModel(switched), { provider: 'openai', model: 'gpt-new' });
+  assert.deepEqual(getConversationModel(chat), { provider: 'deepseek', model: 'deepseek-flash' });
+  assert.equal(getConversationModel({ ...chat, messages: [] }), undefined);
+});
 
 test('creates independent OpenAI and DeepSeek profiles', () => {
   const state = createProviderState();

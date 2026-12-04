@@ -10,7 +10,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { pickImage, removeImage } from '../services/images';
 import { colors, fonts } from '../theme';
 import { PROVIDER_NAMES } from '../lib/providers';
-import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings } from '../types';
+import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings, ReplyRetryMode } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
@@ -29,6 +29,7 @@ type Props = {
   searchPreference?: boolean;
   reopenChat: number;
   busy: boolean;
+  canReuseSearchEvidence: boolean;
   error: string;
   onSettings: () => void;
   onModels: () => void;
@@ -37,14 +38,16 @@ type Props = {
   onSearchPreferenceChange: (enabled: boolean) => void;
   onSend: (text: string, image?: ImageAttachment, webSearch?: boolean, mode?: QuestionMode) => boolean;
   onStop: () => void;
-  onRetry: (webSearch?: boolean) => void;
+  onRetry: (mode?: ReplyRetryMode) => void;
 };
 
 const MODE_ICONS = {
   game: 'game-controller-outline', code: 'code-slash-outline',
   travel: 'map-outline', entertainment: 'ticket-outline', knowledge: 'bulb-outline', news: 'newspaper-outline',
 } as const;
-const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0, autoscrollToTopThreshold: 120 };
+const LATEST_MESSAGE_DISTANCE = 100;
+const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0 };
+const FOLLOW_LATEST_MESSAGE = { ...KEEP_VISIBLE_MESSAGE, autoscrollToTopThreshold: LATEST_MESSAGE_DISTANCE };
 
 function QuestionModeOptions({ modes, selected, onSelect }: {
   modes: readonly QuestionMode[];
@@ -92,6 +95,7 @@ export function ChatScreen(props: Props) {
   const [modePickerOpen, setModePickerOpen] = useState(false);
   const [searchHelp, setSearchHelp] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [showLatest, setShowLatest] = useState(false);
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
   const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
@@ -106,11 +110,14 @@ export function ChatScreen(props: Props) {
   const imageWidth = Math.min(300, width - 116);
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
+  const awayFromLatest = useRef(false);
   const draftImage = useRef(image);
   draftImage.current = image;
 
   useEffect(() => {
     list.current?.scrollToOffset({ offset: 0, animated: false });
+    awayFromLatest.current = false;
+    setShowLatest(false);
   }, [props.reopenChat]);
 
   useEffect(() => {
@@ -207,17 +214,25 @@ export function ChatScreen(props: Props) {
         setInputHeight(46);
         setImage(undefined);
         selectMode(undefined);
-        list.current?.scrollToOffset({ offset: 0, animated: false });
+        jumpToLatest(false);
       }
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : '无法发送消息，请检查 API 配置。');
     }
   }
 
-  function retry(withSearch = false) {
+  function jumpToLatest(animated: boolean) {
+    list.current?.scrollToOffset({ offset: 0, animated });
+    if (!animated) {
+      awayFromLatest.current = false;
+      setShowLatest(false);
+    }
+  }
+
+  function retry(mode: ReplyRetryMode = 'ordinary') {
     setActionError('');
     try {
-      props.onRetry(withSearch);
+      props.onRetry(mode);
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : '无法重试，请检查 API 配置。');
     }
@@ -259,84 +274,107 @@ export function ChatScreen(props: Props) {
 
       {/* Edge-to-edge Android windows can report the keyboard without resizing the chat area. */}
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
-        <FlatList
-          ref={list} data={messages} keyExtractor={(item) => item.id}
-          inverted={hasMessages}
-          maintainVisibleContentPosition={hasMessages && Platform.OS !== 'web' ? KEEP_VISIBLE_MESSAGE : undefined}
-          style={styles.flex} contentContainerStyle={[styles.messages, hasMessages && styles.invertedMessages]}
-          keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-          ListEmptyComponent={
-            <View style={styles.empty}>
-              <Text accessibilityRole="header" style={styles.emptyTitle}>今天想查什么？</Text>
-              <QuestionModeOptions modes={FEATURED_QUESTION_MODES} selected={mode} onSelect={(next) => {
-                selectMode(next);
-                input.current?.focus();
-              }} />
-              <Pressable accessibilityRole="button" style={styles.allModes} onPress={openModePicker}>
-                <Text style={styles.configureText}>全部提问场景</Text>
-                <Ionicons name="chevron-forward" size={16} color={colors.primary} />
-              </Pressable>
-              {!configured ? (
-                <Pressable style={styles.configure} onPress={props.onSettings}>
-                  <Ionicons name="key-outline" size={17} color={colors.primary} />
-                  <Text style={styles.configureText}>配置我的 API</Text>
-                  <Ionicons name="arrow-forward" size={17} color={colors.primary} />
+        <View style={styles.flex}>
+          <FlatList
+            ref={list} data={messages} keyExtractor={(item) => item.id}
+            inverted={hasMessages}
+            maintainVisibleContentPosition={hasMessages && Platform.OS !== 'web'
+              ? (showLatest ? KEEP_VISIBLE_MESSAGE : FOLLOW_LATEST_MESSAGE) : undefined}
+            scrollEventThrottle={32}
+            onScroll={({ nativeEvent }) => {
+              const away = Math.abs(nativeEvent.contentOffset.y) > LATEST_MESSAGE_DISTANCE;
+              if (away === awayFromLatest.current) return;
+              awayFromLatest.current = away;
+              setShowLatest(away);
+            }}
+            onContentSizeChange={() => {
+              if (Platform.OS === 'web' && busy && !awayFromLatest.current) list.current?.scrollToOffset({ offset: 0, animated: false });
+            }}
+            style={styles.flex} contentContainerStyle={[styles.messages, hasMessages && styles.invertedMessages]}
+            keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
+            ListEmptyComponent={
+              <View style={styles.empty}>
+                <Text accessibilityRole="header" style={styles.emptyTitle}>今天想查什么？</Text>
+                <QuestionModeOptions modes={FEATURED_QUESTION_MODES} selected={mode} onSelect={(next) => {
+                  selectMode(next);
+                  input.current?.focus();
+                }} />
+                <Pressable accessibilityRole="button" style={styles.allModes} onPress={openModePicker}>
+                  <Text style={styles.configureText}>全部提问场景</Text>
+                  <Ionicons name="chevron-forward" size={16} color={colors.primary} />
                 </Pressable>
-              ) : null}
-            </View>
-          }
-          renderItem={({ item, index }) => (
-            <View style={[styles.messageRow, item.role === 'user' && styles.userRow]}>
-              {item.role === 'assistant' ? (
-                <View style={styles.avatar}>
-                  {item.provider ? <ProviderIcon provider={item.provider} size={19} /> : <Ionicons name="sparkles-outline" size={17} color={colors.primary} />}
-                </View>
-              ) : null}
-              <View style={[styles.bubble, item.role === 'user' ? styles.userBubble : styles.assistantBubble]}>
-                {item.role === 'assistant' && item.provider && item.model ? (
-                  <Text style={styles.messageModel}>{PROVIDER_NAMES[item.provider]} · {item.model}</Text>
-                ) : null}
-                {item.questionMode ? <Text style={styles.messageModel}>{QUESTION_MODES[item.questionMode].label}</Text> : null}
-                {item.webSearch ? <Text style={styles.messageModel}>{webSearchLabel(item)}</Text> : null}
-                {item.image ? (
-                  <Pressable onPress={() => setPreview(item.image?.uri)} accessibilityLabel="查看已发送的图片">
-                    <Image
-                      source={{ uri: item.image.uri }} resizeMode="contain"
-                      style={[styles.messageImage, {
-                        width: imageWidth,
-                        height: Math.min(380, Math.max(100, imageWidth * item.image.height / item.image.width)),
-                      }]}
-                    />
+                {!configured ? (
+                  <Pressable style={styles.configure} onPress={props.onSettings}>
+                    <Ionicons name="key-outline" size={17} color={colors.primary} />
+                    <Text style={styles.configureText}>配置我的 API</Text>
+                    <Ionicons name="arrow-forward" size={17} color={colors.primary} />
                   </Pressable>
                 ) : null}
-                {item.context && contextNotice(item.context) ? (
-                  <Text style={styles.contextNotice}>{contextNotice(item.context)}</Text>
-                ) : null}
-                {item.content ? (
-                  item.role === 'assistant'
-                    ? <MessageMarkdown content={item.content} citations={item.webSearch?.citations} />
-                    : <Text selectable style={styles.messageText}>{item.content}</Text>
-                ) : null}
-                {item.status === 'streaming' && !item.content && item.webSearch?.status !== 'pending' ? (
-                  <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
-                ) : null}
-                {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
-                {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
-                  <View style={styles.retryActions}>
-                    <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
-                      <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>{item.webSearch ? '普通重试' : '重试'}</Text>
-                    </Pressable>
-                    {item.webSearch && searchAvailable ? (
-                      <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry(true)}>
-                        <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>联网重试</Text>
-                      </Pressable>
-                    ) : null}
+              </View>
+            }
+            renderItem={({ item, index }) => (
+              <View style={[styles.messageRow, item.role === 'user' && styles.userRow]}>
+                {item.role === 'assistant' ? (
+                  <View style={styles.avatar}>
+                    {item.provider ? <ProviderIcon provider={item.provider} size={19} /> : <Ionicons name="sparkles-outline" size={17} color={colors.primary} />}
                   </View>
                 ) : null}
+                <View style={[styles.bubble, item.role === 'user' ? styles.userBubble : styles.assistantBubble]}>
+                  {item.role === 'assistant' && item.provider && item.model ? (
+                    <Text style={styles.messageModel}>{PROVIDER_NAMES[item.provider]} · {item.model}</Text>
+                  ) : null}
+                  {item.questionMode ? <Text style={styles.messageModel}>{QUESTION_MODES[item.questionMode].label}</Text> : null}
+                  {item.webSearch ? <Text style={styles.messageModel}>{webSearchLabel(item)}</Text> : null}
+                  {item.image ? (
+                    <Pressable onPress={() => setPreview(item.image?.uri)} accessibilityLabel="查看已发送的图片">
+                      <Image
+                        source={{ uri: item.image.uri }} resizeMode="contain"
+                        style={[styles.messageImage, {
+                          width: imageWidth,
+                          height: Math.min(380, Math.max(100, imageWidth * item.image.height / item.image.width)),
+                        }]}
+                      />
+                    </Pressable>
+                  ) : null}
+                  {item.context && contextNotice(item.context) ? (
+                    <Text style={styles.contextNotice}>{contextNotice(item.context)}</Text>
+                  ) : null}
+                  {item.content ? (
+                    item.role === 'assistant'
+                      ? <MessageMarkdown content={item.content} citations={item.webSearch?.citations} />
+                      : <Text selectable style={styles.messageText}>{item.content}</Text>
+                  ) : null}
+                  {item.status === 'streaming' && !item.content && item.webSearch?.status !== 'pending' ? (
+                    <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
+                  ) : null}
+                  {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
+                  {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
+                    <View style={styles.retryActions}>
+                      {props.canReuseSearchEvidence ? (
+                        <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('evidence')}>
+                          <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>用已有资料重试</Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
+                        <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>{item.webSearch ? '普通重试' : '重试'}</Text>
+                      </Pressable>
+                      {item.webSearch && searchAvailable ? (
+                        <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
+                          <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>{props.canReuseSearchEvidence ? '重新搜索' : '联网重试'}</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
               </View>
-            </View>
-          )}
-        />
+            )}
+          />
+          {hasMessages && showLatest ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="回到最新消息" style={styles.latestButton} onPress={() => jumpToLatest(!busy)}>
+              <Ionicons name="arrow-down" size={19} color={colors.primary} />
+            </Pressable>
+          ) : null}
+        </View>
 
         <View style={styles.composerArea}>
           {contextPreview ? <Text accessibilityRole="alert" style={styles.contextPreview}>{contextPreview}</Text> : null}
@@ -461,6 +499,11 @@ const styles = StyleSheet.create({
   errorText: { flex: 1, fontFamily: fonts.regular, color: colors.danger, fontSize: 13 },
   messages: { flexGrow: 1, paddingHorizontal: 16, paddingTop: 24, paddingBottom: 12, maxWidth: 800, width: '100%', alignSelf: 'center' },
   invertedMessages: { paddingTop: 12, paddingBottom: 24 },
+  latestButton: {
+    position: 'absolute', right: 16, bottom: 8, width: 44, height: 44, borderRadius: 22,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface,
+    borderWidth: 1, borderColor: colors.border,
+  },
   empty: { flex: 1, justifyContent: 'center', gap: 16, paddingBottom: 16 },
   emptyTitle: { fontFamily: fonts.semibold, fontSize: 23, color: colors.text },
   modeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },

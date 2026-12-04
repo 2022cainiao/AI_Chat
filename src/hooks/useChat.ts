@@ -12,7 +12,7 @@ import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
-import { assertImageCompatibility, clearProviderKey, createProviderState, withProviderKey } from '../lib/providers';
+import { assertImageCompatibility, clearProviderKey, createProviderState, getConversationModel, withProviderKey } from '../lib/providers';
 import type { ProviderConfig } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
@@ -24,25 +24,43 @@ import { researchWithExa } from '../lib/exa-research';
 import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
-import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ProviderId, ProviderState, WebSearch } from '../types';
+import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderState, ReplyRetryMode, WebSearch } from '../types';
 
 const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: [] };
+const STREAM_UPDATE_MS = 50;
+const EXA_EVIDENCE_TTL_MS = 5 * 60_000;
+
+type ExaEvidence = Extract<Awaited<ReturnType<typeof researchWithExa>>, { evidence: string }>;
+type SearchEvidence = { result: ExaEvidence; expiresAt: number };
+type RetryEvidence = SearchEvidence & {
+  conversationId: string;
+  replyId: string;
+  profile: ProviderState['profiles'][ProviderId];
+  exa: ProviderState['exaByProvider'][ProviderId];
+  model: string;
+};
 
 export function useChat() {
   const [providers, setProviders] = useState(createProviderState);
-  const settings = providers.profiles[providers.activeProvider];
-  const exa = providers.exaByProvider[providers.activeProvider];
+  const [conversation, setConversation] = useState<Conversation | undefined>();
+  const [draftModel, setDraftModel] = useState<ModelSelection>();
+  const rememberedModel = conversation ? getConversationModel(conversation) : draftModel;
+  const provider = rememberedModel?.provider ?? providers.activeProvider;
+  const profile = providers.profiles[provider];
+  const settings = rememberedModel ? { ...profile, model: rememberedModel.model } : profile;
+  const exa = providers.exaByProvider[provider];
   const exaEnabled = exa.enabled && Boolean(exa.apiKey);
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
   const [searchPreferences, setSearchPreferences] = useState<Partial<Record<ProviderId, boolean>>>({});
   const searchPreferenceRevisions = useRef({ openai: 0, deepseek: 0 });
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
-  const [conversation, setConversation] = useState<Conversation | undefined>();
   const [ready, setReady] = useState(false);
   const [secureStorageReady, setSecureStorageReady] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [retryEvidence, setRetryEvidence] = useState<RetryEvidence>();
   const request = useRef<AbortController | null>(null);
+  const flushStream = useRef<(() => void) | null>(null);
   const savingProvider = useRef(false);
   const historyOperation = useRef(false);
   const saveAfterHistoryOperation = useRef(false);
@@ -174,6 +192,7 @@ export function useChat() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') flushStream.current?.();
       if (state !== 'active' && dirty.current) {
         if (historyOperation.current) {
           saveAfterHistoryOperation.current = true;
@@ -187,6 +206,21 @@ export function useChat() {
     return () => subscription.remove();
   }, []);
 
+  useEffect(() => {
+    if (!retryEvidence) return;
+    const timer = setTimeout(() => {
+      setRetryEvidence((current) => current === retryEvidence ? undefined : current);
+    }, Math.max(0, retryEvidence.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [retryEvidence]);
+
+  function reusableEvidence(current: Conversation | undefined) {
+    if (retryEvidence && current?.id === retryEvidence.conversationId && current.messages.at(-1)?.id === retryEvidence.replyId &&
+        retryEvidence.profile === profile && retryEvidence.exa === exa && retryEvidence.model === settings.model &&
+        retryEvidence.expiresAt > Date.now()) return retryEvidence;
+    return undefined;
+  }
+
   function finishHistoryOperation() {
     historyOperation.current = false;
     if (!saveAfterHistoryOperation.current) return;
@@ -196,8 +230,8 @@ export function useChat() {
     }
   }
 
-  async function persistProviders(update: (state: ProviderState) => ProviderState) {
-    if (request.current || savingProvider.current) {
+  async function persistProviders(update: (state: ProviderState) => ProviderState, afterSave?: () => Promise<void>) {
+    if (request.current || savingProvider.current || historyOperation.current) {
       throw new Error('请等待当前回复或配置保存完成后再切换。');
     }
     const next = update(providers);
@@ -205,6 +239,7 @@ export function useChat() {
     try {
       await saveSettings(next);
       setProviders(next);
+      await afterSave?.();
     } finally {
       savingProvider.current = false;
     }
@@ -214,7 +249,7 @@ export function useChat() {
     return withProviderKey(config, providers.profiles[config.provider].apiKey, replacement);
   }
 
-  function saveProvider(config: ProviderConfig, replacement: string) {
+  function saveProvider(config: ProviderConfig, replacement: string, applyModel: boolean) {
     return persistProviders((previous) => {
       const normalized = validateSettings(providerWithKey(config, replacement));
       return {
@@ -222,7 +257,13 @@ export function useChat() {
         activeProvider: normalized.provider,
         profiles: { ...previous.profiles, [normalized.provider]: normalized },
       };
-    });
+    }, applyModel ? async () => {
+      try {
+        await rememberModel({ provider: config.provider, model: config.model.trim() });
+      } catch (cause) {
+        throw new Error('供应商配置已保存，但当前对话的模型未能保存。请重试。', { cause });
+      }
+    } : undefined);
   }
 
   function deleteProviderKey(provider: ProviderId) {
@@ -262,11 +303,35 @@ export function useChat() {
     return fetchProviderModels(providerWithKey(config, replacement), signal);
   }
 
-  async function activateProvider(provider: ProviderId) {
-    await persistProviders((previous) => {
-      const profile = validateSettings(previous.profiles[provider]);
-      return { ...previous, activeProvider: provider, profiles: { ...previous.profiles, [provider]: profile } };
-    });
+  async function rememberModel(selection: ModelSelection) {
+    const current = latestConversation.current;
+    if (!current) {
+      setDraftModel(selection);
+      return;
+    }
+    if (!historyWritable.current) throw new Error('当前对话无法保存模型，请先恢复聊天记录。');
+    if (current.modelSelection?.provider === selection.provider && current.modelSelection.model === selection.model) return;
+
+    historyOperation.current = true;
+    try {
+      await persistCurrentState();
+      const next = { ...current, modelSelection: selection };
+      await saveConversation(next);
+      latestConversation.current = next;
+      setConversation(next);
+    } catch (cause) {
+      throw new Error('当前对话的模型保存失败，请重试。', { cause });
+    } finally {
+      finishHistoryOperation();
+    }
+  }
+
+  async function activateModel(selection: ModelSelection) {
+    if (request.current || savingProvider.current || historyOperation.current) {
+      throw new Error('请等待当前回复或保存完成后再切换。');
+    }
+    const { provider, model } = validateSettings({ ...providers.profiles[selection.provider], model: selection.model });
+    await rememberModel({ provider, model });
   }
 
   async function generateReply(
@@ -276,11 +341,13 @@ export function useChat() {
     preparedContext: PreparedContext,
     webSearch: boolean,
     exaPlan?: ReturnType<typeof makeExaQuery> & { tokenBudget: number },
+    reuse?: SearchEvidence,
   ) {
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     setError('');
+    setRetryEvidence(undefined);
     let searchResult: WebSearch | undefined = webSearch ? { status: 'pending' } : undefined;
     const reply: ChatMessage = {
       id: createId(), role: 'assistant', content: '', status: 'streaming',
@@ -293,11 +360,21 @@ export function useChat() {
     }
 
     updateConversation((current) => current?.id === conversationId
-      ? { ...current, messages: [...messages, reply] }
+      ? { ...current, messages: [...messages, reply], modelSelection: { provider: settings.provider, model: settings.model } }
       : current);
     let content = '';
+    let displayedContent = '';
+    let updateTimer: ReturnType<typeof setTimeout> | undefined;
+    function flush() {
+      clearTimeout(updateTimer);
+      updateTimer = undefined;
+      if (displayedContent === content) return;
+      displayedContent = content;
+      updateReply({ content });
+    }
+    flushStream.current = flush;
+    let evidence = reuse;
     try {
-      let exaEvidence: string | undefined;
       if (exaPlan) {
         const result = await researchWithExa({
           fetchSearch: fetch, plan: exaPlan, messages, apiKey: exa.apiKey,
@@ -312,8 +389,11 @@ export function useChat() {
           updateReply({ content: result.clarification, status: 'complete', webSearch: { status: 'skipped' } });
           return;
         }
-        exaEvidence = result.evidence;
-        searchResult = { status: 'searched', citations: result.citations, pageRead: result.pageRead };
+        evidence = { result, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+      }
+      if (evidence) {
+        const { citations, pageRead } = evidence.result;
+        searchResult = { status: 'searched', citations, pageRead };
         updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;
@@ -333,37 +413,49 @@ export function useChat() {
         messages,
         memory,
         preparedContext: memory === existingMemory ? preparedContext : undefined,
-        exaEvidence,
+        exaEvidence: evidence?.result.evidence,
         signal: controller.signal,
         onContext: (context) => updateReply({ context }),
         onDelta(text) {
+          if (controller.signal.aborted) return;
           content += text;
-          updateReply({ content });
+          if (!displayedContent) flush();
+          if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
         },
-        onWebSearch: webSearch && !exaPlan ? (result) => {
+        onWebSearch: webSearch && !exaPlan && !evidence ? (result) => {
+          clearTimeout(updateTimer);
+          updateTimer = undefined;
           content = result.content;
+          displayedContent = content;
           searchResult = result.webSearch;
           updateReply(result);
         } : undefined,
       });
-      updateReply({ status: 'complete' });
+      controller.signal.throwIfAborted();
+      updateReply({ content, status: 'complete' });
     } catch (cause) {
+      if (evidence && evidence.expiresAt > Date.now()) {
+        setRetryEvidence({ ...evidence, conversationId, replyId: reply.id, profile, exa, model: settings.model });
+      }
       if (controller.signal.aborted) {
-        updateReply({ status: 'cancelled', error: '已停止生成，可以重试。' });
+        updateReply({ content, status: 'cancelled', error: '已停止生成，可以重试。' });
       } else {
         updateReply({
+          content,
           status: 'error',
           error: cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。',
           webSearch: searchResult?.status === 'pending' ? { status: 'failed' } : searchResult,
         });
       }
     } finally {
+      clearTimeout(updateTimer);
+      flushStream.current = null;
       request.current = null;
       setBusy(false);
     }
   }
 
-  function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, webSearch: boolean) {
+  function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, webSearch: boolean, evidence?: SearchEvidence) {
     const useExa = webSearch && exaEnabled;
     const nativeSearch = webSearch && !useExa;
     if (useExa && exaUsage) assertExaBudget(exaUsageCount(exaUsage), exa.monthlyLimit);
@@ -372,7 +464,7 @@ export function useChat() {
       ...makeExaQuery(current.content, configuredKeys(), current.questionMode),
       tokenBudget: exaEvidenceBudget(settings.inputBudgetTokens, current),
     } : undefined;
-    const context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory);
+    const context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory, evidence?.result.evidence);
     assertImageCompatibility(settings, context.messages);
     if (nativeSearch) assertWebSearchAvailable(settings, context.messages);
     return { context, exaPlan };
@@ -394,12 +486,15 @@ export function useChat() {
     const messages = [...(current?.messages ?? []), message];
     const { context, exaPlan } = prepareReply(messages, current?.memory, webSearch);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
-    else updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
+    else {
+      updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
+      setDraftModel(undefined);
+    }
     void generateReply(conversationId, messages, current?.memory, context, webSearch, exaPlan);
     return true;
   }
 
-  function retry(webSearch = false) {
+  function retry(mode: ReplyRetryMode = 'ordinary') {
     if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current) {
       return;
     }
@@ -408,13 +503,15 @@ export function useChat() {
     const lastMessage = current?.messages.at(-1);
     if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
       const messages = current.messages.slice(0, -1);
-      const { context, exaPlan } = prepareReply(messages, current.memory, webSearch);
-      void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan);
+      const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
+      if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
+      const { context, exaPlan } = prepareReply(messages, current.memory, mode === 'search', reuse);
+      void generateReply(current.id, messages, current.memory, context, mode !== 'ordinary', exaPlan, reuse);
     }
   }
 
   async function selectConversation(id: string | null) {
-    if (!historyWritable.current || request.current || historyOperation.current || id === latestHistory.current.activeId) return;
+    if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current || id === latestHistory.current.activeId) return;
     historyOperation.current = true;
     try {
       await persistCurrentState();
@@ -424,6 +521,7 @@ export function useChat() {
       await saveHistory(next);
       latestConversation.current = selected ?? undefined;
       setConversation(latestConversation.current);
+      setDraftModel(undefined);
       conversationDirty.current = false;
       latestHistory.current = next;
       historyRevision.current += 1;
@@ -441,7 +539,7 @@ export function useChat() {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，已暂停删除以保护旧记录。');
     }
-    if (request.current || historyOperation.current) {
+    if (request.current || savingProvider.current || historyOperation.current) {
       throw new Error('请等待当前回复或历史操作完成后重试。');
     }
     historyOperation.current = true;
@@ -484,7 +582,7 @@ export function useChat() {
 
   async function renameConversation(id: string, title: string) {
     if (!historyWritable.current) throw new Error('聊天记录无法安全读取，已暂停修改标题。');
-    if (request.current || historyOperation.current) throw new Error('请等待当前回复或历史操作完成后重试。');
+    if (request.current || savingProvider.current || historyOperation.current) throw new Error('请等待当前回复或保存完成后重试。');
     historyOperation.current = true;
     try {
       await persistCurrentState();
@@ -512,7 +610,7 @@ export function useChat() {
 
   async function runBackupOperation<T>(operation: () => Promise<T>): Promise<T> {
     if (!historyWritable.current) throw new Error('聊天记录无法安全读取，已暂停备份和恢复。');
-    if (request.current || historyOperation.current) throw new Error('请等待当前回复或历史操作完成后重试。');
+    if (request.current || savingProvider.current || historyOperation.current) throw new Error('请等待当前回复或保存完成后重试。');
     historyOperation.current = true;
     try {
       await persistCurrentState();
@@ -557,7 +655,6 @@ export function useChat() {
   }
 
   function changeSearchPreference(enabled: boolean) {
-    const provider = providers.activeProvider;
     const revision = ++searchPreferenceRevisions.current[provider];
     setSearchPreferences((previous) => ({ ...previous, [provider]: enabled }));
     void saveWebSearchPreference(provider, enabled).catch(() => {
@@ -570,12 +667,15 @@ export function useChat() {
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
     exaEnabled, exaUsage, saveExaSettings, deleteExaKey,
-    searchPreference: searchPreferences[providers.activeProvider], changeSearchPreference,
-    conversation,
+    searchPreference: searchPreferences[provider], changeSearchPreference,
+    conversation, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
-    saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateProvider,
+    saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
     send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
-    stop: () => request.current?.abort(),
+    stop: () => {
+      request.current?.abort();
+      flushStream.current?.();
+    },
     dismissError: () => setError(''),
   };
 }

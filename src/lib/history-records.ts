@@ -1,6 +1,7 @@
 import type { ChatHistory, Conversation, ConversationSummary } from '../types';
 import { isWebSearch } from './web-search';
 import { isQuestionMode } from './question-modes';
+import { isModelSelection } from './providers';
 
 export const HISTORY_INDEX_KEY = 'ai-chat.history.index.v2';
 const LEGACY_HISTORY_KEY = 'ai-chat.history.v1';
@@ -45,7 +46,8 @@ function validateHistoryItems<T extends { id: string }>(items: T[], activeId: st
 export function parseStoredConversation(value: unknown, expectedId?: string): Conversation {
   const record = value as Conversation | null;
   if (!record || !validId(record.id) || (expectedId !== undefined && expectedId !== record.id) ||
-    typeof record.title !== 'string' || !Number.isFinite(record.updatedAt) || !Array.isArray(record.messages)) {
+    typeof record.title !== 'string' || !Number.isFinite(record.updatedAt) || !Array.isArray(record.messages) ||
+    (record.modelSelection !== undefined && !isModelSelection(record.modelSelection))) {
     throw new Error('这段聊天记录格式异常，已停止加载以保护本地数据。');
   }
   const messageIds = new Set<string>();

@@ -39,6 +39,20 @@ test('bounds a large active transcript to the configured input budget', () => {
   assert.equal(context.messages.at(-1)?.id, 'latest');
 });
 
+test('keeps the referenced turn and the latest related correction ahead of unrelated recent history', () => {
+  const original = message('react-question', 'user', 'React 18 的 API 写法');
+  const response = message('react-answer', 'assistant', 'React API 的示例');
+  const correction = message('react-correction', 'user', '更正：改用 React 19');
+  const followUp = message('follow-up', 'user', '那 React 的写法还能用吗？');
+  const unrelated = Array.from({ length: 14 }, (_, index) => [
+    message(`travel-${index}`, 'user', '旅行路线'),
+    message(`travel-answer-${index}`, 'assistant', '路线说明 '.repeat(500)),
+  ]).flat();
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 2000 };
+  const messages = prepareContext([original, response, correction, ...unrelated, followUp], settings).messages;
+  assert.deepEqual(messages.filter(({ id }) => !id.startsWith('travel')), [original, response, correction, followUp]);
+});
+
 test('rejects a current message that exceeds its input allowance instead of trimming it', () => {
   const settings = createProviderState().profiles.openai;
   settings.inputBudgetTokens = 2000;

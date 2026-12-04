@@ -111,6 +111,28 @@ test('keeps distinct reports for decimal rates in a news query', () => {
   assert.equal(parseExaResults({ results: sources }, '关税 7.5% 是什么意思？', keys).citations.length, 2);
 });
 
+test('filters explicit console and mobile platform conflicts without rejecting a generic platform title', () => {
+  const entries = [
+    ['https://guide.example/ps4', '某游戏 PS4 攻略'],
+    ['https://guide.example/ps5', '某游戏 PS5 攻略'],
+    ['https://guide.example/ps', '某游戏 PlayStation 攻略'],
+    ['https://guide.example/ios', '某游戏 iOS 攻略'],
+    ['https://guide.example/android', '某游戏 Android 攻略'],
+  ].map(([url, title]) => ({ ...result, url, title, highlights: [title] }));
+  const consoleSources = readExaCandidates({ results: entries }, keys, '查某游戏 PS5 攻略');
+  assert.deepEqual(consoleSources.map(({ url }) => url), [entries[1].url, entries[2].url]);
+  const mobileSources = readExaCandidates({ results: entries }, keys, '查某游戏 iOS 攻略');
+  assert.deepEqual(mobileSources.map(({ url }) => url), [entries[2].url, entries[3].url]);
+});
+
+test('keeps different decimal figures available for comparison outside a versioned search', () => {
+  const entries = [
+    { ...result, title: '汇率 7.25', url: 'https://example.org/rate', highlights: ['汇率 7.25'] },
+    { ...result, title: '汇率 7.35', url: 'https://example.org/other-rate', highlights: ['汇率 7.35'] },
+  ];
+  assert.equal(readExaCandidates({ results: entries }, keys, '汇率达到 7.25 是真的吗？').length, 2);
+});
+
 test('fits longer excerpts into the evidence budget and avoids spending quota without room for evidence', () => {
   const long = { ...result, highlights: ['简要介绍。'.repeat(82) + '重要例外是旧版仍可使用。'] };
   const parsed = parseExaResults({ results: [long] }, '最新公告', keys, 900);

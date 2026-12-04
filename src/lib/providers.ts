@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS } from '../types';
-import type { ExaSettings, ProviderId, ProviderSettings, ProviderState } from '../types';
+import type { Conversation, ExaSettings, ModelSelection, ProviderId, ProviderSettings, ProviderState } from '../types';
 import { EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from './exa-usage';
 
 export const PROVIDERS: ProviderId[] = ['openai', 'deepseek'];
@@ -7,6 +7,23 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
   openai: 'OpenAI',
   deepseek: 'DeepSeek',
 };
+
+export function isModelSelection(value: unknown): value is ModelSelection {
+  if (!value || typeof value !== 'object') return false;
+  const { provider, model } = value as Partial<ModelSelection>;
+  return (provider === 'openai' || provider === 'deepseek') && typeof model === 'string' && Boolean(model.trim());
+}
+
+export function getConversationModel(conversation: Conversation): ModelSelection | undefined {
+  if (conversation.modelSelection) return conversation.modelSelection;
+  for (let index = conversation.messages.length - 1; index >= 0; index--) {
+    const message = conversation.messages[index];
+    if (message.role === 'assistant' && isModelSelection(message)) {
+      return { provider: message.provider, model: message.model };
+    }
+  }
+  return undefined;
+}
 
 export type ProviderConfig = Omit<ProviderSettings, 'apiKey'>;
 export type ExaConfig = Omit<ExaSettings, 'apiKey'> & { hasKey: boolean };

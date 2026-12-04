@@ -1,6 +1,7 @@
 import type { QuestionMode } from './lib/question-modes';
 
 export type ProviderId = 'openai' | 'deepseek';
+export type ModelSelection = { provider: ProviderId; model: string };
 
 export type ProviderSettings = {
   provider: ProviderId;
@@ -38,6 +39,8 @@ export type WebSearch = {
   citations?: WebCitation[];
   pageRead?: 'fresh' | 'limited' | 'unavailable';
 };
+
+export type ReplyRetryMode = 'ordinary' | 'search' | 'evidence';
 
 export type ChatMessage = {
   id: string;
@@ -83,6 +86,7 @@ export type Conversation = {
   updatedAt: number;
   messages: ChatMessage[];
   memory?: ConversationMemory;
+  modelSelection?: ModelSelection;
 };
 
 export type ConversationSummary = {
