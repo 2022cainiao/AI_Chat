@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { setStringAsync } from 'expo-clipboard';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef } from 'react';
 import {
@@ -81,6 +82,40 @@ function webSearchLabel(message: ChatMessage): string {
     case 'pending': return message.status === 'streaming' ? '正在准备回复…' : '联网查询已停止';
     default: return '';
   }
+}
+
+function CopyReplyButton({ content, onError }: { content: string; onError: (message: string) => void }) {
+  const [status, setStatus] = useState<'idle' | 'copying' | 'copied'>('idle');
+
+  useEffect(() => {
+    if (status !== 'copied') return;
+    const timer = setTimeout(() => setStatus('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  async function copyReply() {
+    setStatus('copying');
+    try {
+      if (Platform.OS === 'web') {
+        await navigator.clipboard.writeText(content);
+      } else if (!(await setStringAsync(content))) {
+        throw new Error('Clipboard write failed');
+      }
+      setStatus('copied');
+    } catch {
+      setStatus('idle');
+      onError('复制失败，请检查剪贴板权限后重试。');
+    }
+  }
+
+  const copied = status === 'copied';
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={copied ? '已复制整条回复' : '复制整条回复'}
+      disabled={status === 'copying'} onPress={copyReply} style={styles.copyReply}>
+      <Ionicons name={copied ? 'checkmark' : 'copy-outline'} size={16} color={colors.primary} />
+      <Text accessibilityLiveRegion="polite" style={styles.retryText}>{copied ? '已复制' : '复制'}</Text>
+    </Pressable>
+  );
 }
 
 export function ChatScreen(props: Props) {
@@ -344,6 +379,9 @@ export function ChatScreen(props: Props) {
                     <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
                   ) : null}
                   {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
+                  {item.role === 'assistant' && item.status !== 'streaming' && item.content.trim() ? (
+                    <CopyReplyButton content={item.content} onError={setActionError} />
+                  ) : null}
                   {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
                     <View style={styles.retryActions}>
                       {props.canReuseSearchEvidence ? (
@@ -524,6 +562,7 @@ const styles = StyleSheet.create({
   waiting: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   waitingText: { fontFamily: fonts.regular, color: colors.muted, fontSize: 13 },
   messageError: { fontFamily: fonts.regular, color: colors.danger, fontSize: 13, lineHeight: 21 },
+  copyReply: { minHeight: 44, minWidth: 44, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 5 },
   retry: { flexDirection: 'row', gap: 5, alignItems: 'center', alignSelf: 'flex-start', paddingVertical: 3 },
   retryActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
   retryText: { fontFamily: fonts.medium, color: colors.primary, fontSize: 13 },
