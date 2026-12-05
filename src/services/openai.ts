@@ -11,7 +11,7 @@ import { prepareContext, USER_CORRECTION_GUIDANCE } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
 import { redactSecrets } from '../lib/redact-secrets';
 import { localTimeReference, questionInstructions, QUESTION_MODES } from '../lib/question-modes';
-import { assertWebSearchAvailable, buildWebSearchBody, limitWebSearchInput, readWebSearchResponse } from '../lib/web-search';
+import { assertWebSearchAvailable, buildWebSearchBody, limitWebSearchInput, readWebSearchResponse, rejectsRequiredToolChoice } from '../lib/web-search';
 
 type ContentPart = { type: 'text'; text: string } | {
   type: 'image_url';
@@ -19,7 +19,7 @@ type ContentPart = { type: 'text'; text: string } | {
 };
 
 type ApiPayload = {
-  error?: { message?: string };
+  error?: { message?: string; param?: unknown };
   choices?: Array<{
     finish_reason?: string | null;
     delta?: { content?: string | Array<{ text?: string }> };
@@ -123,6 +123,7 @@ export async function requestCompletion(options: {
   timeoutMs?: number;
   exaEvidence?: string;
   unverifiedSearchChecks?: readonly string[];
+  requireSearch?: boolean;
   onWebSearch?: (result: { content: string; webSearch: WebSearch }) => void;
 }): Promise<void> {
   const { messages, signal, onDelta, onWebSearch, exaEvidence, stream = true } = options;
@@ -174,14 +175,15 @@ export async function requestCompletion(options: {
     }));
     controller.signal.throwIfAborted();
 
-    const body = search ? buildWebSearchBody(settings, search, apiMessages, systemContext, stream) : {
+    const body = search ? buildWebSearchBody(settings, search, apiMessages, systemContext, stream, options.requireSearch) : {
       model: settings.model,
       messages: [...(systemContext ? [{ role: 'system', content: systemContext }] : []), ...apiMessages],
       stream,
       max_tokens: settings.outputBudgetTokens,
     };
 
-    const response = await fetch(search?.url ?? buildChatCompletionsUrl(settings.baseUrl), {
+    const url = search?.url ?? buildChatCompletionsUrl(settings.baseUrl);
+    const send = (payload: object) => fetch(url, {
       method: 'POST',
       ...(search ? { redirect: 'error' as const } : {}),
       headers: {
@@ -189,18 +191,31 @@ export async function requestCompletion(options: {
         'Content-Type': 'application/json',
         Accept: stream ? 'text/event-stream' : 'application/json',
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
 
-    if (!response.ok) {
-      let detail = '';
+    async function readError(response: Response): Promise<ApiPayload['error']> {
+      if (response.ok) return undefined;
       try {
         const payload: ApiPayload = await response.json();
-        if (typeof payload?.error?.message === 'string') detail = payload.error.message;
+        return payload?.error;
       } catch {
         // HTML error pages from gateways should not be rendered as chat content.
+        return undefined;
       }
+    }
+
+    let response = await send(body);
+    let apiError = await readError(response);
+    if (search?.relay && 'tool_choice' in body && rejectsRequiredToolChoice(response.status, apiError)) {
+      const { tool_choice: _toolChoice, ...compatibleBody } = body;
+      controller.signal.throwIfAborted();
+      response = await send(compatibleBody);
+      apiError = await readError(response);
+    }
+    if (!response.ok) {
+      const detail = typeof apiError?.message === 'string' ? apiError.message : '';
       if (search) {
         const hint = search.relay && [400, 404, 405, 422, 501].includes(response.status)
           ? '请确认中转站开放 /responses，且当前模型和 Key 支持 web_search。'
@@ -212,7 +227,7 @@ export async function requestCompletion(options: {
 
     if (search && onWebSearch) {
       await readWebSearchResponse(response, {
-        apiKey: settings.apiKey, signal: controller.signal, onDelta, onResult: onWebSearch,
+        apiKey: settings.apiKey, requireSearch: options.requireSearch, signal: controller.signal, onDelta, onResult: onWebSearch,
       });
       return;
     }

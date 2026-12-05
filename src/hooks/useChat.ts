@@ -443,6 +443,7 @@ export function useChat() {
         preparedContext: memory === existingMemory ? preparedContext : undefined,
         exaEvidence: evidence?.result.evidence,
         unverifiedSearchChecks: evidence?.result.unverifiedChecks,
+        requireSearch: webSearch === 'required',
         signal: controller.signal,
         onContext(context) {
           replyContext = context;
@@ -492,7 +493,10 @@ export function useChat() {
     let webSearch = requestedSearch;
     const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
     const nativeSearch = webSearch !== 'off' && !exaQuestion && Boolean(getWebSearchEndpoint(settings));
-    if (!exaQuestion && !nativeSearch) webSearch = 'off';
+    if (!exaQuestion && !nativeSearch) {
+      if (webSearch === 'required') assertWebSearchAvailable(settings, []);
+      webSearch = 'off';
+    }
     let context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory, evidence?.result.evidence);
     let exaPlan: (ReturnType<typeof makeExaQuery> & { tokenBudget: number }) | undefined;
     if (exaQuestion) {
@@ -553,11 +557,14 @@ export function useChat() {
     validateSettings(settings);
     const current = latestConversation.current;
     const lastMessage = current?.messages.at(-1);
-    if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
+    if (current && lastMessage?.role === 'assistant' && (
+      ['error', 'cancelled'].includes(lastMessage.status) ||
+      (mode === 'search' && lastMessage.status === 'complete' && lastMessage.webSearch?.status === 'skipped')
+    )) {
       const messages = current.messages.slice(0, -1);
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
-      const search = mode === 'search' && exaEnabled ? 'required' : resolveReplySearch(mode === 'search', '');
+      const search = mode === 'search' ? 'required' : 'off';
       const { context, exaPlan, webSearch } = prepareReply(messages, current.memory, search, reuse);
       void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan, reuse, lastMessage);
     }

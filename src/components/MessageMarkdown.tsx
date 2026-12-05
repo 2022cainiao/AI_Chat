@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { memo, useMemo, useState } from 'react';
+import { setStringAsync } from 'expo-clipboard';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Markdown from 'react-native-markdown-display';
 import type { ASTNode, RenderRules } from 'react-native-markdown-display';
@@ -10,11 +11,58 @@ import type { WebCitation } from '../types';
 
 const monospace = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
-function renderCode(node: ASTNode) {
+function CodeBlock({ content, canCopyCode }: { content: string; canCopyCode: boolean }) {
+  const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const copying = useRef(false);
+
+  useEffect(() => {
+    if (status !== 'copied') return;
+    const timer = setTimeout(() => setStatus('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  async function copyCode() {
+    if (copying.current) return;
+    copying.current = true;
+    setStatus('copying');
+    try {
+      if (Platform.OS === 'web') {
+        await navigator.clipboard.writeText(content);
+      } else if (!(await setStringAsync(content))) {
+        throw new Error('Clipboard write failed');
+      }
+      setStatus('copied');
+    } catch {
+      setStatus('failed');
+    } finally {
+      copying.current = false;
+    }
+  }
+
+  const copied = status === 'copied';
   return (
-    <ScrollView key={node.key} horizontal nestedScrollEnabled accessibilityLabel="回复代码块" style={styles.codeContainer}>
-      <Text selectable style={styles.code}>{node.content.replace(/\n$/, '')}</Text>
-    </ScrollView>
+    <View style={styles.codeContainer}>
+      {canCopyCode ? (
+        <View style={styles.codeHeader}>
+          <Pressable accessibilityRole="button" accessibilityLabel={copied ? '代码已复制' : '复制此代码块'}
+            accessibilityState={{ disabled: status === 'copying' }} disabled={status === 'copying'}
+            onPress={copyCode} style={styles.copyCode}>
+            <Ionicons name={copied ? 'checkmark' : 'copy-outline'} size={15} color={colors.primary} />
+            <Text accessibilityLiveRegion="polite" style={styles.copyCodeText}>
+              {copied ? '已复制' : status === 'copying' ? '复制中…' : '复制代码'}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {canCopyCode && status === 'failed' ? (
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.copyError}>
+          复制失败，请检查剪贴板权限后重试。
+        </Text>
+      ) : null}
+      <ScrollView horizontal nestedScrollEnabled accessibilityLabel="回复代码块" style={styles.codeScroll}>
+        <Text selectable style={styles.code}>{content.replace(/\n$/, '')}</Text>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -22,8 +70,6 @@ const rules: RenderRules = {
   textgroup: (node, children, _parents, inheritedStyles) => (
     <Text key={node.key} selectable style={inheritedStyles.textgroup}>{children}</Text>
   ),
-  fence: renderCode,
-  code_block: renderCode,
   table: (node, children) => {
     const columns = node.children[0]?.children[0]?.children.length ?? 1;
     return (
@@ -70,12 +116,20 @@ function WebSources({ citations }: { citations: WebCitation[] }) {
   );
 }
 
-export const MessageMarkdown = memo(function MessageMarkdown({ content, citations }: { content: string; citations?: WebCitation[] }) {
+export const MessageMarkdown = memo(function MessageMarkdown({ content, citations, canCopyCode = false }: {
+  content: string;
+  citations?: WebCitation[];
+  canCopyCode?: boolean;
+}) {
   const positionedContent = citations?.some(({ end }) => end !== undefined) ? content : '';
   const markdown = useMemo(() => createMessageParser(positionedContent, citations), [positionedContent, citations]);
+  const renderRules = useMemo<RenderRules>(() => {
+    const renderCode = (node: ASTNode) => <CodeBlock key={node.key} content={node.content} canCopyCode={canCopyCode} />;
+    return { ...rules, fence: renderCode, code_block: renderCode };
+  }, [canCopyCode]);
   return (
     <View style={styles.container}>
-      <Markdown markdownit={markdown} rules={rules} style={markdownStyles} onLinkPress={openLink}>
+      <Markdown markdownit={markdown} rules={renderRules} style={markdownStyles} onLinkPress={openLink}>
         {content}
       </Markdown>
       {citations?.length ? <WebSources citations={citations} /> : null}
@@ -111,6 +165,11 @@ const markdownStyles = StyleSheet.create({
 const styles = StyleSheet.create({
   container: { minWidth: 0, maxWidth: '100%', flexShrink: 1 },
   codeContainer: { maxWidth: '100%', backgroundColor: colors.inset, borderRadius: 10, marginVertical: 6 },
+  codeHeader: { alignItems: 'flex-end', borderBottomWidth: 1, borderColor: colors.border, paddingHorizontal: 4 },
+  copyCode: { minHeight: 44, minWidth: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 8 },
+  copyCodeText: { fontFamily: fonts.medium, fontSize: 13, color: colors.primary },
+  copyError: { fontFamily: fonts.regular, fontSize: 13, lineHeight: 20, color: colors.danger, paddingHorizontal: 12, paddingTop: 8 },
+  codeScroll: { maxWidth: '100%' },
   code: { fontFamily: monospace, color: colors.text, fontSize: 13, lineHeight: 22, padding: 12 },
   tableContainer: { maxWidth: '100%', marginBottom: 12 },
   table: { borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: 'hidden' },

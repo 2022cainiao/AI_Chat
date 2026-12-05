@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse } from '../src/lib/web-search';
+import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice } from '../src/lib/web-search';
 import { DEFAULT_SETTINGS } from '../src/types';
 import { resolveReplySearch } from '../src/lib/search-intent';
 
@@ -94,18 +94,31 @@ test('offers optional web search on Hi-Code domestic with the minimal request an
   assert.ok('store' in body);
   assert.equal(body.store, false);
   assert.equal(body.stream, true);
+  const retry = buildWebSearchBody(relay, endpoint, messages, '', true, true);
+  assert.equal(retry.tool_choice, 'required');
+  assert.match(retry.instructions, /先调用网页搜索工具/);
+  assert.equal('max_tool_calls' in retry, false);
 
   const differentHost = { ...relay, baseUrl: 'https://api-cn.hi-code.cc.example/v1' };
   assert.ok('max_tool_calls' in buildWebSearchBody(differentHost, assertWebSearchAvailable(differentHost, []), messages, '', true));
   assert.equal(getWebSearchEndpoint({ ...relay, relayWebSearch: false }), undefined);
 });
 
-test('allows the model to decide whether to search unless the switch or message disables it', () => {
-  for (const question of ['什么是闭包？', '帮我翻译这句话：请联网查今天的 NBA 战况。', '今天的 NBA 战况', '请联网查这条消息']) {
+test('keeps ordinary questions automatic and requires a search only for direct search requests', () => {
+  for (const question of ['什么是闭包？', '帮我翻译这句话：请联网查今天的 NBA 战况。', '今天的 NBA 战况']) {
     assert.equal(resolveReplySearch(true, question), 'auto');
   }
-  assert.equal(resolveReplySearch(false, '今天的 NBA 战况'), 'off');
+  assert.equal(resolveReplySearch(true, '请联网查这条消息'), 'required');
+  assert.equal(resolveReplySearch(true, 'Please search the web for sources'), 'required');
+  assert.equal(resolveReplySearch(false, '请联网查这条消息'), 'off');
   assert.equal(resolveReplySearch(true, '请不要联网，解释这段代码'), 'off');
+});
+
+test('only permits a compatibility retry when the relay explicitly rejects the tool choice field', () => {
+  assert.equal(rejectsRequiredToolChoice(400, { param: 'tool_choice' }), true);
+  assert.equal(rejectsRequiredToolChoice(422, { message: 'Unsupported parameter: tool_choice' }), true);
+  assert.equal(rejectsRequiredToolChoice(429, { param: 'tool_choice' }), false);
+  assert.equal(rejectsRequiredToolChoice(400, { message: 'Invalid model' }), false);
 });
 
 test('uses provider-specific tools and preserves text and image input', () => {
@@ -142,6 +155,22 @@ function streamedEvents(events: unknown[]): Response {
     },
   }), { headers: { 'content-type': 'text/event-stream' } });
 }
+
+test('retains the answer but reports failure if an explicit search returns without a completed tool call', async () => {
+  const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  const options = {
+    apiKey: '', requireSearch: true, signal: new AbortController().signal,
+    onDelta: () => undefined, onResult: (final: ReturnType<typeof parseWebSearchResult>) => { finals.push(final); },
+  };
+  await assert.rejects(readWebSearchResponse(streamedEvents([
+    { type: 'response.completed', response: {
+      status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '暂未核实。' }] }],
+    } },
+  ]), options), /服务商未确认本次网页搜索已完成/);
+  assert.deepEqual(finals[0], { content: '暂未核实。', webSearch: { status: 'failed', citations: [] } });
+  await readWebSearchResponse(Response.json(result), options);
+  assert.equal(finals[1].webSearch.status, 'searched');
+});
 
 test('streams partial Chinese text and applies final citations using Unicode offsets', async () => {
   let text = '';

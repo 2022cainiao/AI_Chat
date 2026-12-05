@@ -372,7 +372,7 @@ export function ChatScreen(props: Props) {
                   ) : null}
                   {item.content ? (
                     item.role === 'assistant'
-                      ? <MessageMarkdown content={item.content} citations={item.webSearch?.citations} />
+                      ? <MessageMarkdown content={item.content} citations={item.webSearch?.citations} canCopyCode={item.status === 'complete'} />
                       : <Text selectable style={styles.messageText}>{item.content}</Text>
                   ) : null}
                   {item.status === 'streaming' && !item.content && item.webSearch?.status !== 'pending' ? (
@@ -381,6 +381,11 @@ export function ChatScreen(props: Props) {
                   {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
                   {item.role === 'assistant' && item.status !== 'streaming' && item.content.trim() ? (
                     <CopyReplyButton content={item.content} onError={setActionError} />
+                  ) : null}
+                  {!busy && index === 0 && item.status === 'complete' && item.webSearch?.status === 'skipped' && searchAvailable ? (
+                    <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
+                      <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>联网重试</Text>
+                    </Pressable>
                   ) : null}
                   {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
                     <View style={styles.retryActions}>
