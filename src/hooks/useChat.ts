@@ -535,7 +535,7 @@ export function useChat() {
     };
     const messages = [...(current?.messages ?? []), message];
     const enabled = searchPreference ?? Boolean(questionMode && QUESTION_MODES[questionMode].useSearch);
-    const search = resolveReplySearch(enabled, message.content);
+    const search = resolveReplySearch(settings.provider, exaEnabled, enabled, message.content);
     const { context, exaPlan, webSearch } = prepareReply(messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
@@ -560,7 +560,7 @@ export function useChat() {
       const messages = current.messages.slice(0, -1);
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
-      const search = mode === 'search' ? 'required' : 'off';
+      const search = resolveReplySearch(settings.provider, exaEnabled, mode === 'search', '', true);
       const { context, exaPlan, webSearch } = prepareReply(messages, current.memory, search, reuse);
       void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan, reuse, lastMessage);
     }

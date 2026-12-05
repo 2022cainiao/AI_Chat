@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice } from '../src/lib/web-search';
 import { DEFAULT_SETTINGS } from '../src/types';
-import { resolveReplySearch } from '../src/lib/search-intent';
+import { resolveReplySearch, SEARCH_COVERAGE_GUIDANCE } from '../src/lib/search-intent';
 
 const openAI = { ...DEFAULT_SETTINGS, model: 'gpt-5.4', apiKey: 'test-key' };
 const deepSeek = { ...DEFAULT_SETTINGS, provider: 'deepseek' as const, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
@@ -78,7 +78,7 @@ test('sends the relay model with optional web_search and accepts a completed ans
   await assert.rejects(readWebSearchResponse(new Response('<html>'), options), /Responses/);
 });
 
-test('offers optional web search on Hi-Code domestic with the minimal request and device time', () => {
+test('keeps the earlier Hi-Code domestic request fields and the newer coverage guidance', () => {
   const relay = { ...openAI, model: 'gpt-6.1-sol', baseUrl: 'https://api-cn.hi-code.cc/v1', relayWebSearch: true };
   const endpoint = assertWebSearchAvailable(relay, []);
   assert.equal(endpoint.url, 'https://api-cn.hi-code.cc/v1/responses');
@@ -88,30 +88,49 @@ test('offers optional web search on Hi-Code domestic with the minimal request an
   assert.equal(body.model, relay.model);
   assert.deepEqual(body.input, messages);
   assert.deepEqual(body.tools, [{ type: 'web_search' }]);
-  assert.match(body.instructions, /2026-12-04 10:14（UTC\+08:00）/);
-  assert.match(body.instructions, /按提问设备的时区换算为具体日期再检索/);
-  assert.match(body.instructions, /资料只覆盖部分范围或相互冲突时，针对缺口补查/);
+  assert.equal(body.instructions, [
+    '提问设备时间为 2026-12-04 10:14（UTC+08:00）。',
+    '按需使用网页搜索。问题需要最新信息、核实来源或外部资料时搜索并引用可靠网页。常识、概念解释和文字改写可直接回答。',
+    '除非用户明确指定其他日期或时区，把「今天」「昨天」等相对日期按提问设备的时区换算为具体日期再检索。查询比赛比分时，标明日期、时区及来源提供的更新时间，区分已结束和进行中的比赛。',
+    SEARCH_COVERAGE_GUIDANCE,
+  ].join('\n\n'));
   assert.ok('store' in body);
   assert.equal(body.store, false);
   assert.equal(body.stream, true);
-  const retry = buildWebSearchBody(relay, endpoint, messages, '', true, true);
-  assert.equal(retry.tool_choice, 'required');
-  assert.match(retry.instructions, /先调用网页搜索工具/);
-  assert.equal('max_tool_calls' in retry, false);
+  const intent = resolveReplySearch('openai', false, true, '今天 NBA 的战况怎么样？');
+  const required = buildWebSearchBody(relay, endpoint, messages, '', true, intent === 'required');
+  assert.deepEqual(Object.keys(required).sort(), ['input', 'instructions', 'model', 'store', 'stream', 'tool_choice', 'tools']);
+  assert.equal(required.tool_choice, 'required');
+  assert.match(required.instructions, /^请使用网页搜索工具核实用户当前问题/);
 
   const differentHost = { ...relay, baseUrl: 'https://api-cn.hi-code.cc.example/v1' };
   assert.ok('max_tool_calls' in buildWebSearchBody(differentHost, assertWebSearchAvailable(differentHost, []), messages, '', true));
   assert.equal(getWebSearchEndpoint({ ...relay, relayWebSearch: false }), undefined);
 });
 
-test('keeps ordinary questions automatic and requires a search only for direct search requests', () => {
-  for (const question of ['什么是闭包？', '帮我翻译这句话：请联网查今天的 NBA 战况。', '今天的 NBA 战况']) {
-    assert.equal(resolveReplySearch(true, question), 'auto');
+test('routes OpenAI native search by question intent', () => {
+  assert.equal(resolveReplySearch('openai', false, true, '今天 NBA 的战况怎么样？'), 'required');
+  assert.equal(resolveReplySearch('openai', false, true, '现在还能预约吗？帮我联网查一下'), 'required');
+  assert.equal(resolveReplySearch('openai', false, true, 'Please search the web for sources'), 'required');
+  assert.equal(resolveReplySearch('openai', false, true, '什么是闭包？'), 'off');
+  assert.equal(resolveReplySearch('openai', false, true, '翻译这句话：今天的 NBA 比分'), 'off');
+  assert.equal(resolveReplySearch('openai', false, true, '帮我比较两个方案'), 'auto');
+  assert.equal(resolveReplySearch('openai', false, false, '今天 NBA 的战况怎么样？'), 'off');
+  assert.equal(resolveReplySearch('openai', false, true, '请不要联网，告诉我最新的比分'), 'off');
+});
+
+test('leaves normal DeepSeek and Exa search decisions to the model and routes manual retries', () => {
+  for (const question of ['什么是闭包？', '今天的 NBA 战况', '请联网查这条消息']) {
+    assert.equal(resolveReplySearch('deepseek', false, true, question), 'auto');
+    assert.equal(resolveReplySearch('openai', true, true, question), 'auto');
+    assert.equal(resolveReplySearch('deepseek', true, true, question), 'auto');
   }
-  assert.equal(resolveReplySearch(true, '请联网查这条消息'), 'required');
-  assert.equal(resolveReplySearch(true, 'Please search the web for sources'), 'required');
-  assert.equal(resolveReplySearch(false, '请联网查这条消息'), 'off');
-  assert.equal(resolveReplySearch(true, '请不要联网，解释这段代码'), 'off');
+  assert.equal(resolveReplySearch('deepseek', false, true, '请不要联网，解释这段代码'), 'off');
+  assert.equal(resolveReplySearch('openai', true, true, '请不要联网，解释这段代码'), 'off');
+  assert.equal(resolveReplySearch('openai', false, true, '', true), 'required');
+  assert.equal(resolveReplySearch('deepseek', false, true, '', true), 'auto');
+  assert.equal(resolveReplySearch('deepseek', true, true, '', true), 'required');
+  assert.equal(resolveReplySearch('openai', true, false, '', true), 'off');
 });
 
 test('only permits a compatibility retry when the relay explicitly rejects the tool choice field', () => {

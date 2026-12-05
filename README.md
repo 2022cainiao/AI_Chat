@@ -75,7 +75,7 @@ OpenAI 默认地址为 `https://api.openai.com/v1`，DeepSeek 默认地址为 `h
 
 点聊天输入区下方的「联网搜索」可开启按需联网，再点一次可关闭。OpenAI 和 DeepSeek 分别记住各自的开关状态，重启后仍生效。手动设置前由所选提问场景决定是否开启。展开回复下方的「网页来源」可查看网页标题和域名，也可点开原文。引用会随对话保存和备份。
 
-开启后，OpenAI 官方、支持联网的 OpenAI 中转站和 DeepSeek 官方均由模型根据问题决定是否调用网页搜索工具。常见概念和文字改写可以直接回答。可在提问开头加「请联网查」明确要求本次搜索，或加「请不要联网」关闭本次搜索。
+开启后，App 按当前会话选中的供应商决定如何联网。OpenAI 官方及支持联网的中转站会在识别到时效性问题或明确的联网要求时要求调用搜索工具，常见概念和文字改写直接回答，其他问题由模型判断。DeepSeek 官方会收到可选的搜索工具，由模型决定是否调用。可在提问开头加「请不要联网」关闭本次搜索。
 
 使用 OpenAI 官方地址时，请选择支持 Responses API 网页搜索的模型。使用 DeepSeek 官方地址时，可选择 `deepseek-flash` 或 `deepseek-v4-pro`。若本次需要发送图片，DeepSeek 搜索请选择 `deepseek-flash`。 [OpenAI 网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search) · [DeepSeek 网页工具](https://api-docs.deepseek.com/guides/web_tools/)
 
@@ -83,7 +83,7 @@ OpenAI 默认地址为 `https://api.openai.com/v1`，DeepSeek 默认地址为 `h
 
 Hi-Code 国内线路的 Base URL 为 `https://api-cn.hi-code.cc/v1`。使用中转站联网时，关闭 OpenAI 配置中的 Exa 搜索。应用发送精简的 Responses 请求，并提供设备日期和时区。联网回复长度由服务商控制。
 
-服务商确认搜索完成时显示「已联网搜索」。模型直接作答时显示「本次未执行网页搜索」，最新一条可点「联网重试」。明确要求联网时，OpenAI 路径会要求调用网页搜索工具。中转站明确拒绝这个参数时，应用用文字指令要求联网并补发一次。搜索未完成时会保留已有正文，并提示重试。搜索使用当前服务商的 API Key 和聊天上下文，可能增加 API 用量。
+服务商确认搜索完成时显示「已联网搜索」。模型通过原生联网接口直接作答时显示「本次未执行网页搜索」，最新一条可点「联网重试」。OpenAI 原生联网重试要求调用搜索工具，DeepSeek 联网重试仍由模型决定。中转站明确拒绝 `tool_choice` 时，应用用文字指令要求联网并补发一次。搜索未完成时会保留已有正文，并提示重试。搜索使用当前服务商的 API Key 和聊天上下文，可能增加 API 用量。
 
 ### 使用 Exa Lite 独立搜索
 

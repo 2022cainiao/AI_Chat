@@ -136,7 +136,7 @@ export function ChatScreen(props: Props) {
   const usingExa = exa !== undefined;
   const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
   const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
-  const replySearch = resolveReplySearch(searchEnabled, text);
+  const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
