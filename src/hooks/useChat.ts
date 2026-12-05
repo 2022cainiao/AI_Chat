@@ -460,10 +460,6 @@ export function useChat() {
           updateTimer = undefined;
           content = result.content;
           searchResult = result.webSearch;
-          if (content.trim()) {
-            displayedContent = content;
-            updateReply(generatedReply());
-          }
         } : undefined,
       });
       controller.signal.throwIfAborted();

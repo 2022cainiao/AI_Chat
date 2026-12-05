@@ -210,6 +210,60 @@ test('recognizes a completed search event when the relay final output only carri
   assert.equal(finals[1].webSearch.status, 'failed');
 });
 
+test('publishes one final relay answer even when text arrives before search events', async () => {
+  const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  await readWebSearchResponse(streamedEvents([
+    { type: 'response.output_text.delta', delta: '暂时无法核实。' },
+    { type: 'response.web_search_call.searching', item_id: 'search-1' },
+    { type: 'response.output_text.delta', delta: '正在整理。' },
+    { type: 'response.web_search_call.completed', item_id: 'search-1' },
+    { type: 'response.completed', response: { ...result, output: result.output.slice(1) } },
+  ]), {
+    apiKey: '', deferTextUntilFinal: true, signal: new AbortController().signal,
+    onDelta: () => assert.fail('The relay answer must wait for the final response'),
+    onResult: (final) => { finals.push(final); },
+  });
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].content, answer);
+  assert.equal(finals[0].webSearch.status, 'searched');
+  assert.equal(finals[0].webSearch.citations?.[0].url, 'https://example.org/source');
+});
+
+test('does not mark a second unfinished search complete because the first search succeeded', async () => {
+  const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  const options = {
+    apiKey: '', deferTextUntilFinal: true, signal: new AbortController().signal,
+    onDelta: () => undefined, onResult: (final: ReturnType<typeof parseWebSearchResult>) => { finals.push(final); },
+  };
+  await assert.rejects(readWebSearchResponse(streamedEvents([
+    { type: 'response.web_search_call.completed', item_id: 'search-1' },
+    { type: 'response.web_search_call.searching', item_id: 'search-2' },
+    { type: 'response.completed', response: result },
+  ]), options), /未确认本次网页搜索已完成/);
+  await assert.rejects(readWebSearchResponse(Response.json({ ...result, output: [
+    ...result.output, { type: 'web_search_call', id: 'search-2', status: 'failed' },
+  ] }), options), /未确认本次网页搜索已完成/);
+  assert.deepEqual(finals.map(({ webSearch }) => webSearch.status), ['failed', 'failed']);
+  await readWebSearchResponse(streamedEvents([
+    { type: 'response.web_search_call.searching', output_index: 0 },
+    { type: 'response.completed', response: result },
+  ]), options);
+  assert.equal(finals[2].webSearch.status, 'searched');
+});
+
+test('preserves buffered relay text when the stream ends without a final response', async () => {
+  const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  await assert.rejects(readWebSearchResponse(streamedEvents([
+    { type: 'response.web_search_call.searching', item_id: 'search-1' },
+    { type: 'response.output_text.delta', delta: '部分文字' },
+  ]), {
+    apiKey: '', deferTextUntilFinal: true, signal: new AbortController().signal,
+    onDelta: () => assert.fail('Partial text must only be published after closure'),
+    onResult: (final) => { finals.push(final); },
+  }), /提前中断/);
+  assert.deepEqual(finals, [{ content: '部分文字', webSearch: { status: 'failed' } }]);
+});
+
 test('labels skipped or failed searches and rejects unsafe citation URLs', () => {
   const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: answer, annotations: [
     { type: 'url_citation', url: 'https://user:secret@example.org/private' },

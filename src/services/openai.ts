@@ -227,7 +227,12 @@ export async function requestCompletion(options: {
 
     if (search && onWebSearch) {
       await readWebSearchResponse(response, {
-        apiKey: settings.apiKey, requireSearch: options.requireSearch, signal: controller.signal, onDelta, onResult: onWebSearch,
+        apiKey: settings.apiKey,
+        requireSearch: options.requireSearch,
+        deferTextUntilFinal: search.relay,
+        signal: controller.signal,
+        onDelta,
+        onResult: onWebSearch,
       });
       return;
     }

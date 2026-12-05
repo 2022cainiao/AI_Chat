@@ -176,7 +176,7 @@ export function isWebSearch(value: unknown, contentLength: number): value is Web
 }
 
 type ResponseText = { type?: string; text?: string; refusal?: string; annotations?: unknown };
-type ResponseItem = { type?: string; role?: string; status?: string; content?: ResponseText[]; action?: { sources?: unknown } };
+type ResponseItem = { id?: string; type?: string; role?: string; status?: string; content?: ResponseText[]; action?: { sources?: unknown } };
 
 type SearchResponse = {
   status?: string;
@@ -207,7 +207,7 @@ export function parseWebSearchResult(response: SearchResponse, apiKey = '', comp
   for (const item of response.output) {
     if (item?.type === 'web_search_call') {
       searched ||= item.status === 'completed';
-      failed ||= item.status === 'failed' || item.status === 'in_progress' || item.status === 'searching';
+      failed ||= item.status !== 'completed';
     }
     if (item?.type !== 'message' || item.role !== 'assistant' || !Array.isArray(item.content)) continue;
     for (const part of item.content) {
@@ -239,7 +239,7 @@ export function parseWebSearchResult(response: SearchResponse, apiKey = '', comp
       }
     }
   }
-  return { content, webSearch: { status: searched ? 'searched' : failed ? 'failed' : 'skipped', citations } };
+  return { content, webSearch: { status: failed ? 'failed' : searched ? 'searched' : 'skipped', citations } };
 }
 
 export async function readWebSearchResponse(
@@ -247,69 +247,98 @@ export async function readWebSearchResponse(
   options: {
     apiKey: string;
     requireSearch?: boolean;
+    deferTextUntilFinal?: boolean;
     signal: AbortSignal;
     onDelta: (text: string) => void;
     onResult: (result: ReturnType<typeof parseWebSearchResult>) => void;
   },
 ): Promise<void> {
   const { apiKey, signal, onDelta, onResult } = options;
-  let final: SearchResponse | undefined;
-  let startedSearchEvent = false;
-  let completedSearchEvent = false;
-  if (response.headers.get('content-type')?.includes('text/event-stream')) {
-    await readEventStream(response.body, (data) => {
-      signal.throwIfAborted();
-      if (data.trim() === '[DONE]') return true;
-      const event = JSON.parse(data);
-      switch (event?.type) {
-        case 'response.output_text.delta':
-        case 'response.refusal.delta':
-          if (typeof event.delta === 'string' && event.delta) onDelta(event.delta);
-          break;
-        case 'response.web_search_call.in_progress':
-        case 'response.web_search_call.searching':
-          startedSearchEvent = true;
-          break;
-        case 'response.web_search_call.completed':
-          completedSearchEvent = true;
-          break;
-        case 'response.completed':
-        case 'response.incomplete':
-        case 'response.failed':
-          final = event.response;
-          return true;
-        case 'error':
-          throw new Error(event.message || event.error?.message || '服务商报告联网搜索失败。');
-      }
-      return false;
-    });
-  } else {
+  const searchCalls = new Map<string | number, boolean>();
+  let bufferedText = '';
+
+  async function readFinal(): Promise<SearchResponse | undefined> {
+    if (response.headers.get('content-type')?.includes('text/event-stream')) {
+      let final: SearchResponse | undefined;
+      await readEventStream(response.body, (data) => {
+        signal.throwIfAborted();
+        if (data.trim() === '[DONE]') return true;
+        const event = JSON.parse(data);
+        switch (event?.type) {
+          case 'response.output_text.delta':
+          case 'response.refusal.delta':
+            if (typeof event.delta === 'string' && event.delta) {
+              if (options.deferTextUntilFinal) bufferedText += event.delta;
+              else onDelta(event.delta);
+            }
+            break;
+          case 'response.web_search_call.in_progress':
+          case 'response.web_search_call.searching':
+          case 'response.web_search_call.completed': {
+            const key = typeof event.item_id === 'string' && event.item_id
+              ? event.item_id
+              : typeof event.output_index === 'number' ? event.output_index : '';
+            const completed = event.type === 'response.web_search_call.completed';
+            searchCalls.set(key, completed || searchCalls.get(key) === true);
+            break;
+          }
+          case 'response.completed':
+          case 'response.incomplete':
+          case 'response.failed':
+            final = event.response;
+            return true;
+          case 'error':
+            throw new Error(event.message || event.error?.message || '服务商报告联网搜索失败。');
+        }
+        return false;
+      });
+      return final;
+    }
     try {
-      final = await response.json();
+      return await response.json();
     } catch {
       signal.throwIfAborted();
       throw new Error('联网接口没有返回有效 JSON，请检查服务商的 Responses 接口。');
     }
   }
 
-  signal.throwIfAborted();
-  if (!final) throw new Error('联网回复提前中断，已收到的文字保留在对话中，可以重试。');
-  if (final.error || final.status === 'failed' || final.status === 'cancelled') {
-    throw new Error(final.error?.message || '服务商未能完成联网回复。');
+  try {
+    const final = await readFinal();
+    signal.throwIfAborted();
+    if (!final) throw new Error('联网回复提前中断，已收到的文字保留在对话中，可以重试。');
+    if (final.error || final.status === 'failed' || final.status === 'cancelled') {
+      throw new Error(final.error?.message || '服务商未能完成联网回复。');
+    }
+    if (final.status !== 'completed' && final.status !== 'incomplete') {
+      throw new Error('服务商返回了未知的联网回复状态，请检查 Responses 接口是否兼容。');
+    }
+    const result = parseWebSearchResult(final, apiKey, [...searchCalls.values()].includes(true));
+    final.output?.forEach((item, index) => {
+      if (item?.type === 'web_search_call' && item.status === 'completed') {
+        if (item.id) searchCalls.delete(item.id);
+        searchCalls.delete(index);
+      }
+    });
+    if ([...searchCalls.values()].includes(false) || (options.requireSearch && result.webSearch.status === 'skipped')) {
+      result.webSearch.status = 'failed';
+    }
+    if (result.content.trim()) {
+      onResult(result);
+      bufferedText = '';
+    }
+    if (final.status === 'incomplete') {
+      throw new Error(final.incomplete_details?.reason === 'max_output_tokens'
+        ? '联网回复达到长度上限，可以提高回复长度后重试。'
+        : '服务商未能完成联网回复。');
+    }
+    if (result.webSearch.status === 'failed') {
+      throw new Error('服务商未确认本次网页搜索已完成。回复中的实时信息未经核实，可选择联网重试。');
+    }
+    if (!result.content.trim()) throw new Error('联网请求没有返回完整正文，可以重试。');
+  } catch (error) {
+    if (bufferedText.trim()) {
+      onResult({ content: bufferedText, webSearch: { status: signal.aborted ? 'pending' : 'failed' } });
+    }
+    throw error;
   }
-  if (final.status !== 'completed' && final.status !== 'incomplete') {
-    throw new Error('服务商返回了未知的联网回复状态，请检查 Responses 接口是否兼容。');
-  }
-  const result = parseWebSearchResult(final, apiKey, completedSearchEvent);
-  if ((startedSearchEvent || options.requireSearch) && result.webSearch.status === 'skipped') result.webSearch.status = 'failed';
-  if (result.content) onResult(result);
-  if (final.status === 'incomplete') {
-    throw new Error(final.incomplete_details?.reason === 'max_output_tokens'
-      ? '联网回复达到长度上限，可以提高回复长度后重试。'
-      : '服务商未能完成联网回复。');
-  }
-  if (result.webSearch.status === 'failed') {
-    throw new Error('服务商未确认本次网页搜索已完成。回复中的实时信息未经核实，可选择联网重试。');
-  }
-  if (!result.content.trim()) throw new Error('联网请求没有返回文字，请检查模型和服务商状态。');
 }
