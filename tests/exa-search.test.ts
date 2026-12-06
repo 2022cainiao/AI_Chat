@@ -168,6 +168,17 @@ test('keeps evidence under the minimum budget even when a long title does not fi
   assert.deepEqual(citations, [{ url: result.url, title: `[1] ${title}` }]);
 });
 
+test('packs retrieved supporting quotes with surrounding text when a prefix would omit them', () => {
+  const quote = '重要例外是旧版仍可使用。';
+  const excerpt = `${'常规说明内容。'.repeat(100)}${quote}该例外仅适用于现有用户。`;
+  const sources = readExaCandidates({ results: [{ ...result, highlights: [excerpt] }] }, keys);
+  const output = buildExaEvidence(sources, '旧版使用条件', 192, sources, 0, new Map([[result.url, [quote]]]));
+  assert.ok(countTokens(output.evidence) <= 192);
+  assert.ok(output.packedExcerpts.get(result.url)?.includes(quote));
+  assert.ok(output.packedExcerpts.get(result.url)?.includes('该例外仅适用于现有用户。'));
+  assert.deepEqual(output.citations, [{ url: result.url, title: '[1] 版本公告' }]);
+});
+
 test('reserves Exa evidence space around both required images and their history turn', () => {
   const image = { id: 'image', uri: 'file:///test.jpg', width: 100, height: 100, mimeType: 'image/jpeg' as const };
   const messages: ChatMessage[] = [

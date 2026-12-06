@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ChatMessage } from '../src/types';
+import { countTokens } from 'gpt-tokenizer';
+import { usableInputBudget } from '../src/lib/context';
 import { makeExaQuery } from '../src/lib/exa-search';
 import { researchWithExa } from '../src/lib/exa-research';
 
@@ -18,14 +20,16 @@ function mockResearch(answers: unknown[], batches: unknown[][], current = questi
   const calls: string[] = [];
   const queries: string[] = [];
   const inputs: unknown[] = [];
+  const instructions: string[] = [];
   const controller = new AbortController();
   const now = new Date(2026, 11, 3);
   const options: Parameters<typeof researchWithExa>[0] = {
     signal: controller.signal, apiKey: key, apiKeys: [key], now,
     plan: { ...makeExaQuery(current, [key], undefined, now), tokenBudget: 900 },
     messages: [turn(old), turn('已经查到乙市规定', 'assistant'), turn(current)],
-    async decide(_instructions, input) {
+    async decide(instruction, input) {
       calls.push('model');
+      instructions.push(instruction);
       inputs.push(input);
       return JSON.stringify(answers.shift());
     },
@@ -36,7 +40,7 @@ function mockResearch(answers: unknown[], batches: unknown[][], current = questi
       return Response.json({ results: batches.shift() });
     },
   };
-  return { calls, queries, inputs, options, controller };
+  return { calls, queries, inputs, instructions, options, controller };
 }
 
 test('uses recent user context, then selects relevant evidence and counts one search when evidence is sufficient', async () => {
@@ -44,10 +48,95 @@ test('uses recent user context, then selects relevant evidence and counts one se
   const response = await researchWithExa(run.options);
   assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
   assert.match(run.queries[0], /甲市.*2026.*生效/);
-  assert.doesNotMatch(JSON.stringify(run.inputs[0]), /已经查到乙市|mock-exa-secret/);
+  assert.doesNotMatch(JSON.stringify(run.inputs[0]), /mock-exa-secret/);
+  assert.doesNotMatch(JSON.stringify((run.inputs[0] as { recentUserQuestions: string[] }).recentUserQuestions), /已经查到乙市/);
+  assert.match(run.instructions[0], /assistant 内容只帮助识别.*不得覆盖用户条件/);
   assert.doesNotMatch(run.queries[0], /mock-exa-secret/);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }]);
+});
+
+test('resolves an implicit causal follow-up using the completed answer as an unverified event reference', async () => {
+  const current = '为什么输了这么多？';
+  const previous = '开拓者打灰熊最近的一场比赛是不是打输了？';
+  const answer = `开拓者在 2026 年 12 月 2 日以 88:102 输给灰熊。来源 [1]。${key}`;
+  const report = { ...target, title: '开拓者对灰熊比赛回顾', highlights: ['开拓者三分命中率低，灰熊获得更多二次进攻得分。'] };
+  const run = mockResearch([
+    { query: '2026 年 12 月 2 日 开拓者 灰熊 88:102 失利原因 核实比分', usesContext: true },
+    { sources: [1] },
+  ], [[report]], current);
+  run.options.messages = [turn(previous), turn(answer, 'assistant'), turn(current)];
+  const response = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('citations' in response);
+  assert.match(run.queries[0], /开拓者.*灰熊.*88:102/);
+  assert.match(run.queries[0], /为什么输了这么多/);
+  const intent = run.inputs[0] as { recentUserQuestions: string[]; recentConversation: { user: string; assistant?: string }[] };
+  assert.deepEqual(intent.recentUserQuestions, []);
+  assert.deepEqual(intent.recentConversation, [{ user: previous, assistant: answer.replace(key, '[已隐藏]') }]);
+  assert.doesNotMatch(JSON.stringify(run.inputs), /mock-exa-secret/);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+});
+
+test('resolves a semantic follow-up across topics and preserves a nearby bare version correction', async () => {
+  const docs = { ...target, title: 'React 19 迁移说明', highlights: ['React 19 迁移说明介绍 API 的变更原因。'] };
+  for (const [current, version] of [
+    ['为什么要改这么多？', 18], ['为什么要改这么多？', 19], ['Why did so much change?', 18], ['Why did so much change?', 19],
+  ] as const) {
+    const run = mockResearch([
+      { query: `React ${version} API 迁移变更原因`, usesContext: true }, { sources: [1] },
+    ], [[docs]], current);
+    run.options.messages = [turn('React 18 的 API 迁移说明'), turn('更正，改用 19'),
+      turn('React 19 的迁移需要修改调用方式。', 'assistant'), turn(current)];
+    const response = await researchWithExa({ ...run.options, optionalSearch: true });
+    if (version === 18) {
+      assert.deepEqual(response, { skippedSearch: true, skipReason: 'unresolved-query' });
+      assert.deepEqual(run.calls, ['model']);
+    } else {
+      assert.ok('citations' in response);
+      assert.match(run.queries[0], /React 19/);
+      assert.equal(run.queries.length, 1);
+    }
+  }
+});
+
+test('falls through to the full conversation when optional planning cannot resolve a contextual follow-up', async () => {
+  const current = '为什么输了这么多？';
+  const run = mockResearch([{ clarify: true }], [], current);
+  run.options.messages = [turn('刚才那场比赛结果如何？'), turn('主队以 88:102 失利。', 'assistant'), turn(current)];
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'unresolved-query' });
+  assert.deepEqual(run.calls, ['model']);
+});
+
+test('avoids a contextual search when a nearby bare correction cannot be linked to the rewritten topic', async () => {
+  const current = '为什么要改这么多？';
+  const run = mockResearch([{ query: 'Python 3.12 API 迁移变更原因', usesContext: true }], [], current);
+  run.options.messages = [turn('React 18 的 API 迁移说明'), turn('更正，改用 19'), turn(current)];
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'unresolved-query' });
+  assert.deepEqual(run.calls, ['model']);
+});
+
+test('clarifies a genuinely unspecified event without history and never reserves Exa usage', async () => {
+  const current = '为什么输了这么多？';
+  const run = mockResearch([{ clarify: true }], [], current);
+  run.options.messages = [turn(current)];
+  const response = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('clarification' in response);
+  assert.deepEqual(run.calls, ['model']);
+});
+
+test('bounds planner history by the input budget and excludes incomplete assistant answers', async () => {
+  const current = '为什么会这样？';
+  const run = mockResearch([{ clarify: true }], [], current);
+  run.options.messages = [turn('更早且无关的会话'), turn('旧回答', 'assistant'),
+    ...Array.from({ length: 3 }, (_, index) => [turn(`${index} 查询对象 ${'甲'.repeat(400)}`),
+      turn(`${'乙'.repeat(990)}${key}${'丙'.repeat(1000)}`, 'assistant')]).flat(),
+    { ...turn('尚未完成的回答', 'assistant'), status: 'cancelled' }, turn(current)];
+  const response = await researchWithExa({ ...run.options, optionalSearch: true, inputBudgetTokens: 2000 });
+  assert.deepEqual(response, { skippedSearch: true, skipReason: 'unresolved-query' });
+  assert.ok(countTokens(run.instructions[0]) + countTokens(JSON.stringify(run.inputs[0])) + 24 <= usableInputBudget(2000));
+  assert.match(JSON.stringify(run.inputs[0]), /2 查询对象/);
+  assert.doesNotMatch(JSON.stringify(run.inputs[0]), /更早且无关|尚未完成|mock-exa-secret/);
+  assert.deepEqual(run.calls, ['model']);
 });
 
 test('sends a self-contained terminology question directly to Exa and still reviews the evidence', async () => {
@@ -63,7 +152,13 @@ test('sends a self-contained terminology question directly to Exa and still revi
 
 test('lets the planner skip optional Exa requests without reserving quota', async () => {
   const run = mockResearch([{ skipSearch: true }], [], '给我举个类比，解释这段代码的作用');
-  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true });
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'not-needed' });
+  assert.deepEqual(run.calls, ['model']);
+});
+
+test('reports an unavailable Exa plan separately from an intentional skip', async () => {
+  const run = mockResearch([null], []);
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'planning-failed' });
   assert.deepEqual(run.calls, ['model']);
 });
 
@@ -146,6 +241,51 @@ test('accepts direct coverage and flags unsupported claims if the Exa budget pre
     assert.equal(requests, covered ? 1 : 2);
     assert.equal(run.queries.length, 1);
   }
+});
+
+test('uses the one supplemental lookup for the highest-priority missing check', async () => {
+  const current = '新版工具支持哪些环境？';
+  const checks = ['正式支持的桌面系统', '移动设备使用限制', '离线使用限制'];
+  const run = mockResearch([
+    { query: current, checks },
+    { sources: [1], coverage: [null, null, null], focus: '其他潜在限制' },
+    { sources: [1], coverage: [null, null, null], focus: '' },
+  ], [[target], [wrong]], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.ok(run.queries[1].endsWith(`只补查：${checks[0]}`));
+  assert.doesNotMatch(run.queries[1].split('只补查：')[1], /移动设备|离线|其他潜在限制/);
+  assert.equal(run.queries.length, 2);
+});
+
+test('requires retrieved quote coverage before clearing a gap discovered during review', async () => {
+  const current = '新版工具支持哪些环境？';
+  const gap = '新版工具离线环境支持范围';
+  const primary = { ...target, highlights: ['新版工具支持 Windows 和 macOS。'] };
+  const secondary = { ...wrong, highlights: ['新版工具的离线使用尚未提供。'] };
+  for (const covered of [true, false]) {
+    const run = mockResearch([
+      { query: current },
+      { sources: [1], focus: gap },
+      { sources: [1, 2], coverage: covered ? [{ id: 2, quote: secondary.highlights[0] }] : [], focus: '' },
+    ], [[primary], [secondary]], current);
+    const result = await researchWithExa(run.options);
+    assert.ok('citations' in result);
+    assert.deepEqual((run.inputs[2] as { checks: string[] }).checks, [gap]);
+    assert.deepEqual(result.unverifiedChecks, covered ? [] : [gap]);
+  }
+});
+
+test('ignores a reviewer focus that conflicts with the requested platform', async () => {
+  const current = '查某工具 PS5 版本支持范围，排除 PC 版';
+  const source = { ...target, title: '某工具 PS5 支持范围', highlights: ['某工具支持 PS5。'] };
+  const run = mockResearch([
+    { query: current }, { sources: [1], focus: 'PC 版支持范围' },
+  ], [[source]], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.equal(run.queries.length, 1);
+  assert.deepEqual(result.unverifiedChecks, []);
 });
 
 test('reports a gap discovered during review beyond the original checks', async () => {
@@ -311,7 +451,7 @@ test('reads a selected page by URL, reviews its newer evidence and avoids unnece
   const source = { ...target, url: `${target.url}#article`, highlights: ['甲市公布新版规定，施行日见正文。'] };
   const latest = '甲市新版交通规定第十条：自 2026 年 12 月 15 日起施行。';
   const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [2], open: [2, 1], focus: '具体生效日期' },
-    { sources: [2] }], [[wrong, source]]);
+    { sources: [2], coverage: [{ id: 2, quote: latest }] }], [[wrong, source]]);
   const search = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => {
     if (!url.endsWith('/contents')) return search(url, request);
@@ -331,11 +471,12 @@ test('reads a selected page by URL, reviews its newer evidence and avoids unnece
   assert.ok(JSON.stringify(run.inputs.at(-1)).includes(latest));
   assert.ok(response.evidence.includes(latest));
   assert.equal(response.pageRead, 'fresh');
+  assert.deepEqual(response.unverifiedChecks, []);
 });
 
 test('keeps cached and unavailable source status distinct, with no invented citation for another URL', async () => {
   const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1, 2], open: [1, 2], focus: '具体生效日期' },
-    { sources: [1, 2] }], [[target, wrong]]);
+    { sources: [1, 2], coverage: [{ id: 1, quote: target.highlights[0] }] }], [[target, wrong]]);
   const search = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => url.endsWith('/contents') ? Response.json({
     results: [target, { ...wrong, url: 'https://unrequested.example/' }],
@@ -351,7 +492,8 @@ test('keeps cached and unavailable source status distinct, with no invented cita
 
 test('can search for a missing fact after reading pages and caps both actions', async () => {
   const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '生效日期' },
-    { sources: [1], open: [1], focus: '过渡期豁免' }, { sources: [1, 2], open: [2], focus: '更新公告' }], [[target], [wrong]]);
+    { sources: [1], coverage: [{ id: 1, quote: target.highlights[0] }], open: [1], focus: '过渡期豁免' },
+    { sources: [1, 2], coverage: [{ id: 1, quote: target.highlights[0] }], open: [2], focus: '更新公告' }], [[target], [wrong]]);
   const search = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => {
     if (!url.endsWith('/contents')) return search(url, request);

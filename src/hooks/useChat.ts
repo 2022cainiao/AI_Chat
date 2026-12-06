@@ -344,6 +344,7 @@ export function useChat() {
     existingMemory: ConversationMemory | undefined,
     preparedContext: PreparedContext,
     webSearch: ReplySearch,
+    searchFallback: WebSearch | undefined,
     exaPlan?: ReturnType<typeof makeExaQuery> & { tokenBudget: number },
     reuse?: SearchEvidence,
     previousReply?: ChatMessage,
@@ -353,7 +354,7 @@ export function useChat() {
     setBusy(true);
     setError('');
     setRetryEvidence(undefined);
-    let searchResult: WebSearch | undefined = webSearch !== 'off' || reuse ? { status: 'pending' } : undefined;
+    let searchResult: WebSearch | undefined = searchFallback ?? (webSearch !== 'off' || reuse ? { status: 'pending' } : undefined);
     const reply: ChatMessage = {
       id: previousReply?.id ?? createId(), role: 'assistant', content: '', status: 'streaming',
       provider: settings.provider, model: settings.model,
@@ -402,15 +403,15 @@ export function useChat() {
         });
         if ('clarification' in result) {
           content = result.clarification;
-          searchResult = { status: 'skipped' };
+          searchResult = { status: 'failed' };
           updateReply(retainedReply
             ? { status: 'error', error: content }
             : { ...generatedReply(), status: 'complete' });
           return;
         }
         if ('skippedSearch' in result) {
-          searchResult = undefined;
-          if (!retainedReply) updateReply({ webSearch: undefined });
+          searchResult = { status: result.skipReason === 'not-needed' ? 'skipped' : 'failed' };
+          if (!retainedReply) updateReply({ webSearch: searchResult });
         } else {
           evidence = { result, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
         }
@@ -487,6 +488,7 @@ export function useChat() {
 
   function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, requestedSearch: ReplySearch, evidence?: SearchEvidence) {
     let webSearch = requestedSearch;
+    let searchFallback: WebSearch | undefined;
     const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
     const nativeSearch = webSearch !== 'off' && !exaQuestion && Boolean(getWebSearchEndpoint(settings));
     if (!exaQuestion && !nativeSearch) {
@@ -505,6 +507,7 @@ export function useChat() {
       } catch (cause) {
         if (webSearch === 'required') throw cause;
         webSearch = 'off';
+        searchFallback = { status: 'failed' };
       }
     }
     if (nativeSearch) {
@@ -513,11 +516,12 @@ export function useChat() {
       } catch (cause) {
         if (webSearch === 'required') throw cause;
         webSearch = 'off';
+        searchFallback = { status: 'failed' };
         context = prepareContext(messages, settings, memory);
       }
     }
     assertImageCompatibility(settings, context.messages);
-    return { context, exaPlan, webSearch };
+    return { context, exaPlan, webSearch, searchFallback };
   }
 
   function send(content: string, image?: ImageAttachment, questionMode?: QuestionMode): boolean {
@@ -536,13 +540,13 @@ export function useChat() {
     const messages = [...(current?.messages ?? []), message];
     const enabled = searchPreference ?? Boolean(questionMode && QUESTION_MODES[questionMode].useSearch);
     const search = resolveReplySearch(settings.provider, exaEnabled, enabled, message.content);
-    const { context, exaPlan, webSearch } = prepareReply(messages, current?.memory, search);
+    const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
       updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
       setDraftModel(undefined);
     }
-    void generateReply(conversationId, messages, current?.memory, context, webSearch, exaPlan);
+    void generateReply(conversationId, messages, current?.memory, context, webSearch, searchFallback, exaPlan);
     return true;
   }
 
@@ -555,14 +559,15 @@ export function useChat() {
     const lastMessage = current?.messages.at(-1);
     if (current && lastMessage?.role === 'assistant' && (
       ['error', 'cancelled'].includes(lastMessage.status) ||
-      (mode === 'search' && lastMessage.status === 'complete' && lastMessage.webSearch?.status === 'skipped')
+      (mode === 'search' && lastMessage.status === 'complete' &&
+        (lastMessage.webSearch?.status === 'skipped' || lastMessage.webSearch?.status === 'failed'))
     )) {
       const messages = current.messages.slice(0, -1);
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
       const search = resolveReplySearch(settings.provider, exaEnabled, mode === 'search', '', true);
-      const { context, exaPlan, webSearch } = prepareReply(messages, current.memory, search, reuse);
-      void generateReply(current.id, messages, current.memory, context, webSearch, exaPlan, reuse, lastMessage);
+      const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current.memory, search, reuse);
+      void generateReply(current.id, messages, current.memory, context, webSearch, searchFallback, exaPlan, reuse, lastMessage);
     }
   }
 

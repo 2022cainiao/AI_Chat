@@ -382,7 +382,8 @@ export function ChatScreen(props: Props) {
                   {item.role === 'assistant' && item.status !== 'streaming' && item.content.trim() ? (
                     <CopyReplyButton content={item.content} onError={setActionError} />
                   ) : null}
-                  {!busy && index === 0 && item.status === 'complete' && item.webSearch?.status === 'skipped' && searchAvailable ? (
+                  {!busy && index === 0 && item.role === 'assistant' && item.status === 'complete' &&
+                    (item.webSearch?.status === 'skipped' || item.webSearch?.status === 'failed') && searchAvailable ? (
                     <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
                       <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>联网重试</Text>
                     </Pressable>

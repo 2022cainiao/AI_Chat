@@ -69,6 +69,24 @@ function readExcerpt(highlights: unknown, apiKeys: readonly string[], limit: num
   return clipExcerpt(redactSecrets(text, apiKeys).trim(), limit);
 }
 
+function clipSupportingExcerpt(excerpt: string, limit: number, quotes: readonly string[]) {
+  const clipped = clipExcerpt(excerpt, limit);
+  if (quotes.every((quote) => clipped.includes(quote))) return clipped;
+  const ranges = quotes.filter((quote) => quote && excerpt.includes(quote)).map((quote) => {
+    const offset = excerpt.indexOf(quote);
+    return { start: Math.max(0, offset - 60), end: Math.min(excerpt.length, offset + quote.length + 100) };
+  }).sort((left, right) => left.start - right.start);
+  if (!ranges.length) return clipped;
+  const passages: typeof ranges = [];
+  for (const range of ranges) {
+    const previous = passages.at(-1);
+    if (previous && range.start <= previous.end) previous.end = Math.max(previous.end, range.end);
+    else passages.push({ ...range });
+  }
+  const focused = passages.map(({ start, end }) => `${start ? '…' : ''}${excerpt.slice(start, end)}${end < excerpt.length ? '…' : ''}`).join('\n');
+  return clipExcerpt(focused, limit);
+}
+
 function sourceIdentity(href: string): string {
   const url = new URL(href);
   url.hash = '';
@@ -124,7 +142,7 @@ export function readExaCandidates(payload: unknown, apiKeys: readonly string[], 
   return candidates;
 }
 
-export function buildExaEvidence(candidates: ExaSource[], question: string, tokenBudget = MAX_EVIDENCE_TOKENS, reviewed?: ExaSource[], requestedPages = 0) {
+export function buildExaEvidence(candidates: ExaSource[], question: string, tokenBudget = MAX_EVIDENCE_TOKENS, reviewed?: ExaSource[], requestedPages = 0, supportingQuotes?: ReadonlyMap<string, readonly string[]>) {
   if (!candidates.length) throw new Error('Exa 没有找到可用的网页摘录，可以调整问题或改用普通回复。');
   const selected = (reviewed ?? selectRelevantSources(question, candidates, MAX_SOURCES)).slice(0, MAX_SOURCES).filter((entry, index, sources) => {
     const passage = passageIdentity(entry.excerpt);
@@ -153,7 +171,8 @@ export function buildExaEvidence(candidates: ExaSource[], question: string, toke
     for (const { title: evidenceTitle, domain: evidenceDomain, minimumExcerpt } of variants) {
       let limit = Math.min(excerpt.length, pageStatus && pageStatus !== 'unavailable' ? MAX_PAGE_EXCERPT_LENGTH : MAX_EXCERPT_LENGTH);
       while (true) {
-        const item = { source, title: evidenceTitle, domain: evidenceDomain, date, pageStatus, excerpt: clipExcerpt(excerpt, limit) };
+        const item = { source, title: evidenceTitle, domain: evidenceDomain, date, pageStatus,
+          excerpt: clipSupportingExcerpt(excerpt, limit, supportingQuotes?.get(url) ?? []) };
         const nextTokens = countTokens(serialize([...evidence, item]));
         if (nextTokens - usedTokens <= allowance) {
           evidence.push(item);
