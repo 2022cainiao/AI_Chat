@@ -127,6 +127,16 @@ test('filters explicit console and mobile platform conflicts without rejecting a
   assert.deepEqual(mobileSources.map(({ url }) => url), [entries[2].url, entries[3].url]);
 });
 
+test('extracts the requested city independently of leading search instructions', () => {
+  const entries = ['甲市', '乙市'].map((city, index) => ({
+    ...result, url: `https://example.org/notice/${index}`, title: `${city}交通规定`, highlights: [`${city}新版交通规定生效日期。`],
+  }));
+  for (const prefix of ['', '请联网查', '帮我上网查询一下：', '联网 帮我 搜索 ']) {
+    const sources = readExaCandidates({ results: entries }, keys, `${prefix}甲市新版交通规定什么时候生效`);
+    assert.deepEqual(sources.map(({ url }) => url), [entries[0].url]);
+  }
+});
+
 test('keeps different decimal figures available for comparison outside a versioned search', () => {
   const entries = [
     { ...result, title: '汇率 7.25', url: 'https://example.org/rate', highlights: ['汇率 7.25'] },

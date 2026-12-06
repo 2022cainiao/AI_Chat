@@ -27,6 +27,7 @@ const PLATFORM_NAMES = [
 const VERSION = /(?:\b(?:v(?:ersion\s*)?|patch\s*|(?:react|vue|typescript|python|node(?:\.js)?)\s+v?)|版本\s*|补丁\s*)(\d{1,3}(?:\.\d+){0,2})(?!\d|\.\d)\b/giu;
 const DOTTED_VERSION = /(?:^|[^\d.])\b(\d{1,3}(?:\.\d+){1,2})(?!\d|\.\d)\b(?!\s*(?:[%‰年月日]|个百分点|元|美元|公里|km\b))/gu;
 const EXCLUSION = /(?:不(?:要|考虑|包含|包括|接受|看|查)|排除|\b(?:exclude|excluding|except)\b)/iu;
+const SEARCH_REQUEST_PREFIX = /^[ \t]*(?:请[ \t]*)?(?:(?:帮我|给我)[ \t]*)?(?:(?:联网|上网)[ \t]*(?:(?:帮我|给我)[ \t]*)?)?(?:查询|查找|搜索|检索|核实|查|搜)[ \t]*(?:一下[ \t]*)?[：:]?[ \t]*/gmu;
 
 export function explicitVersions(value: string, allowDotted = false): string[] {
   const text = normalize(value);
@@ -53,7 +54,7 @@ export function conflictsWithSearchScope(question: string, title: string, excerp
       !requestedPlatforms[0].test(excerpt)) return true;
 
   const cities = (value: string) => [...new Set(Array.from(value.matchAll(/(?:^|[\s、，,。)）])(?:仅限|限定|只查|查找|查询|查|在)?([\p{Script=Han}]{1,5}?市)(?!场|民|区|政)/gu), ([, city]) => city))];
-  const locations = cities(question);
+  const locations = cities(question.replace(SEARCH_REQUEST_PREFIX, ''));
   const titleLocations = cities(title);
   if (locations.length === 1 && titleLocations.length && !titleLocations.includes(locations[0]) &&
       !excerpt.includes(locations[0])) return true;
