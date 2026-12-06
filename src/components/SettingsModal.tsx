@@ -461,7 +461,9 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <View style={styles.capability}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>中转站联网搜索</Text>
-                  <Text style={styles.hint}>中转站和所选模型支持 /responses 的 web_search 时开启。联网请求使用此处配置的地址、Key 和模型，可能增加 API 用量。</Text>
+                  <Text style={styles.hint}>{exa.enabled && exa.hasKey
+                    ? '当前使用下方的 Exa 独立搜索。此开关在关闭 Exa 后生效。'
+                    : '中转站和所选模型支持 /responses 的 web_search 时开启。联网请求使用此处配置的地址、Key 和模型，可能增加 API 用量。'}</Text>
                 </View>
                 <Switch
                   accessibilityLabel="启用中转站联网搜索" value={draft.relayWebSearch} disabled={pending}
@@ -476,8 +478,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             <View style={styles.exaSection}>
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
-                  <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · Exa 联网搜索</Text>
-                  <Text style={styles.hint}>模型用本条问题和少量近期提问生成查询。每条消息最多补查一次、读取两个原页。每个 Exa 请求计入月度上限，原页读取在 Exa 账单按页计费，改写和核对使用模型额度。</Text>
+                  <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
+                  <Text style={styles.hint}>开启并保存后，Exa 负责查网页，当前模型根据资料作答。聊天模型和 Exa 各用自己的 Key。模型按需搜索，也可明确要求联网。每条消息最多补查一次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
                   accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}

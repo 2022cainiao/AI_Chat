@@ -119,12 +119,17 @@ test('routes OpenAI native search by question intent', () => {
   assert.equal(resolveReplySearch('openai', false, true, '请不要联网，告诉我最新的比分'), 'off');
 });
 
-test('leaves normal DeepSeek and Exa search decisions to the model and routes manual retries', () => {
-  for (const question of ['什么是闭包？', '今天的 NBA 战况', '请联网查这条消息']) {
+test('leaves ordinary Exa searches to the model and honors explicit search requests', () => {
+  for (const question of ['什么是闭包？', '今天的 NBA 战况', '为什么输了这么多？']) {
     assert.equal(resolveReplySearch('deepseek', false, true, question), 'auto');
     assert.equal(resolveReplySearch('openai', true, true, question), 'auto');
     assert.equal(resolveReplySearch('deepseek', true, true, question), 'auto');
   }
+  assert.equal(resolveReplySearch('openai', true, true, '请联网查开拓者下一场比赛'), 'required');
+  assert.equal(resolveReplySearch('deepseek', true, true, 'Please search the web for the official schedule'), 'required');
+  assert.equal(resolveReplySearch('openai', true, true, '翻译这句话：请联网查比分'), 'auto');
+  assert.equal(resolveReplySearch('openai', true, false, '请联网查开拓者下一场比赛'), 'off');
+  assert.equal(resolveReplySearch('deepseek', false, true, '请联网查这条消息'), 'auto');
   assert.equal(resolveReplySearch('deepseek', false, true, '请不要联网，解释这段代码'), 'off');
   assert.equal(resolveReplySearch('openai', true, true, '请不要联网，解释这段代码'), 'off');
   assert.equal(resolveReplySearch('openai', false, true, '', true), 'required');

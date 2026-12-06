@@ -445,6 +445,9 @@ export function useChat() {
         exaEvidence: evidence?.result.evidence,
         unverifiedSearchChecks: evidence?.result.unverifiedChecks,
         requireSearch: webSearch === 'required',
+        instructions: searchResult?.status === 'failed'
+          ? '本次未取得可用于核实问题的网页资料。可以根据对话内容作答。对依赖最新外部信息的结论，说明哪些细节仍无法核实。'
+          : undefined,
         signal: controller.signal,
         onContext(context) {
           replyContext = context;

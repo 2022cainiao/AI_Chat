@@ -134,7 +134,9 @@ export function ChatScreen(props: Props) {
   const [showLatest, setShowLatest] = useState(false);
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
-  const searchAvailable = configured && (usingExa || Boolean(getWebSearchEndpoint(settings)));
+  const nativeSearch = usingExa ? undefined : getWebSearchEndpoint(settings);
+  const searchAvailable = configured && (usingExa || Boolean(nativeSearch));
+  const searchLabel = usingExa ? 'Exa 按需联网' : nativeSearch?.relay ? '中转站按需联网' : '按需联网已开启';
   const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
   const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
@@ -466,13 +468,13 @@ export function ChatScreen(props: Props) {
               </Pressable>
             ) : null}
             <Pressable
-              accessibilityRole="switch" accessibilityLabel="联网搜索" accessibilityState={{ checked: searchEnabled, disabled: busy }}
+              accessibilityRole="switch" accessibilityLabel={searchEnabled && searchAvailable ? searchLabel : '联网搜索'} accessibilityState={{ checked: searchEnabled, disabled: busy }}
               style={[styles.searchToggle, searchEnabled && searchAvailable && styles.searchActive]} disabled={busy}
               onPress={toggleSearch}
             >
               <Ionicons name="globe-outline" size={17} color={searchAvailable ? colors.primary : colors.muted} />
               <Text style={[styles.searchText, !searchAvailable && styles.footer]}>
-                {searchEnabled && !searchAvailable ? '联网暂不可用' : searchEnabled ? '按需联网已开启' : '联网搜索'}
+                {searchEnabled && !searchAvailable ? '联网暂不可用' : searchEnabled ? searchLabel : '联网搜索'}
               </Text>
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">

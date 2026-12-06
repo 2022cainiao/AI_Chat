@@ -5,6 +5,7 @@ import { countTokens } from 'gpt-tokenizer';
 import { usableInputBudget } from '../src/lib/context';
 import { makeExaQuery } from '../src/lib/exa-search';
 import { researchWithExa } from '../src/lib/exa-research';
+import { resolveReplySearch } from '../src/lib/search-intent';
 
 const key = 'mock-exa-secret';
 const question = '那什么时候生效？';
@@ -154,6 +155,17 @@ test('lets the planner skip optional Exa requests without reserving quota', asyn
   const run = mockResearch([{ skipSearch: true }], [], '给我举个类比，解释这段代码的作用');
   assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'not-needed' });
   assert.deepEqual(run.calls, ['model']);
+});
+
+test('performs an explicitly requested Exa search even when the planner returns a skip', async () => {
+  const current = '请联网查甲市新版交通规定什么时候生效';
+  const run = mockResearch([{ skipSearch: true }, { sources: [1] }], [[target]], current);
+  const intent = resolveReplySearch('openai', true, true, current);
+  const result = await researchWithExa({ ...run.options, optionalSearch: intent === 'auto' });
+  assert.equal(intent, 'required');
+  assert.ok('citations' in result);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+  assert.match(run.queries[0], /甲市新版交通规定/);
 });
 
 test('reports an unavailable Exa plan separately from an intentional skip', async () => {

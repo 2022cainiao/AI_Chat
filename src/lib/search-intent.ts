@@ -15,9 +15,11 @@ export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enab
   const question = text.trim();
   if (!enabled || (!retry && NO_SEARCH.test(question))) return 'off';
   if (retry) return provider === 'deepseek' && !usingExa ? 'auto' : 'required';
-  if (usingExa || provider === 'deepseek') return 'auto';
-  if (LOCAL_EDIT.test(question)) return 'off';
-  if (EXPLICIT_SEARCH.test(question) || CURRENT_INFORMATION.test(question)) return 'required';
+  if (provider === 'deepseek' && !usingExa) return 'auto';
+  if (LOCAL_EDIT.test(question)) return usingExa ? 'auto' : 'off';
+  if (EXPLICIT_SEARCH.test(question)) return 'required';
+  if (usingExa) return 'auto';
+  if (CURRENT_INFORMATION.test(question)) return 'required';
   if (CONCEPT.test(question) && !NEEDS_CONTEXT.test(question)) return 'off';
   return 'auto';
 }
