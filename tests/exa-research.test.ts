@@ -4,7 +4,8 @@ import type { ChatMessage } from '../src/types';
 import { countTokens } from 'gpt-tokenizer';
 import { usableInputBudget } from '../src/lib/context';
 import { makeExaQuery } from '../src/lib/exa-search';
-import { researchWithExa } from '../src/lib/exa-research';
+import { MAX_EXA_SEARCHES, researchWithExa } from '../src/lib/exa-research';
+import type { ExaProgress } from '../src/lib/exa-research';
 import { resolveReplySearch } from '../src/lib/search-intent';
 
 const key = 'mock-exa-secret';
@@ -189,7 +190,7 @@ test('keeps planning for versioned, time-sensitive or ambiguous questions', asyn
   }
 });
 
-test('counts each search before sending, retests combined evidence, and limits supplemental search to one', async () => {
+test('counts each search before sending and avoids retrying the same uncovered check', async () => {
   const report = { ...target, url: 'https://example.org/report', title: '甲市交通规定发布', highlights: ['甲市发布了新版交通规定。'] };
   const run = mockResearch([{ query: '甲市 2026 新版交通规定' }, { sources: [2], focus: '实施公告 生效日期' },
     { sources: [2, 1], focus: '另一个问题' }], [[wrong, report], [target, report]]);
@@ -255,19 +256,42 @@ test('accepts direct coverage and flags unsupported claims if the Exa budget pre
   }
 });
 
-test('uses the one supplemental lookup for the highest-priority missing check', async () => {
+test('searches unresolved checks individually by priority, even when a lookup has no new results', async () => {
   const current = '新版工具支持哪些环境？';
   const checks = ['正式支持的桌面系统', '移动设备使用限制', '离线使用限制'];
   const run = mockResearch([
     { query: current, checks },
     { sources: [1], coverage: [null, null, null], focus: '其他潜在限制' },
-    { sources: [1], coverage: [null, null, null], focus: '' },
-  ], [[target], [wrong]], current);
+  ], [[target], [], [], []], current);
+  const progress: ExaProgress[] = [];
+  run.options.onProgress = (snapshot) => progress.push(snapshot);
   const result = await researchWithExa(run.options);
   assert.ok('citations' in result);
-  assert.ok(run.queries[1].endsWith(`只补查：${checks[0]}`));
-  assert.doesNotMatch(run.queries[1].split('只补查：')[1], /移动设备|离线|其他潜在限制/);
-  assert.equal(run.queries.length, 2);
+  assert.deepEqual(run.queries.slice(1).map((query) => query.split('只补查：')[1]), checks);
+  assert.equal(run.queries.length, MAX_EXA_SEARCHES);
+  assert.deepEqual(result.unverifiedChecks, [...checks, '其他潜在限制']);
+  assert.equal(progress[0].phase, 'planning');
+  assert.deepEqual(progress.filter(({ phase }) => phase === 'searching').map(({ activities }) => activities.at(-1)?.label), run.queries);
+  assert.deepEqual(progress.at(-1)?.activities.map(({ status }) => status), ['done', 'done', 'done', 'done']);
+  assert.equal(run.calls.filter((call) => call === 'reserve').length, MAX_EXA_SEARCHES);
+});
+
+test('reviews evidence between lookups and skips a second check resolved by the same source', async () => {
+  const current = '新版工具支持哪些环境？';
+  const checks = ['正式支持的桌面系统', '移动设备使用限制', '离线使用限制'];
+  const desktop = { ...target, title: '新版工具桌面版公告', highlights: ['桌面版支持 Windows 与 macOS。'] };
+  const guide = { ...wrong, title: '新版工具移动端和离线指南', highlights: ['移动设备可以使用，离线模式将在后续版本开放。'] };
+  const run = mockResearch([
+    { query: current, checks },
+    { sources: [1], coverage: [{ id: 1, quote: desktop.highlights[0] }, null, null] },
+    { sources: [1, 2], coverage: [{ id: 1, quote: desktop.highlights[0] },
+      { id: 2, quote: '移动设备可以使用' }, { id: 2, quote: '离线模式将在后续版本开放' }] },
+  ], [[desktop], [guide]], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.deepEqual(result.unverifiedChecks, []);
+  assert.deepEqual(run.queries.slice(1).map((query) => query.split('只补查：')[1]), [checks[1]]);
+  assert.deepEqual(result.citations.map(({ url }) => url), [desktop.url, guide.url]);
 });
 
 test('requires retrieved quote coverage before clearing a gap discovered during review', async () => {
@@ -459,6 +483,26 @@ test('cancelling during review prevents supplemental search and answer generatio
   assert.equal(run.queries.length, 1);
 });
 
+test('marks a cancelled supplemental lookup and makes no further requests', async () => {
+  const current = '新版工具支持哪些环境？';
+  const run = mockResearch([
+    { query: current, checks: ['桌面支持范围', '移动端限制'] },
+    { sources: [1], coverage: [null, null] },
+  ], [[target]], current);
+  const progress: ExaProgress[] = [];
+  run.options.onProgress = (snapshot) => progress.push(snapshot);
+  const fetchSearch = run.options.fetchSearch;
+  run.options.fetchSearch = async (url, init) => {
+    if (!run.queries.length) return fetchSearch(url, init);
+    run.controller.abort();
+    assert.equal(init.signal?.aborted, true);
+    return Response.json({ results: [] });
+  };
+  await assert.rejects(researchWithExa(run.options), { name: 'AbortError' });
+  assert.equal(run.calls.filter((call) => call === 'reserve').length, 2);
+  assert.deepEqual(progress.at(-1)?.activities.map(({ status }) => status), ['done', 'stopped']);
+});
+
 test('reads a selected page by URL, reviews its newer evidence and avoids unnecessary supplemental search', async () => {
   const source = { ...target, url: `${target.url}#article`, highlights: ['甲市公布新版规定，施行日见正文。'] };
   const latest = '甲市新版交通规定第十条：自 2026 年 12 月 15 日起施行。';
@@ -505,7 +549,7 @@ test('keeps cached and unavailable source status distinct, with no invented cita
 test('can search for a missing fact after reading pages and caps both actions', async () => {
   const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '生效日期' },
     { sources: [1], coverage: [{ id: 1, quote: target.highlights[0] }], open: [1], focus: '过渡期豁免' },
-    { sources: [1, 2], coverage: [{ id: 1, quote: target.highlights[0] }], open: [2], focus: '更新公告' }], [[target], [wrong]]);
+    { sources: [1, 2], coverage: [{ id: 1, quote: target.highlights[0] }, null], open: [2], focus: '更新公告' }], [[target], [wrong]]);
   const search = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => {
     if (!url.endsWith('/contents')) return search(url, request);

@@ -20,10 +20,11 @@ import { refreshConversationMemory } from '../lib/memory';
 import { QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
 import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput } from '../lib/web-search';
-import { resolveReplySearch } from '../lib/search-intent';
+import { resolveReplySearch, searchRetryFailure } from '../lib/search-intent';
 import type { ReplySearch } from '../lib/search-intent';
 import { exaEvidenceBudget, makeExaQuery } from '../lib/exa-search';
 import { researchWithExa } from '../lib/exa-research';
+import type { ExaProgress } from '../lib/exa-research';
 import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
@@ -63,6 +64,8 @@ export function useChat() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [retryEvidence, setRetryEvidence] = useState<RetryEvidence>();
+  const [exaProgress, setExaProgress] = useState<(ExaProgress & { replyId: string; conversationId: string })>();
+  const [retainedReplyId, setRetainedReplyId] = useState<string>();
   const request = useRef<AbortController | null>(null);
   const flushStream = useRef<(() => void) | null>(null);
   const savingProvider = useRef(false);
@@ -349,17 +352,20 @@ export function useChat() {
     reuse?: SearchEvidence,
     previousReply?: ChatMessage,
   ) {
+    const previousEvidence = previousReply ? reusableEvidence(latestConversation.current) : undefined;
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     setError('');
     setRetryEvidence(undefined);
+    setExaProgress(undefined);
     let searchResult: WebSearch | undefined = searchFallback ?? (webSearch !== 'off' || reuse ? { status: 'pending' } : undefined);
     const reply: ChatMessage = {
       id: previousReply?.id ?? createId(), role: 'assistant', content: '', status: 'streaming',
       provider: settings.provider, model: settings.model,
     };
     const retainedReply = previousReply?.content.trim() ? previousReply : undefined;
+    setRetainedReplyId(retainedReply?.id);
     function updateReply(update: Partial<ChatMessage>) {
       updateConversation((current) => current?.id === conversationId
         ? { ...current, updatedAt: Date.now(), messages: current.messages.map((message) => message.id === reply.id ? { ...message, ...update } : message) }
@@ -383,7 +389,7 @@ export function useChat() {
     function flush() {
       clearTimeout(updateTimer);
       updateTimer = undefined;
-      if (displayedContent === content || (!displayedContent && !content.trim())) return;
+      if (retainedReply || displayedContent === content || (!displayedContent && !content.trim())) return;
       displayedContent = content;
       updateReply(generatedReply());
     }
@@ -395,18 +401,19 @@ export function useChat() {
           fetchSearch: fetch, plan: exaPlan, messages, apiKey: exa.apiKey,
           apiKeys: configuredKeys(), signal: controller.signal, inputBudgetTokens: settings.inputBudgetTokens,
           optionalSearch: webSearch === 'auto',
+          onProgress: (progress) => setExaProgress({ ...progress, conversationId, replyId: reply.id }),
           decide: (instructions, input, signal) => requestSearchDecision(settings, instructions, input, signal),
           async reserve() {
             const usage = await recordExaSearch(exa.monthlyLimit, controller.signal);
             setExaUsage(usage);
           },
         });
+        setExaProgress((progress) => progress && { ...progress, phase: undefined });
         if ('clarification' in result) {
+          if (retainedReply) throw new Error(result.clarification);
           content = result.clarification;
           searchResult = { status: 'failed' };
-          updateReply(retainedReply
-            ? { status: 'error', error: content }
-            : { ...generatedReply(), status: 'complete' });
+          updateReply({ ...generatedReply(), status: 'complete' });
           return;
         }
         if ('skippedSearch' in result) {
@@ -437,6 +444,7 @@ export function useChat() {
         }
       }
       controller.signal.throwIfAborted();
+      const nativeSearch = webSearch !== 'off' && !exaPlan && !evidence;
       await requestCompletion({
         settings,
         messages,
@@ -445,8 +453,8 @@ export function useChat() {
         exaEvidence: evidence?.result.evidence,
         unverifiedSearchChecks: evidence?.result.unverifiedChecks,
         requireSearch: webSearch === 'required',
-        instructions: searchResult?.status === 'failed'
-          ? '本次未取得可用于核实问题的网页资料。可以根据对话内容作答。对依赖最新外部信息的结论，说明哪些细节仍无法核实。'
+        instructions: !nativeSearch && !evidence
+          ? '当前请求未附网页检索资料。对需要核实的新闻与实时事件，前文助手的说法仅用于理解指代，不能当作证据。缺乏依据时说明无法核实，勿补写姓名、日期、地点、事件细节或引用编号。可根据用户提供的材料说明已知内容。'
           : undefined,
         signal: controller.signal,
         onContext(context) {
@@ -456,10 +464,11 @@ export function useChat() {
         onDelta(text) {
           if (controller.signal.aborted) return;
           content += text;
+          if (retainedReply) return;
           if (!displayedContent) flush();
           else if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
         },
-        onWebSearch: webSearch !== 'off' && !exaPlan && !evidence ? (result) => {
+        onWebSearch: nativeSearch ? (result) => {
           clearTimeout(updateTimer);
           updateTimer = undefined;
           content = result.content;
@@ -467,24 +476,32 @@ export function useChat() {
         } : undefined,
       });
       controller.signal.throwIfAborted();
+      if (retainedReply && webSearch !== 'off') {
+        const failure = searchRetryFailure(searchResult);
+        if (failure) throw new Error(failure);
+      }
       if (!content.trim()) throw new Error('模型没有返回可显示的文字，可以重试。');
       updateReply({ ...generatedReply(), status: 'complete' });
     } catch (cause) {
-      if (evidence && evidence.expiresAt > Date.now()) {
-        setRetryEvidence({ ...evidence, conversationId, replyId: reply.id, profile, exa, model: settings.model });
+      const availableEvidence = [evidence, previousEvidence].find((candidate) => candidate && candidate.expiresAt > Date.now());
+      if (availableEvidence) {
+        setRetryEvidence({ ...availableEvidence, conversationId, replyId: reply.id, profile, exa, model: settings.model });
       }
       const stopped = controller.signal.aborted;
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
+      const failure = stopped ? '已停止生成，可以重试。'
+        : cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。';
       updateReply({
-        ...(retainedReply && !displayedContent && !content.trim() ? retainedReply : generatedReply()),
+        ...(retainedReply ?? generatedReply()),
         status: stopped ? 'cancelled' : 'error',
-        error: stopped ? '已停止生成，可以重试。'
-          : cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。',
+        error: `${evidence && !stopped ? '已取得网页资料，生成回复失败。' : ''}${failure}${retainedReply ? '已保留上次回复。' : ''}`,
       });
     } finally {
       clearTimeout(updateTimer);
       flushStream.current = null;
       request.current = null;
+      setExaProgress((progress) => progress?.phase ? { ...progress, phase: undefined } : progress);
+      setRetainedReplyId(undefined);
       setBusy(false);
     }
   }
@@ -566,6 +583,7 @@ export function useChat() {
         (lastMessage.webSearch?.status === 'skipped' || lastMessage.webSearch?.status === 'failed'))
     )) {
       const messages = current.messages.slice(0, -1);
+      if (messages.at(-1)?.role !== 'user') throw new Error('找不到这条回复对应的原问题，请重新发送。');
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
       const search = resolveReplySearch(settings.provider, exaEnabled, mode === 'search', '', true);
@@ -730,9 +748,9 @@ export function useChat() {
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
-    exaEnabled, exaUsage, saveExaSettings, deleteExaKey,
+    exaEnabled, exaUsage, exaProgress, saveExaSettings, deleteExaKey,
     searchPreference, changeSearchPreference,
-    conversation, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
+    conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
     saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
     send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,

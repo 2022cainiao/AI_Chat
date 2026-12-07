@@ -1,4 +1,4 @@
-import type { ProviderId } from '../types';
+import type { ProviderId, WebSearch } from '../types';
 
 export type ReplySearch = 'off' | 'auto' | 'required';
 
@@ -22,4 +22,11 @@ export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enab
   if (CURRENT_INFORMATION.test(question)) return 'required';
   if (CONCEPT.test(question) && !NEEDS_CONTEXT.test(question)) return 'off';
   return 'auto';
+}
+
+export function searchRetryFailure(search: WebSearch | undefined): string | undefined {
+  if (search?.status === 'searched') return undefined;
+  return search?.status === 'skipped'
+    ? '模型本次没有调用网页搜索工具。'
+    : '本次联网重试未确认网页搜索完成。';
 }

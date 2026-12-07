@@ -20,6 +20,7 @@ import type { QuestionMode } from '../lib/question-modes';
 import { getWebSearchEndpoint, limitWebSearchInput, webSearchSetupHint } from '../lib/web-search';
 import type { SearchSettings } from '../lib/web-search';
 import { resolveReplySearch } from '../lib/search-intent';
+import type { ExaProgress } from '../lib/exa-research';
 
 type Props = {
   conversation?: Conversation;
@@ -28,9 +29,11 @@ type Props = {
   provider: ProviderId;
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   exa?: { used: number | null; limit: number };
+  exaProgress?: ExaProgress & { replyId: string };
   searchPreference?: boolean;
   reopenChat: number;
   busy: boolean;
+  retainedReplyId?: string;
   canReuseSearchEvidence: boolean;
   error: string;
   onSettings: () => void;
@@ -82,6 +85,40 @@ function webSearchLabel(message: ChatMessage): string {
     case 'pending': return message.status === 'streaming' ? '正在准备回复…' : '联网查询已停止';
     default: return '';
   }
+}
+
+const EXA_PHASE_LABELS = { planning: '正在整理查询…', searching: '正在搜索网页…', reviewing: '正在核对资料…', reading: '正在读取原页…' };
+const EXA_ACTIVITY_LABELS = {
+  searching: { running: '正在搜索', done: '已搜索', failed: '搜索失败', stopped: '搜索已停止' },
+  reading: { running: '正在读取', done: '已读取', failed: '未读到原页', stopped: '读取已停止' },
+};
+
+function ExaSearchActivity({ progress }: { progress: ExaProgress }) {
+  const [expanded, setExpanded] = useState(false);
+  const { phase, activities } = progress;
+  if (!phase && !activities.length) return null;
+  const label = phase ? EXA_PHASE_LABELS[phase] : `搜索活动（${activities.length} 项）`;
+  const active = activities.at(-1);
+  return (
+    <View>
+      {activities.length ? (
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded }} style={styles.searchActivity} onPress={() => setExpanded(!expanded)}>
+          <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={15} color={colors.primary} />
+          <Text style={styles.searchText} accessibilityLiveRegion="polite">{label}</Text>
+        </Pressable>
+      ) : <Text style={styles.messageModel} accessibilityLiveRegion="polite">{label}</Text>}
+      {expanded ? activities.map(({ kind, label: detail, focus, status }, index) => (
+        <View key={index}>
+          <Text style={styles.messageModel} numberOfLines={3}>
+            {EXA_ACTIVITY_LABELS[kind][status]} · {(focus ?? detail).replace(/\s+/g, ' ')}
+          </Text>
+          {focus ? <Text style={styles.messageModel} numberOfLines={2}>{detail.replace(/\s+/g, ' ')}</Text> : null}
+        </View>
+      )) : active?.status === 'running' ? (
+        <Text style={styles.messageModel} numberOfLines={2}>{(active.focus ?? active.label).replace(/\s+/g, ' ')}</Text>
+      ) : null}
+    </View>
+  );
 }
 
 function CopyReplyButton({ content, onError }: { content: string; onError: (message: string) => void }) {
@@ -357,7 +394,12 @@ export function ChatScreen(props: Props) {
                     <Text style={styles.messageModel}>{PROVIDER_NAMES[item.provider]} · {item.model}</Text>
                   ) : null}
                   {item.questionMode ? <Text style={styles.messageModel}>{QUESTION_MODES[item.questionMode].label}</Text> : null}
-                  {item.webSearch ? <Text style={styles.messageModel}>{webSearchLabel(item)}</Text> : null}
+                  {props.exaProgress?.replyId === item.id ? <ExaSearchActivity progress={props.exaProgress} /> : null}
+                  {item.webSearch && !(props.exaProgress?.replyId === item.id && props.exaProgress.phase && item.webSearch.status === 'pending')
+                    ? <Text style={styles.messageModel}>{webSearchLabel(item)}</Text> : null}
+                  {props.retainedReplyId === item.id && !props.exaProgress?.phase ? (
+                    <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText} accessibilityLiveRegion="polite">正在重试此回复…</Text></View>
+                  ) : null}
                   {item.image ? (
                     <Pressable onPress={() => setPreview(item.image?.uri)} accessibilityLabel="查看已发送的图片">
                       <Image
@@ -564,6 +606,7 @@ const styles = StyleSheet.create({
   assistantBubble: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 6, flexShrink: 1 },
   messageText: { fontFamily: fonts.regular, fontSize: 16, lineHeight: 28, color: colors.text },
   messageModel: { fontFamily: fonts.medium, fontSize: 11, lineHeight: 17, color: colors.muted },
+  searchActivity: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start', minHeight: 36 },
   contextNotice: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, backgroundColor: colors.background, borderRadius: 8, padding: 8 },
   contextPreview: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, paddingHorizontal: 8, paddingBottom: 8 },
   messageImage: { maxWidth: '100%', borderRadius: 12, backgroundColor: colors.inset },

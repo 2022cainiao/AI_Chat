@@ -47,9 +47,11 @@ export default function App() {
         provider={chat.settings.provider}
         settings={chatConfig}
         exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[chat.settings.provider].monthlyLimit } : undefined}
+        exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
         reopenChat={reopenChat}
         searchPreference={chat.searchPreference}
         busy={chat.busy}
+        retainedReplyId={chat.retainedReplyId}
         canReuseSearchEvidence={chat.canReuseSearchEvidence}
         error={chat.error}
         onSettings={() => setSettingsOpen(true)}

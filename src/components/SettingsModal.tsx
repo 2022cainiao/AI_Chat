@@ -8,6 +8,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { ModelInfo } from '../lib/openai-protocol';
 import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
+import { MAX_EXA_SEARCHES } from '../lib/exa-research';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView } from '../lib/providers';
@@ -479,7 +480,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
-                  <Text style={styles.hint}>开启并保存后，Exa 负责查网页，当前模型根据资料作答。聊天模型和 Exa 各用自己的 Key。模型按需搜索，也可明确要求联网。每条消息最多补查一次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
+                  <Text style={styles.hint}>开启并保存后，Exa 负责查网页，当前模型根据资料作答。聊天模型和 Exa 各用自己的 Key。模型按需搜索，也可明确要求联网。每条消息最多搜索 {MAX_EXA_SEARCHES} 次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
                   accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}

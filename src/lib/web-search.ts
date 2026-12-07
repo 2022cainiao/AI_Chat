@@ -311,7 +311,7 @@ export async function readWebSearchResponse(
   try {
     const final = await readFinal();
     signal.throwIfAborted();
-    if (!final) throw new Error('联网回复提前中断，已收到的文字保留在对话中，可以重试。');
+    if (!final) throw new Error('联网回复提前中断，可以重试。');
     if (final.error || final.status === 'failed' || final.status === 'cancelled') {
       throw new Error(final.error?.message || '服务商未能完成联网回复。');
     }

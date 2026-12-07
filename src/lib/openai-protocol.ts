@@ -26,6 +26,50 @@ export function buildModelsUrl(value: string): string {
   return `${chatUrl.slice(0, -'/chat/completions'.length)}/models`;
 }
 
+function isDnsError(error: unknown): boolean {
+  for (let depth = 0; depth < 4 && error && typeof error === 'object'; depth++) {
+    const { message, code, cause } = error as { message?: unknown; code?: unknown; cause?: unknown };
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' ||
+        (typeof message === 'string' && /\bUnknownHostException\b/.test(message))) return true;
+    error = cause;
+  }
+  return false;
+}
+
+export async function fetchModelResponse<T>(
+  fetchRequest: (url: string, init: RequestInit) => Promise<T>,
+  url: string,
+  init: RequestInit & { signal: AbortSignal },
+  retryDns = false,
+): Promise<T> {
+  const { signal } = init;
+  // A DNS error after following a redirect would not prove the initial request was undelivered.
+  const request = retryDns ? { ...init, redirect: 'error' as const } : init;
+  for (let canRetry = retryDns; ; canRetry = false) {
+    signal.throwIfAborted();
+    try {
+      return await fetchRequest(url, request);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!isDnsError(error)) throw error;
+      if (!canRetry) {
+        throw new Error(`暂时无法解析模型服务地址（${new URL(url).hostname}）。请检查网络或 API 地址后重试。`);
+      }
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', abort);
+          resolve();
+        }, 750);
+        signal.addEventListener('abort', abort, { once: true });
+      });
+    }
+  }
+}
+
 export type ModelInfo = {
   id: string;
   contextWindow?: number;

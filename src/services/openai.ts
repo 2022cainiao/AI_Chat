@@ -1,7 +1,7 @@
 import { fetch } from 'expo/fetch';
 
 import {
-  buildChatCompletionsUrl, buildModelsUrl, parseModelDetails, readEventStream,
+  buildChatCompletionsUrl, buildModelsUrl, fetchModelResponse, parseModelDetails, readEventStream,
 } from '../lib/openai-protocol';
 import type { ModelInfo } from '../lib/openai-protocol';
 import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings, WebSearch } from '../types';
@@ -183,7 +183,7 @@ export async function requestCompletion(options: {
     };
 
     const url = search?.url ?? buildChatCompletionsUrl(settings.baseUrl);
-    const send = (payload: object) => fetch(url, {
+    const send = (payload: object) => fetchModelResponse(fetch, url, {
       method: 'POST',
       ...(search ? { redirect: 'error' as const } : {}),
       headers: {
@@ -193,7 +193,7 @@ export async function requestCompletion(options: {
       },
       body: JSON.stringify(payload),
       signal: controller.signal,
-    });
+    }, Boolean(exaEvidence));
 
     async function readError(response: Response): Promise<ApiPayload['error']> {
       if (response.ok) return undefined;
@@ -249,7 +249,7 @@ export async function requestCompletion(options: {
       }
       onDelta(text);
       if (choice?.finish_reason === 'length') {
-        throw new Error('回复达到模型长度上限，已保留已生成内容。可提高回复长度后重试，或发送“继续”。');
+        throw new Error('回复达到模型长度上限，可提高回复长度后重试。');
       }
       return;
     }
@@ -279,10 +279,10 @@ export async function requestCompletion(options: {
       throw new Error('模型没有返回文字，请确认模型可用并支持当前输入。');
     }
     if (!completed) {
-      throw new Error('连接提前结束，已收到的内容保留在对话中，可以重试。');
+      throw new Error('连接提前结束，可以重试。');
     }
     if (finishReason === 'length') {
-      throw new Error('回复达到模型长度上限，已保留已生成内容。可提高回复长度后重试，或发送“继续”。');
+      throw new Error('回复达到模型长度上限，可提高回复长度后重试。');
     }
   } catch (error) {
     if (timedOut) {

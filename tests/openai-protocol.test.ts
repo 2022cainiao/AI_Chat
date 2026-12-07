@@ -5,6 +5,7 @@ import {
   buildChatCompletionsUrl,
   buildModelsUrl,
   createEventStreamParser,
+  fetchModelResponse,
   parseModelDetails,
 } from '../src/lib/openai-protocol';
 
@@ -19,6 +20,56 @@ test('rejects credentials, query strings, and unsupported URL schemes', () => {
   assert.throws(() => buildChatCompletionsUrl('https://user:secret@example.com/v1'), /API 基础地址/);
   assert.throws(() => buildChatCompletionsUrl('https://example.com/v1?key=secret'), /API 基础地址/);
   assert.throws(() => buildChatCompletionsUrl('file:///tmp/api'), /需要以/);
+});
+
+const modelEndpoint = 'https://relay.example/v1/chat/completions';
+const androidDnsError = new TypeError('fetch failed: java.net.UnknownHostException: Unable to resolve host "relay.example"');
+
+test('retries the same model request once after an Android DNS failure', async () => {
+  const init = { method: 'POST', body: '{"model":"example"}', signal: new AbortController().signal };
+  let attempts = 0;
+  const response = await fetchModelResponse(async (url, request) => {
+    assert.equal(url, modelEndpoint);
+    assert.deepEqual(request, { ...init, redirect: 'error' });
+    if (++attempts === 1) throw androidDnsError;
+    return Response.json({ choices: [] });
+  }, modelEndpoint, init, true);
+  assert.equal(attempts, 2);
+  assert.equal(response.status, 200);
+});
+
+test('bounds repeated DNS failures and reports the configured hostname', async () => {
+  let attempts = 0;
+  await assert.rejects(fetchModelResponse(async () => {
+    attempts++;
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo'), { code: 'EAI_AGAIN' }) });
+  }, modelEndpoint, { signal: new AbortController().signal }, true), /无法解析模型服务地址（relay\.example）/);
+  assert.equal(attempts, 2);
+});
+
+test('cancels a DNS retry during the wait and skips it when the signal is already aborted', async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const fetchRequest = async () => {
+    attempts++;
+    throw androidDnsError;
+  };
+  const request = fetchModelResponse(fetchRequest, modelEndpoint, { signal: controller.signal }, true);
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(request, { name: 'AbortError' });
+  await assert.rejects(fetchModelResponse(fetchRequest, modelEndpoint, { signal: controller.signal }, true), { name: 'AbortError' });
+  assert.equal(attempts, 1);
+});
+
+test('does not retry HTTP errors, ambiguous connection failures, or DNS failures on ordinary requests', async () => {
+  const init = { signal: new AbortController().signal };
+  let attempts = 0;
+  const response = await fetchModelResponse(async () => { attempts++; return new Response(null, { status: 429 }); }, modelEndpoint, init, true);
+  assert.equal(response.status, 429);
+  await assert.rejects(fetchModelResponse(async () => { attempts++; throw new TypeError('fetch failed'); }, modelEndpoint, init, true), /fetch failed/);
+  await assert.rejects(fetchModelResponse(async () => { attempts++; throw androidDnsError; }, modelEndpoint, init), /无法解析模型服务地址/);
+  assert.equal(attempts, 3);
 });
 
 test('parses model IDs and optional context and output limits', () => {

@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice } from '../src/lib/web-search';
 import { DEFAULT_SETTINGS } from '../src/types';
-import { resolveReplySearch, SEARCH_COVERAGE_GUIDANCE } from '../src/lib/search-intent';
+import { resolveReplySearch, SEARCH_COVERAGE_GUIDANCE, searchRetryFailure } from '../src/lib/search-intent';
 
 const openAI = { ...DEFAULT_SETTINGS, model: 'gpt-5.4', apiKey: 'test-key' };
 const deepSeek = { ...DEFAULT_SETTINGS, provider: 'deepseek' as const, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
@@ -143,6 +143,14 @@ test('only permits a compatibility retry when the relay explicitly rejects the t
   assert.equal(rejectsRequiredToolChoice(422, { message: 'Unsupported parameter: tool_choice' }), true);
   assert.equal(rejectsRequiredToolChoice(429, { param: 'tool_choice' }), false);
   assert.equal(rejectsRequiredToolChoice(400, { message: 'Invalid model' }), false);
+});
+
+test('requires a confirmed search before replacing an earlier reply on a search retry', () => {
+  assert.equal(searchRetryFailure({ status: 'searched' }), undefined);
+  assert.match(searchRetryFailure({ status: 'skipped' }) ?? '', /没有调用/);
+  for (const search of [undefined, { status: 'pending' }, { status: 'failed' }] as const) {
+    assert.match(searchRetryFailure(search) ?? '', /未确认/);
+  }
 });
 
 test('uses provider-specific tools and preserves text and image input', () => {
