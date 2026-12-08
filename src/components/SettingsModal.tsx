@@ -11,7 +11,7 @@ import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
 import { MAX_EXA_SEARCHES } from '../lib/exa-research';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
-import type { ProviderConfig, ProviderConfigView } from '../lib/providers';
+import type { ExaConfigChange, ProviderConfig, ProviderConfigView } from '../lib/providers';
 import { getRelayResponsesUrl } from '../lib/web-search';
 import type { ProviderId } from '../types';
 import { ProviderIcon } from './ProviderIcon';
@@ -23,29 +23,34 @@ type Props = {
   busy: boolean;
   secureStorageReady: boolean | null;
   exaUsed: number | null;
-  onSave: (config: ProviderConfig, replacement: string, applyModel: boolean) => Promise<void>;
-  onDeleteKey: (provider: ProviderId) => Promise<void>;
-  onSaveExa: (provider: ProviderId, enabled: boolean, monthlyLimit: number, replacement: string) => Promise<void>;
-  onDeleteExaKey: (provider: ProviderId) => Promise<void>;
+  onSave: (config: ProviderConfig, applyModel: boolean, exa: ExaConfigChange) => Promise<void>;
+  onStoreKey: (config: ProviderConfig, label: string, apiKey: string, replaceId?: string) => Promise<void>;
+  onActivateKey: (provider: ProviderId, id: string) => Promise<void>;
+  onDeleteKey: (provider: ProviderId, id: string) => Promise<void>;
   onTestConnection: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<void>;
-  onGetModels: (config: ProviderConfig, replacement: string, signal: AbortSignal) => Promise<ModelInfo[]>;
+  onGetModels: (config: ProviderConfig, signal: AbortSignal) => Promise<ModelInfo[]>;
   onClose: () => void;
 };
 
-export function SettingsModal({ visible, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onDeleteKey, onSaveExa, onDeleteExaKey, onTestConnection, onGetModels, onClose }: Props) {
+type KeyEntry = ProviderConfigView['credentials'][ProviderId]['keys'][number];
+type ExaDraft = { enabled?: boolean; limit?: string; replacement?: string; action?: 'replace' | 'delete' | null };
+
+export function SettingsModal({ visible, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onStoreKey, onActivateKey, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
   const [selectedProvider, setSelectedProvider] = useState(conversationProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
   const [editedModels, setEditedModels] = useState<Partial<Record<ProviderId, boolean>>>({});
   const draft = drafts[selectedProvider];
   const relayResponsesUrl = selectedProvider === 'openai' ? getRelayResponsesUrl(draft.baseUrl) : undefined;
   const [replacement, setReplacement] = useState('');
-  const [editingKey, setEditingKey] = useState(false);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [editingKey, setEditingKey] = useState<'new' | KeyEntry | null>(null);
+  const [keyLabel, setKeyLabel] = useState('');
+  const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
   const [keyFeedback, setKeyFeedback] = useState('');
-  const [task, setTask] = useState<'save' | 'delete-key' | 'test' | 'models' | 'exa' | null>(null);
+  const [task, setTask] = useState<'save' | 'key' | 'test' | 'models' | null>(null);
   const writing = useRef(false);
   const wasVisible = useRef(false);
   const [feedback, setFeedback] = useState('');
+  const [modelError, setModelError] = useState('');
   const [modelIds, setModelIds] = useState<string[]>([]);
   const [modelDetails, setModelDetails] = useState<Record<string, ModelInfo>>({});
   const [selectingModel, setSelectingModel] = useState(false);
@@ -53,16 +58,17 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const activeRequest = useRef<AbortController | null>(null);
   const pending = task !== null || busy;
   const exa = providers.exa[selectedProvider];
-  const [exaDrafts, setExaDrafts] = useState<Partial<Record<ProviderId, { enabled?: boolean; limit?: string }>>>({});
-  const exaEnabled = exaDrafts[selectedProvider]?.enabled ?? exa.enabled;
-  const exaLimit = exaDrafts[selectedProvider]?.limit ?? String(exa.monthlyLimit);
-  const [exaReplacement, setExaReplacement] = useState('');
-  const [exaKeyAction, setExaKeyAction] = useState<'replace' | 'delete' | null>(null);
-  const [exaFeedback, setExaFeedback] = useState('');
-  const exaDirty = exaEnabled !== exa.enabled || exaLimit !== String(exa.monthlyLimit) || Boolean(exaReplacement.trim());
-  const canSaveExa = !pending && exaDirty && exaKeyAction !== 'delete' && (exaKeyAction !== 'replace' || Boolean(exaReplacement.trim()));
-  const hasKey = providers.hasKey[selectedProvider];
-  const canSave = !pending && !confirmingDelete && (!editingKey || Boolean(replacement.trim()));
+  const credentials = providers.credentials[selectedProvider];
+  const [exaDrafts, setExaDrafts] = useState<Partial<Record<ProviderId, ExaDraft>>>({});
+  const exaDraft = exaDrafts[selectedProvider];
+  const exaKeyAction = exaDraft?.action;
+  const exaEnabled = exaKeyAction !== 'delete' && (exaDraft?.enabled ?? exa.enabled);
+  const exaLimit = exaDraft?.limit ?? String(exa.monthlyLimit);
+  const exaReplacement = exaDraft?.replacement ?? '';
+  const canSave = !pending && !confirmingDelete && !editingKey;
+  const keyConfig = editingKey && editingKey !== 'new'
+    ? { ...draft, baseUrl: editingKey.baseUrl, relayWebSearch: editingKey.relayWebSearch }
+    : draft;
   const filteredModels = modelIds.filter((id) => id.toLowerCase().includes(search.trim().toLowerCase()));
 
   function cancelRequest() {
@@ -71,15 +77,22 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     setTask(null);
   }
 
+  function updateExa(change: ExaDraft) {
+    setExaDrafts((previous) => ({ ...previous, [selectedProvider]: { ...previous[selectedProvider], ...change } }));
+    setFeedback('');
+  }
+
   useEffect(() => {
     if (visible && !wasVisible.current) {
       setDrafts(providers.profiles);
       setSelectedProvider(conversationProvider);
       setEditedModels({});
       setFeedback('');
-      setEditingKey(false);
-      setConfirmingDelete(false);
+      setEditingKey(null);
+      setConfirmingDelete(null);
+      setKeyLabel('');
       setKeyFeedback('');
+      setModelError('');
       setReplacement('');
       setModelIds([]);
       setModelDetails({});
@@ -87,9 +100,6 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
       setSearch('');
       setTask(null);
       setExaDrafts({});
-      setExaReplacement('');
-      setExaKeyAction(null);
-      setExaFeedback('');
     }
     wasVisible.current = visible;
   }, [visible, providers, conversationProvider]);
@@ -113,6 +123,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     setFeedback('');
     if (field !== 'model') {
       setModelIds([]);
+      setModelDetails({});
+      setModelError('');
       setSearch('');
     }
   }
@@ -126,12 +138,11 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     setFeedback('');
     setSearch('');
     setReplacement('');
-    setEditingKey(false);
-    setConfirmingDelete(false);
+    setEditingKey(null);
+    setConfirmingDelete(null);
+    setKeyLabel('');
     setKeyFeedback('');
-    setExaReplacement('');
-    setExaKeyAction(null);
-    setExaFeedback('');
+    setModelError('');
   }
 
   async function save() {
@@ -139,37 +150,15 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     writing.current = true;
     setTask('save');
     try {
-      await onSave(draft, replacement, editedModels[selectedProvider] === true);
-      setReplacement('');
-      setExaReplacement('');
+      if (exaKeyAction === 'replace' && !exaReplacement.trim()) throw new Error('请填写新 Exa Key，或取消更换。');
+      await onSave(draft, editedModels[selectedProvider] === true, {
+        enabled: exaEnabled, monthlyLimit: Number(exaLimit), replacement: exaReplacement, removeKey: exaKeyAction === 'delete',
+      });
+      setExaDrafts({});
       Keyboard.dismiss();
       onClose();
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : '保存失败，请重试。');
-    } finally {
-      writing.current = false;
-      setTask(null);
-    }
-  }
-
-  async function saveExa(remove = false) {
-    if (pending || writing.current || (!remove && !canSaveExa)) return;
-    writing.current = true;
-    setTask('exa');
-    setExaFeedback('');
-    try {
-      if (remove) {
-        await onDeleteExaKey(selectedProvider);
-      } else {
-        await onSaveExa(selectedProvider, exaEnabled, Number(exaLimit), exaReplacement);
-      }
-      setExaDrafts((previous) => ({ ...previous, [selectedProvider]: undefined }));
-      setExaReplacement('');
-      setExaKeyAction(null);
-      setExaFeedback(remove ? 'Exa Key 已删除。' : 'Exa 搜索设置已保存。');
-      Keyboard.dismiss();
-    } catch (error) {
-      setExaFeedback(error instanceof Error ? error.message : '保存 Exa 设置失败，请重试。');
     } finally {
       writing.current = false;
       setTask(null);
@@ -183,20 +172,28 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     setModelIds([]);
     setModelDetails({});
     setSearch('');
+    setModelError('');
   }
 
-  async function deleteKey() {
+  function editKey(entry: 'new' | KeyEntry | null) {
+    updateReplacement('');
+    setEditingKey(entry);
+    setKeyLabel(entry && entry !== 'new' ? entry.label : '');
+    setConfirmingDelete(null);
+  }
+
+  async function changeKey(action: () => Promise<void>, success: string) {
     if (pending || writing.current) return;
     writing.current = true;
-    setTask('delete-key');
+    setTask('key');
+    setKeyFeedback('');
     try {
-      await onDeleteKey(selectedProvider);
-      updateReplacement('');
-      setEditingKey(false);
-      setConfirmingDelete(false);
-      setKeyFeedback('API Key 已删除。');
-    } catch {
-      setKeyFeedback('删除失败，请重试。');
+      await action();
+      editKey(null);
+      setKeyFeedback(success);
+      Keyboard.dismiss();
+    } catch (error) {
+      setKeyFeedback(error instanceof Error ? error.message : '操作失败，请重试。');
     } finally {
       writing.current = false;
       setTask(null);
@@ -204,12 +201,17 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   }
 
   async function testConnection() {
+    if (activeRequest.current || writing.current || pending) return;
+    if (editingKey && !replacement.trim()) {
+      setFeedback('请先填写要测试的 API Key。');
+      return;
+    }
     setTask('test');
     setFeedback('');
     const controller = new AbortController();
     activeRequest.current = controller;
     try {
-      await onTestConnection(draft, replacement, controller.signal);
+      await onTestConnection(keyConfig, replacement, controller.signal);
       if (activeRequest.current === controller) {
         setFeedback('连接成功，文字对话可用。图片能力可以保存后发图验证。');
       }
@@ -226,27 +228,30 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   }
 
   async function getModels() {
+    if (activeRequest.current || writing.current || pending) return;
+    if (editingKey) {
+      setModelError('请先保存这条 Key，并选为「使用中」，然后获取模型列表。');
+      return;
+    }
     setTask('models');
-    setFeedback('');
+    setModelError('');
+    setModelIds([]);
+    setModelDetails({});
     const controller = new AbortController();
     activeRequest.current = controller;
     try {
-      const models = await onGetModels(draft, replacement, controller.signal);
+      const models = await onGetModels(draft, controller.signal);
       if (activeRequest.current !== controller) {
         return;
       }
       setModelIds(models.map((model) => model.id));
       setModelDetails(Object.fromEntries(models.map((model) => [model.id, model])));
       setSearch('');
-      if (models.length > 0) {
-        Keyboard.dismiss();
-        setSelectingModel(true);
-      } else {
-        setFeedback('服务商返回了空模型列表，可以重试或手动填写模型 ID。');
-      }
+      Keyboard.dismiss();
+      setSelectingModel(true);
     } catch (error) {
       if (activeRequest.current === controller && !controller.signal.aborted) {
-        setFeedback(error instanceof Error ? error.message : '获取失败，请检查网络后重试。');
+        setModelError(error instanceof Error ? error.message : '获取模型列表失败，请检查网络和当前 Key 后重试。');
       }
     } finally {
       if (activeRequest.current === controller) {
@@ -296,7 +301,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     }
     cancelRequest();
     setReplacement('');
-    setExaReplacement('');
+    setExaDrafts({});
     Keyboard.dismiss();
     onClose();
   }
@@ -311,7 +316,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             </Pressable>
           ) : null}
           <Text style={styles.title}>{selectingModel ? '选择模型' : 'API 配置'}</Text>
-          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'delete-key' || task === 'exa'} hitSlop={6}>
+          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'key'} hitSlop={6}>
             <Ionicons name="close" size={24} color={colors.text} />
           </Pressable>
         </View>
@@ -330,11 +335,11 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 placeholder="搜索模型名称" placeholderTextColor={colors.muted}
                 autoCapitalize="none" autoCorrect={false} accessibilityLabel="搜索模型"
               />
-              {feedback ? <Text accessibilityRole="alert" style={styles.feedback}>{feedback}</Text> : null}
+              {modelError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warning}>{modelError}</Text> : null}
               <FlatList
                 data={filteredModels} keyExtractor={(id) => id} keyboardShouldPersistTaps="handled"
                 style={styles.modelList} contentContainerStyle={styles.modelListContent}
-                ListEmptyComponent={<Text style={styles.noModels}>没有匹配的模型，试试其他关键词。</Text>}
+                ListEmptyComponent={task === 'models' || modelError ? undefined : <Text style={styles.noModels}>没有匹配的模型，试试其他关键词。</Text>}
                 renderItem={({ item }) => (
                   <Pressable
                     accessibilityRole="radio" accessibilityLabel={`选择模型 ${item}`}
@@ -354,7 +359,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <View style={styles.intro}>
               <Text style={styles.introTitle}>连接你自己的模型</Text>
-              <Text style={styles.description}>选择服务商，分别保存地址、Key 和默认模型。修改模型后保存，也会应用到当前对话。</Text>
+              <Text style={styles.description}>每个服务商可保存多条 Key。模型和 Exa 设置通过本页的「保存配置」更新。</Text>
             </View>
 
             <View style={styles.providers}>
@@ -368,7 +373,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 >
                   <ProviderIcon provider={provider} size={30} />
                   <Text style={styles.providerName}>{PROVIDER_NAMES[provider]}</Text>
-                  <Text style={styles.providerStatus}>{providers.hasKey[provider] ? '已保存 Key' : '待配置'}</Text>
+                  <Text style={styles.providerStatus}>{providers.credentials[provider].keys.length ? `已保存 ${providers.credentials[provider].keys.length} 条 Key` : '待配置'}</Text>
                 </Pressable>
               ))}
             </View>
@@ -388,48 +393,76 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             ) : null}
 
             <Text style={styles.label}>API Key</Text>
-            {hasKey && !editingKey ? <>
-              <View style={styles.savedKey} accessible accessibilityLabel="API Key 已保存，内容已隐藏">
-                <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
-                <Text style={styles.providerName}>••••••••</Text>
-                <Text style={styles.providerStatus}>已保存</Text>
+            <Text style={styles.hint}>每条 Key 绑定自己的 API 地址。切换后，使用该供应商的对话会用这条 Key。</Text>
+            {credentials.keys.map((entry) => {
+              const active = credentials.activeId === entry.id;
+              const deleting = confirmingDelete === entry.id;
+              return (
+                <View key={entry.id} style={styles.keyEntry}>
+                  <Pressable style={[styles.savedKey, active && styles.selectedModel]} disabled={pending || Boolean(editingKey) || Boolean(confirmingDelete)}
+                    accessibilityRole="radio" accessibilityState={{ checked: active }} accessibilityLabel={`使用 ${entry.label}，${entry.baseUrl}`}
+                    onPress={() => {
+                      if (active) return;
+                      void changeKey(async () => {
+                        await onActivateKey(selectedProvider, entry.id);
+                        setDrafts((current) => ({ ...current, [selectedProvider]: {
+                          ...current[selectedProvider], baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch,
+                        } }));
+                      }, '已切换 API Key。');
+                    }}>
+                    <Ionicons name={active ? 'radio-button-on' : 'radio-button-off'} size={18} color={colors.primary} />
+                    <View style={styles.keyDetails}>
+                      <Text style={styles.providerName}>{entry.label}</Text>
+                      <Text style={styles.providerStatus}>{entry.baseUrl}</Text>
+                    </View>
+                    <Text style={styles.providerStatus}>{active ? '使用中' : '••••••••'}</Text>
+                  </Pressable>
+                  {deleting ? <Text style={styles.hint}>{active ? '删除后，请手动选择另一条 Key。' : '确认删除这条 Key。'}</Text> : null}
+                  <View style={styles.modelActions}>
+                    <Pressable accessibilityRole="button" accessibilityLabel={deleting ? '取消删除' : `更换 ${entry.label}`}
+                      style={styles.modelAction} disabled={pending || Boolean(editingKey) || Boolean(confirmingDelete && !deleting)}
+                      onPress={() => deleting ? setConfirmingDelete(null) : editKey(entry)}>
+                      <Text style={styles.secondaryText}>{deleting ? '取消删除' : '更换'}</Text>
+                    </Pressable>
+                    <Pressable accessibilityRole="button" accessibilityLabel={`删除 ${entry.label}`}
+                      style={styles.modelAction} disabled={pending || Boolean(editingKey) || Boolean(confirmingDelete && !deleting)}
+                      onPress={() => {
+                        if (deleting) void changeKey(() => onDeleteKey(selectedProvider, entry.id), 'API Key 已删除。');
+                        else { setKeyFeedback(''); setConfirmingDelete(entry.id); }
+                      }}>
+                      <Text style={[styles.secondaryText, styles.dangerText]}>{deleting ? '确认删除' : '删除'}</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            })}
+            {editingKey ? (
+              <View style={styles.keyEntry}>
+                <Text style={styles.hint}>{editingKey === 'new' ? '添加 Key 绑定上方的 API 地址。' : `更换 ${editingKey.label} · ${editingKey.baseUrl}`}</Text>
+                <TextInput style={styles.input} value={keyLabel} onChangeText={setKeyLabel} maxLength={32}
+                  placeholder="名称，例如个人或备用" placeholderTextColor={colors.muted} accessibilityLabel="Key 名称" editable={!pending} />
+                <TextInput selectionColor={colors.primary} style={styles.input} value={replacement} onChangeText={updateReplacement}
+                  placeholder="输入 API Key" placeholderTextColor={colors.muted} secureTextEntry
+                  autoComplete="off" textContentType="none" importantForAutofill="no" autoCapitalize="none"
+                  autoCorrect={false} spellCheck={false} editable={!pending} accessibilityLabel="输入 API Key" />
+                <View style={styles.modelActions}>
+                  <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => editKey(null)}>
+                    <Text style={styles.secondaryText}>取消</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={[styles.modelAction, !replacement.trim() && styles.disabled]}
+                    disabled={pending || !replacement.trim()} onPress={() => void changeKey(
+                      () => onStoreKey(keyConfig, keyLabel, replacement, editingKey === 'new' ? undefined : editingKey.id),
+                      editingKey === 'new' && credentials.keys.length ? 'API Key 已保存，点选后使用。' : 'API Key 已保存。',
+                    )}>
+                    <Text style={styles.secondaryText}>{task === 'key' ? '正在保存…' : '保存 Key'}</Text>
+                  </Pressable>
+                </View>
               </View>
-              {confirmingDelete ? (
-                <Text style={styles.hint}>删除后需重新输入 Key 才能使用此服务商。</Text>
-              ) : null}
-              <View style={styles.modelActions}>
-                <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
-                  setKeyFeedback('');
-                  if (confirmingDelete) setConfirmingDelete(false);
-                  else setEditingKey(true);
-                }}>
-                  <Text style={styles.secondaryText}>{confirmingDelete ? '取消删除' : '更换 Key'}</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
-                  if (confirmingDelete) void deleteKey();
-                  else { Keyboard.dismiss(); setKeyFeedback(''); setConfirmingDelete(true); }
-                }}>
-                  <Text style={[styles.secondaryText, styles.dangerText]}>{task === 'delete-key' ? '正在删除…' : confirmingDelete ? '确认删除 Key' : '删除 Key'}</Text>
-                </Pressable>
-              </View>
-            </> : <>
-              <TextInput
-                selectionColor={colors.primary} style={styles.input} value={replacement} onChangeText={updateReplacement}
-                placeholder={hasKey ? '输入新的 API Key' : '输入你的 API Key'} placeholderTextColor={colors.muted}
-                secureTextEntry autoComplete="off" textContentType="none" importantForAutofill="no"
-                autoCapitalize="none" autoCorrect={false} spellCheck={false}
-                editable={!pending} accessibilityLabel={hasKey ? '新的 API Key' : 'API Key'}
-              />
-              {hasKey ? (
-                <Pressable accessibilityRole="button" style={styles.keyCancel} disabled={pending} onPress={() => {
-                  Keyboard.dismiss();
-                  updateReplacement('');
-                  setEditingKey(false);
-                }}>
-                  <Text style={styles.secondaryText}>取消更换</Text>
-                </Pressable>
-              ) : null}
-            </>}
+            ) : (
+              <Pressable accessibilityRole="button" style={styles.keyCancel} disabled={pending || Boolean(confirmingDelete)} onPress={() => editKey('new')}>
+                <Text style={styles.secondaryText}>添加 API Key</Text>
+              </Pressable>
+            )}
             {keyFeedback ? <Text accessibilityLiveRegion="polite" accessibilityRole="alert" style={styles.hint}>{keyFeedback}</Text> : null}
 
             <Text style={styles.label}>聊天模型</Text>
@@ -456,6 +489,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 </Pressable>
               ) : null}
             </View>
+            {modelError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warning}>{modelError}</Text> : null}
             <Text style={styles.hint}>发图提问需要服务商和所选模型支持图片输入。</Text>
 
             {relayResponsesUrl ? (
@@ -480,14 +514,12 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
-                  <Text style={styles.hint}>开启并保存后，Exa 负责查网页，当前模型根据资料作答。聊天模型和 Exa 各用自己的 Key。模型按需搜索，也可明确要求联网。每条消息最多搜索 {MAX_EXA_SEARCHES} 次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
+                  <Text style={styles.hint}>Exa 设置随本页的「保存配置」一起生效。每条消息最多搜索 {MAX_EXA_SEARCHES} 次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
-                  accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending}
+                  accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending || exaKeyAction === 'delete'}
                   trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
-                  onValueChange={(enabled) => setExaDrafts((previous) => ({
-                    ...previous, [selectedProvider]: { ...previous[selectedProvider], enabled },
-                  }))}
+                  onValueChange={(enabled) => updateExa({ enabled })}
                 />
               </View>
 
@@ -497,36 +529,33 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                   <View style={styles.savedKey} accessible accessibilityLabel="Exa API Key 已保存，内容已隐藏">
                     <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
                     <Text style={styles.providerName}>••••••••</Text>
-                    <Text style={styles.providerStatus}>已保存</Text>
+                    <Text style={styles.providerStatus}>{exaKeyAction === 'delete' ? '保存配置时删除' : '已保存'}</Text>
                   </View>
                   <View style={styles.modelActions}>
                     <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
-                      setExaKeyAction(exaKeyAction === 'delete' ? null : 'replace');
-                      setExaFeedback('');
+                      updateExa({ action: exaKeyAction === 'delete' ? null : 'replace' });
                     }}>
                       <Text style={styles.secondaryText}>{exaKeyAction === 'delete' ? '取消删除' : '更换 Exa Key'}</Text>
                     </Pressable>
-                    <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => {
-                      if (exaKeyAction === 'delete') void saveExa(true);
-                      else { setExaKeyAction('delete'); setExaFeedback(''); }
-                    }}>
-                      <Text style={[styles.secondaryText, styles.dangerText]}>{exaKeyAction === 'delete' ? '确认删除 Exa Key' : '删除 Exa Key'}</Text>
-                    </Pressable>
+                    {exaKeyAction !== 'delete' ? (
+                      <Pressable accessibilityRole="button" style={styles.modelAction} disabled={pending} onPress={() => updateExa({ action: 'delete', replacement: '' })}>
+                        <Text style={[styles.secondaryText, styles.dangerText]}>删除 Exa Key</Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 </>
               ) : (
                 <>
                   <TextInput
-                    selectionColor={colors.primary} style={styles.input} value={exaReplacement} onChangeText={setExaReplacement}
+                    selectionColor={colors.primary} style={styles.input} value={exaReplacement}
+                    onChangeText={(replacement) => updateExa({ replacement })}
                     placeholder="输入 Exa API Key" placeholderTextColor={colors.muted}
                     secureTextEntry autoComplete="off" textContentType="none" importantForAutofill="no"
                     autoCapitalize="none" autoCorrect={false} spellCheck={false} editable={!pending} accessibilityLabel="Exa API Key"
                   />
                   {exaKeyAction === 'replace' ? (
                     <Pressable accessibilityRole="button" style={styles.keyCancel} disabled={pending} onPress={() => {
-                      setExaReplacement('');
-                      setExaKeyAction(null);
-                      setExaFeedback('');
+                      updateExa({ action: null, replacement: '' });
                       Keyboard.dismiss();
                     }}>
                       <Text style={styles.secondaryText}>取消更换 Exa Key</Text>
@@ -538,19 +567,13 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <Text style={styles.label}>每月 Exa 请求上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
               <TextInput
                 accessibilityLabel="每月 Exa 请求上限" style={styles.input} value={exaLimit}
-                onChangeText={(value) => setExaDrafts((previous) => ({
-                  ...previous, [selectedProvider]: { ...previous[selectedProvider], limit: value.replace(/\D/g, '') },
-                }))} maxLength={4}
+                onChangeText={(value) => updateExa({ limit: value.replace(/\D/g, '') })} maxLength={4}
                 keyboardType="number-pad" editable={!pending}
               />
               <Text accessibilityLiveRegion="polite" style={styles.hint}>
                 {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月合计 ${exaUsed} 次，${PROVIDER_NAMES[selectedProvider]} 的上限为 ${exa.monthlyLimit} 次。`}
                 {' '}两套配置都使用本机总用量计数，按 UTC 月份统计。
               </Text>
-              {exaFeedback ? <Text accessibilityRole="alert" style={styles.hint}>{exaFeedback}</Text> : null}
-              <Pressable accessibilityRole="button" style={[styles.primary, !canSaveExa && styles.disabled]} disabled={!canSaveExa} onPress={() => void saveExa()}>
-                <Text style={styles.primaryText}>{task === 'exa' ? '正在保存…' : '保存 Exa 设置'}</Text>
-              </Pressable>
             </View>
 
             <View style={styles.capability}>
@@ -625,7 +648,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             </Pressable>
             <Text style={styles.testHint}>测试会发送一条简短消息，按服务商规则计费。</Text>
             <Pressable style={[styles.primary, !canSave && styles.disabled]} disabled={!canSave} onPress={save}>
-              <Text style={styles.primaryText}>保存配置</Text>
+              <Text style={styles.primaryText}>{task === 'save' ? '正在保存…' : '保存配置'}</Text>
             </Pressable>
           </ScrollView>
           )}
@@ -651,6 +674,8 @@ const styles = StyleSheet.create({
   warning: { fontFamily: fonts.medium, fontSize: 12, lineHeight: 19, color: colors.danger, marginTop: 8 },
   savedKey: { minHeight: 54, flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 15, padding: 15 },
   keyCancel: { minHeight: 44, alignSelf: 'flex-start', justifyContent: 'center' },
+  keyEntry: { marginTop: 12, gap: 6 },
+  keyDetails: { flex: 1, minWidth: 0, gap: 4 },
   dangerText: { color: colors.danger },
   notice: { flexDirection: 'row', gap: 9, alignItems: 'flex-start', marginTop: 24, padding: 14, borderRadius: 14, backgroundColor: colors.inset },
   noticeText: { flex: 1, fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted },

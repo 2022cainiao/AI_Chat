@@ -123,6 +123,13 @@ export function parseModelList(payload: unknown): string[] {
   return parseModelDetails(payload).map((model) => model.id);
 }
 
+export function readAvailableModels(payload: unknown, keys: readonly string[]): ModelInfo[] {
+  const models = parseModelDetails(payload).filter(({ id }) =>
+    !keys.some((key) => key && (id === key || (key.length >= 8 && id.includes(key)))));
+  if (!models.length) throw new Error('没有获取到可用模型。请检查当前 Key 和模型权限，或手动填写模型 ID。');
+  return models;
+}
+
 // Network reads can split an SSE event anywhere, including inside a CRLF delimiter.
 export function createEventStreamParser(onData: (data: string) => void) {
   let buffer = '';

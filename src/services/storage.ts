@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 
 import { recoverPendingBackup, writeRestoredBackup } from '../lib/backup-recovery';
 import type { BackupImportItem } from '../lib/backup-format';
@@ -7,7 +8,7 @@ import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDe
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
 import { readExaUsage, reserveExaSearch } from '../lib/exa-usage';
-import { PROVIDERS, restoreProviderState, withoutApiKeys } from '../lib/providers';
+import { PROVIDERS, importLegacyProviderKey, restoreProviderState, withoutApiKeys } from '../lib/providers';
 import { createId } from '../types';
 import type { ChatHistory, Conversation, ProviderId, ProviderState } from '../types';
 import { removeBackupImages, removeImage } from './images';
@@ -26,6 +27,7 @@ function mergeMissingApiKeys(target: ProviderState, legacy: ProviderState): Prov
   for (const provider of ['openai', 'deepseek'] as const) {
     if (!target.profiles[provider].apiKey && legacy.profiles[provider].apiKey) {
       target.profiles[provider].apiKey = legacy.profiles[provider].apiKey;
+      importLegacyProviderKey(target, provider);
     }
   }
   return target;
@@ -69,8 +71,7 @@ export async function loadSettings(): Promise<ProviderState> {
   const metadata = await AsyncStorage.getItem(PROVIDERS_KEY)
     ?? await AsyncStorage.getItem(SETTINGS_KEY);
   const state = withoutApiKeys(restoreProviderState(metadata ? JSON.parse(metadata) : null));
-  await AsyncStorage.setItem(PROVIDERS_KEY, JSON.stringify(state));
-  await AsyncStorage.removeItem(SETTINGS_KEY);
+  if (Platform.OS === 'web') await sanitizeLegacyAsyncSettings(state);
   return state;
 }
 
@@ -82,7 +83,8 @@ export async function saveSettings(state: ProviderState): Promise<void> {
     });
     return;
   }
-  // Deliberately persist only non-secret configuration in ordinary storage.
+  if (Platform.OS !== 'web') throw new Error('系统安全存储暂不可用，请解锁设备或重启后再保存配置。');
+  // Web retains credentials in memory and saves only non-secret configuration.
   await AsyncStorage.setItem(PROVIDERS_KEY, JSON.stringify(withoutApiKeys(state)));
 }
 

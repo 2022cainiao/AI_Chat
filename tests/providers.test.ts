@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, clearProviderKey, createProviderState, getConversationModel, getProviderConfigView, restoreProviderState, withoutApiKeys, withProviderKey } from '../src/lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, removeProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
 import type { Conversation } from '../src/types';
 
@@ -42,6 +42,8 @@ test('restores the original single-provider configuration without losing its cus
   assert.equal(restored.profiles.openai.apiKey, 'legacy-secret');
   assert.equal(restored.profiles.openai.model, 'legacy-model');
   assert.equal(restored.profiles.openai.relayWebSearch, false);
+  assert.equal(restored.credentials.openai.activeId, 'legacy');
+  assert.equal(restored.credentials.openai.keys[0].baseUrl, 'https://proxy.example/v1');
 });
 
 test('restores relay search only when enabled in the saved OpenAI profile', () => {
@@ -110,8 +112,11 @@ test('keeps stored keys out of settings drafts and replaces only a supplied nonb
   const view = getProviderConfigView(state);
   assert.deepEqual(view.hasKey, { openai: true, deepseek: false });
   assert.doesNotMatch(JSON.stringify(view), /openai-secret|apiKey/);
-  assert.equal(withProviderKey(view.profiles.openai, state.profiles.openai.apiKey, '   ').apiKey, 'openai-secret');
-  assert.equal(withProviderKey(view.profiles.openai, state.profiles.openai.apiKey, '  replacement  ').apiKey, 'replacement');
+  const profile = state.profiles.openai;
+  assert.equal(withProviderKey(view.profiles.openai, profile, '   ').apiKey, 'openai-secret');
+  const differentAddress = { ...view.profiles.openai, baseUrl: 'https://relay.example/v1' };
+  assert.throws(() => withProviderKey(differentAddress, profile, ''), /API 地址已更改/);
+  assert.equal(withProviderKey(differentAddress, profile, '  replacement  ').apiKey, 'replacement');
 });
 
 test('deleting a key preserves the endpoint, model, active provider and the other provider key', () => {
@@ -119,10 +124,35 @@ test('deleting a key preserves the endpoint, model, active provider and the othe
   state.profiles.openai.apiKey = 'openai-secret';
   state.profiles.deepseek.apiKey = 'deepseek-secret';
   state.profiles.deepseek.model = 'deepseek-chat';
-  const next = clearProviderKey(state, 'deepseek');
+  const restored = restoreProviderState({ version: 2, profiles: state.profiles });
+  const next = removeProviderKey(restored, 'deepseek', 'legacy');
   assert.deepEqual(next.profiles.deepseek, { ...state.profiles.deepseek, apiKey: '' });
   assert.equal(next.activeProvider, state.activeProvider);
   assert.equal(next.profiles.openai.apiKey, 'openai-secret');
   assert.equal(state.profiles.deepseek.apiKey, 'deepseek-secret');
   assert.equal(redactSecrets('Provider returned deepseek-secret', ['deepseek-secret']), 'Provider returned [已隐藏]');
+});
+
+test('switches API Keys together with their endpoint, preserves the choice on reload and hides all secrets', () => {
+  const state = createProviderState();
+  const { openai } = getProviderConfigView(state).profiles;
+  const first = saveProviderKey(state, openai, { id: 'first', label: '个人', apiKey: 'first-test-key' }, false);
+  const relay = { ...openai, baseUrl: 'https://relay.example/v1', relayWebSearch: true };
+  const both = saveProviderKey(first, relay, { id: 'second', label: '备用', apiKey: 'second-test-key' }, false);
+  assert.equal(both.profiles.openai.apiKey, 'first-test-key');
+  const selected = selectProviderKey(both, 'openai', 'second');
+  assert.equal(selected.profiles.openai.apiKey, 'second-test-key');
+  assert.equal(selected.profiles.openai.baseUrl, relay.baseUrl);
+  assert.equal(selected.profiles.openai.relayWebSearch, true);
+  assert.equal(selected.profiles.deepseek, both.profiles.deepseek);
+  assert.deepEqual(restoreProviderState(JSON.parse(JSON.stringify(selected))), selected);
+  assert.doesNotMatch(JSON.stringify(getProviderConfigView(selected)), /first-test-key|second-test-key|apiKey/);
+  assert.doesNotMatch(JSON.stringify(withoutApiKeys(selected)), /first-test-key|second-test-key/);
+
+  const replaced = saveProviderKey(selected, relay, { id: 'second', label: '', apiKey: 'rotated-test-key' }, true);
+  assert.equal(replaced.profiles.openai.apiKey, 'rotated-test-key');
+  const removed = removeProviderKey(replaced, 'openai', 'second');
+  assert.equal(removed.profiles.openai.apiKey, '');
+  assert.deepEqual(removed.credentials.openai.keys.map(({ id }) => id), ['first']);
+  assert.deepEqual(restoreProviderState(JSON.parse(JSON.stringify(removed))), removed);
 });

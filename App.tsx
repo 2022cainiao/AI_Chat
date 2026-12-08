@@ -71,9 +71,9 @@ export default function App() {
         secureStorageReady={chat.secureStorageReady}
         exaUsed={exaUsed}
         onSave={chat.saveProvider}
+        onStoreKey={chat.storeProviderKey}
+        onActivateKey={chat.activateProviderKey}
         onDeleteKey={chat.deleteProviderKey}
-        onSaveExa={chat.saveExaSettings}
-        onDeleteExaKey={chat.deleteExaKey}
         onTestConnection={chat.testProviderConnection}
         onGetModels={chat.getProviderModels}
         onClose={() => setSettingsOpen(false)}

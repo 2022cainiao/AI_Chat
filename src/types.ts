@@ -16,11 +16,13 @@ export type ProviderSettings = {
 };
 
 export type ExaSettings = { apiKey: string; enabled: boolean; monthlyLimit: number };
+export type ProviderKey = { id: string; label: string; apiKey: string; baseUrl: string; relayWebSearch: boolean };
 
 export type ProviderState = {
   version: 2;
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderSettings>;
+  credentials: Record<ProviderId, { keys: ProviderKey[]; activeId: string | null }>;
   exaByProvider: Record<ProviderId, ExaSettings>;
 };
 

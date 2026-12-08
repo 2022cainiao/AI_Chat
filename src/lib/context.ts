@@ -6,6 +6,8 @@ const IMAGE_TEXT = '（较早消息中的图片未附在本次请求中。）';
 const MEMORY_HEADER = '以下记忆来自用户较早的原文。引号内是原文依据，摘要只用于索引，可能有损。回答事实时以引号内原文为准，不要从摘要扩展推断。记忆按时间从旧到新排列，冲突时优先较新的用户原文，当前消息中的明确更正优先。';
 export const USER_CORRECTION_GUIDANCE = '沿用当前问题指向的对话原文。对象、版本、日期或其他条件有冲突时，以该对象最近一次明确的用户更正为准。用户换了话题时只沿用仍适用的条件。';
 const MAX_RECENT_TURNS = 12;
+const MAX_RETRIEVED_TURNS = 2;
+const MAX_IDENTIFIER_SCAN = 8192;
 const MAX_IMAGES = 2;
 const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
 const CORRECTION = /更正|纠正|改成|改用|应为|应该是|(?:是|用).{1,35}[，,\s]*不是|不是.{1,35}(?:而是|是)|\b(?:correction|actually|I meant|instead of)\b/iu;
@@ -123,13 +125,42 @@ export function referencedTurns(history: ChatMessage[], question: string): ChatM
   return previous.filter((entry) => entry === anchor || entry === support).map(({ turn }) => turn);
 }
 
-function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[][] {
-  const queryTerms = [...new Set(searchTerms(query))];
-  if (queryTerms.length === 0 || candidates.length === 0) return [];
+function identifierMatchers(query: string): RegExp[] {
+  const quoted = Array.from(query.matchAll(/\x60([^\n\x60]{2,80})\x60|“([^\n”]{2,80})”|"([^\n"]{2,80})"|《([^\n》]{2,80})》/gu),
+    ([, code, quote, straight, title]) => (code ?? quote ?? straight ?? title).trim());
+  const identifiers = query.match(/\b(?:[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)+|[A-Za-z_]\w*[a-z][A-Z]\w*|[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][A-Z0-9_]{4,})\b/g) ?? [];
+  const terms = [...new Set([...quoted, ...identifiers].map((term) => term.toLowerCase()))];
+  return terms.filter((term) => term.length >= 2 && /\p{L}/u.test(term)).slice(0, 12).map((term) => {
+    const escaped = term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+    // Chinese phrases can appear without surrounding whitespace.
+    return /^\p{Script=Han}/u.test(term)
+      ? new RegExp(escaped, 'u')
+      : new RegExp('(?:^|[^a-z0-9_])' + escaped + '(?![a-z0-9_]|[.:][a-z_])', 'u');
+  });
+}
+
+function retrieveTurns(query: string, candidates: ChatMessage[][]) {
+  const normalized = query.normalize('NFKC');
+  const queryTerms = [...new Set(searchTerms(normalized))];
+  if (!queryTerms.length || !candidates.length) return { turns: [], exactTurn: undefined };
   const queryNames = topicNames(query);
   const compatible = queryNames.size ? candidates.filter(([user]) => !hasConflictingTopicName(queryNames, topicNames(user.content))) : candidates;
-  if (!compatible.length) return [];
-  const documents = compatible.map(([user]) => searchTerms(user.content));
+  if (!compatible.length) return { turns: [], exactTurn: undefined };
+  const matchers = identifierMatchers(normalized);
+  const exactScores = compatible.map(([user, ...replies]) => {
+    if (!matchers.length) return 0;
+    const userText = user.content.normalize('NFKC').toLowerCase();
+    const replyTexts = replies.filter(({ status }) => status === 'complete').flatMap(({ content }) => {
+      const start = content.slice(0, MAX_IDENTIFIER_SCAN).normalize('NFKC').toLowerCase();
+      if (content.length <= MAX_IDENTIFIER_SCAN) return [start];
+      return [start, content.slice(-MAX_IDENTIFIER_SCAN).normalize('NFKC').toLowerCase()];
+    });
+    return matchers.reduce((score, matcher) => {
+      if (matcher.test(userText)) return score + 2;
+      return score + (replyTexts.some((reply) => matcher.test(reply)) ? 1 : 0);
+    }, 0);
+  });
+  const documents = compatible.map(([user]) => searchTerms(user.content.normalize('NFKC')));
   const termSets = documents.map((document) => new Set(document));
   const averageLength = Math.max(1, documents.reduce((sum, document) => sum + document.length, 0) / documents.length);
   const documentFrequency = new Map(queryTerms.map((term) => [term, termSets.filter((document) => document.has(term)).length]));
@@ -144,23 +175,30 @@ function retrieveTurns(query: string, candidates: ChatMessage[][]): ChatMessage[
       return sum + inverse * (count * 2.5) / (count + 1.5 * (0.25 + 0.75 * document.length / averageLength));
     }, 0);
   });
+  const maxScore = scores.reduce((max, score) => Math.max(max, score), 0);
   const selected: number[] = [];
-  while (selected.length < 2) {
+  while (selected.length < MAX_RETRIEVED_TURNS) {
     let best = -1;
     let bestScore = 0;
     scores.forEach((score, index) => {
-      if (selected.includes(index) || score === 0) return;
+      if (selected.includes(index) || (score === 0 && exactScores[index] === 0)) return;
       const redundancy = selected.reduce((max, chosen) => {
         const overlap = [...termSets[index]].filter((term) => termSets[chosen].has(term)).length;
         return Math.max(max, overlap / Math.max(1, new Set([...termSets[index], ...termSets[chosen]]).size));
       }, 0);
-      const adjusted = score * 0.72 - redundancy * 0.28;
-      if (adjusted > bestScore) { best = index; bestScore = adjusted; }
+      const lexicalScore = maxScore > 0 ? score / maxScore : 0;
+      const adjusted = exactScores[index] + lexicalScore * 0.72 - redundancy * 0.28;
+      if (adjusted > bestScore || (adjusted === bestScore && best !== -1 && index > best)) {
+        best = index;
+        bestScore = adjusted;
+      }
     });
     if (best < 0) break;
     selected.push(best);
   }
-  return selected.sort((left, right) => left - right).map((index) => compatible[index]);
+  const first = selected[0];
+  const exactTurn = first !== undefined && exactScores[first] > 0 ? compatible[first] : undefined;
+  return { turns: selected.sort((left, right) => left - right).map((index) => compatible[index]), exactTurn };
 }
 
 function validFacts(memory: ConversationMemory | undefined, messages: ChatMessage[]): MemoryFact[] {
@@ -298,10 +336,12 @@ export function prepareContext(
     : '';
   const referenced = referencedTurns(older, query);
   const protectedIds = new Set(referenced.flatMap((turn) => turn.map(({ id }) => id)));
-  const retrievedTurns = retrieveTurns(query, turns(archived));
+  const { turns: retrievedTurns, exactTurn } = retrieveTurns(query, turns(archived));
   const ranked = retrievedTurns.flat();
   const retrievedIds = new Set(ranked.map((message) => message.id));
   const recentIds = new Set(recent.map((message) => message.id));
+  const latestUserIds = new Set(recentUsers.slice(-2).map(({ id }) => id));
+  const exactTurnId = exactTurn?.[0].id;
   const recentWithRetrieved = older.filter(({ id }) => retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id) || requiredTurnIds.has(id));
   const imageCount = (messages: ChatMessage[]) => messages.filter((message) => message.image).length;
   const trimImages = (messages: ChatMessage[], maxImages: number) => {
@@ -336,7 +376,9 @@ export function prepareContext(
       !turn.some(({ id }) => requiredTurnIds.has(id)),
     );
     const unprotected = removableTurns.filter(([{ id }]) => !protectedIds.has(id));
-    const removableTurn = unprotected.find(([{ id }]) => !recentIds.has(id)) ?? unprotected[0] ?? removableTurns[0];
+    const removableTurn = unprotected.find(([{ id }]) => id !== exactTurnId && !recentIds.has(id))
+      ?? unprotected.find(([{ id }]) => id !== exactTurnId && !latestUserIds.has(id))
+      ?? unprotected[0] ?? removableTurns[0];
     if (!removableTurn) break;
     // Keep the original subject and its correction together when a budget forces either turn out.
     const removedTurns = protectedIds.has(removableTurn[0].id)

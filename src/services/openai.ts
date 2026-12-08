@@ -1,7 +1,7 @@
 import { fetch } from 'expo/fetch';
 
 import {
-  buildChatCompletionsUrl, buildModelsUrl, fetchModelResponse, parseModelDetails, readEventStream,
+  buildChatCompletionsUrl, buildModelsUrl, fetchModelResponse, readAvailableModels, readEventStream,
 } from '../lib/openai-protocol';
 import type { ModelInfo } from '../lib/openai-protocol';
 import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings, WebSearch } from '../types';
@@ -40,7 +40,7 @@ function textContent(content: string | Array<{ text?: string }> | undefined): st
   return content?.map((part) => part.text ?? '').join('') ?? '';
 }
 
-export function validateSettings(settings: ProviderSettings): ProviderSettings {
+export function validateSettings(settings: ProviderSettings, requireCredentials = true): ProviderSettings {
   const normalized = {
     ...settings,
     apiKey: settings.apiKey.trim(),
@@ -53,7 +53,7 @@ export function validateSettings(settings: ProviderSettings): ProviderSettings {
     autoMemory: Boolean(settings.autoMemory),
   };
   buildChatCompletionsUrl(normalized.baseUrl);
-  if (!normalized.apiKey || !normalized.model) {
+  if (requireCredentials && (!normalized.apiKey || !normalized.model)) {
     throw new Error('请填写 API Key 和模型 ID。');
   }
   return normalized;
@@ -62,6 +62,7 @@ export function validateSettings(settings: ProviderSettings): ProviderSettings {
 export async function fetchProviderModels(
   settings: Pick<ProviderSettings, 'apiKey' | 'baseUrl'>,
   signal: AbortSignal,
+  knownKeys: readonly string[] = [],
 ): Promise<ModelInfo[]> {
   const url = buildModelsUrl(settings.baseUrl);
   const apiKey = settings.apiKey.trim();
@@ -82,23 +83,28 @@ export async function fetchProviderModels(
   }, 30_000);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetchModelResponse(fetch, url, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
       signal: controller.signal,
+      redirect: 'error',
     });
+    if (!response.ok) {
+      const status = response.status;
+      if (status === 401 || status === 403) throw new Error(`当前 Key 无法获取模型列表（HTTP ${status}）。请检查 Key 或模型列表权限。`);
+      if (status === 404 || status === 405) throw new Error(`当前地址未提供可用的模型列表（HTTP ${status}）。请检查 API 地址，或手动填写模型 ID。`);
+      if (status === 429) throw new Error('获取模型列表的请求过于频繁，请稍后重试。');
+      throw new Error(`获取模型列表失败（HTTP ${status}）。请检查服务商状态、API 地址和 Key。`);
+    }
     let payload: unknown;
     try {
       payload = await response.json();
     } catch {
       throw new Error(`模型接口没有返回有效 JSON（HTTP ${response.status}），可以手动填写模型 ID。`);
     }
-    if (!response.ok) {
-      const detail = (payload as ApiPayload | null)?.error?.message;
-      throw new Error(
-        `获取模型失败（HTTP ${response.status}）。${detail || '请检查地址、Key，或手动填写模型 ID。'}`,
-      );
+    if (payload && typeof payload === 'object' && 'error' in payload && payload.error) {
+      throw new Error('服务商拒绝返回模型列表。请检查当前 Key 和模型列表权限，或手动填写模型 ID。');
     }
-    return parseModelDetails(payload).filter(({ id }) => id !== apiKey && (apiKey.length < 8 || !id.includes(apiKey)));
+    return readAvailableModels(payload, [apiKey, ...knownKeys]);
   } catch (error) {
     if (timedOut) {
       throw new Error('获取模型列表超时，请重试，或手动填写模型 ID。');

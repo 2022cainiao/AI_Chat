@@ -39,6 +39,44 @@ test('bounds a large active transcript to the configured input budget', () => {
   assert.equal(context.messages.at(-1)?.id, 'latest');
 });
 
+test('recalls complete archived turns by identifiers introduced by the assistant and keeps the best hit under budget', () => {
+  const original = message('relay-question', 'user', '怎么定位中转站连接断开？');
+  const answer = message('relay-answer', 'assistant', '日志中出现 ECONNRESET 或 UnknownHostException。');
+  const partial = { ...message('partial', 'assistant', '也看到 ECONNRESET。'), status: 'cancelled' as const };
+  const history = [original, answer,
+    message('wrong', 'user', '另一个项目的网络日志'), message('wrong-answer', 'assistant', 'ECONNRESET_LIMIT'),
+    message('unfinished', 'user', '说到其他连接时'), partial,
+  ];
+  const recent = Array.from({ length: 13 }, (_, index) => [
+    message(`other-${index}`, 'user', '旅行路线'),
+    message(`other-answer-${index}`, 'assistant', '路线说明 '.repeat(210)),
+  ]).flat();
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 4000 };
+  for (const identifier of ['ＥＣＯＮＮＲＥＳＥＴ', 'UnknownHostException']) {
+    const question = message('current', 'user', identifier);
+    const result = prepareContext([...history, ...recent, question], settings);
+    assert.deepEqual(result.messages.filter(({ id }) => !id.startsWith('other-')), [original, answer, question]);
+    assert.ok(result.messages.includes(recent.at(-1)!));
+    assert.ok(result.summary.estimatedTokens <= 3400);
+    assert.equal(result.summary.retrievedMessages, 2);
+  }
+});
+
+test('prefers the newest archived exact match when candidates are otherwise equal', () => {
+  const first = message('first-question', 'user', '调试连接行为');
+  const second = message('second-question', 'user', '调试连接行为');
+  const firstAnswer = message('first-answer', 'assistant', '中转站提示 socket.reset。');
+  const secondAnswer = message('second-answer', 'assistant', '另一次出现 socket.reset。');
+  const recent = Array.from({ length: 13 }, (_, index) => [
+    message(`other-${index}`, 'user', '旅行路线'),
+    message(`other-answer-${index}`, 'assistant', '路线说明 '.repeat(210)),
+  ]).flat();
+  const question = message('current', 'user', 'socket.reset');
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 4000 };
+  const { messages } = prepareContext([first, firstAnswer, second, secondAnswer, ...recent, question], settings);
+  assert.deepEqual(messages.filter(({ id }) => !id.startsWith('other-')), [second, secondAnswer, question]);
+});
+
 test('keeps the referenced turn and the latest related correction ahead of unrelated recent history', () => {
   const original = message('react-question', 'user', 'React 18 的 API 写法');
   const response = message('react-answer', 'assistant', 'React API 的示例');

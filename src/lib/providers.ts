@@ -1,6 +1,8 @@
 import { DEFAULT_SETTINGS } from '../types';
-import type { Conversation, ExaSettings, ModelSelection, ProviderId, ProviderSettings, ProviderState } from '../types';
+import type { Conversation, ExaSettings, ModelSelection, ProviderId, ProviderKey, ProviderSettings, ProviderState } from '../types';
 import { EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from './exa-usage';
+import { buildChatCompletionsUrl } from './openai-protocol';
+import { redactSecrets } from './redact-secrets';
 
 export const PROVIDERS: ProviderId[] = ['openai', 'deepseek'];
 export const PROVIDER_NAMES: Record<ProviderId, string> = {
@@ -27,10 +29,12 @@ export function getConversationModel(conversation: Conversation): ModelSelection
 
 export type ProviderConfig = Omit<ProviderSettings, 'apiKey'>;
 export type ExaConfig = Omit<ExaSettings, 'apiKey'> & { hasKey: boolean };
+export type ExaConfigChange = { enabled: boolean; monthlyLimit: number; replacement: string; removeKey: boolean };
 export type ProviderConfigView = {
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderConfig>;
   hasKey: Record<ProviderId, boolean>;
+  credentials: Record<ProviderId, { keys: Omit<ProviderKey, 'apiKey'>[]; activeId: string | null }>;
   exa: Record<ProviderId, ExaConfig>;
 };
 
@@ -41,6 +45,10 @@ export function getProviderConfigView(state: ProviderState): ProviderConfigView 
     activeProvider: state.activeProvider,
     profiles: { openai, deepseek },
     hasKey: { openai: Boolean(openaiKey), deepseek: Boolean(deepseekKey) },
+    credentials: Object.fromEntries(PROVIDERS.map((provider) => {
+      const { keys, activeId } = state.credentials[provider];
+      return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch }) => ({ id, label, baseUrl, relayWebSearch })) }];
+    })) as ProviderConfigView['credentials'],
     exa: { openai: exaConfig(state.exaByProvider.openai), deepseek: exaConfig(state.exaByProvider.deepseek) },
   };
 }
@@ -49,12 +57,67 @@ function exaConfig({ apiKey, ...settings }: ExaSettings): ExaConfig {
   return { ...settings, hasKey: Boolean(apiKey) };
 }
 
-export function withProviderKey(config: ProviderConfig, savedKey: string, replacement: string): ProviderSettings {
-  return { ...config, apiKey: replacement.trim() || savedKey };
+export function withProviderKey(config: ProviderConfig, saved: Pick<ProviderSettings, 'apiKey' | 'baseUrl'>, replacement: string): ProviderSettings {
+  const newKey = replacement.trim();
+  if (!newKey && saved.apiKey &&
+      buildChatCompletionsUrl(config.baseUrl) !== buildChatCompletionsUrl(saved.baseUrl)) {
+    throw new Error('API 地址已更改，请为这个地址添加或选择对应的 Key。');
+  }
+  return { ...config, apiKey: newKey || saved.apiKey };
 }
 
-export function clearProviderKey(state: ProviderState, provider: ProviderId): ProviderState {
-  return { ...state, profiles: { ...state.profiles, [provider]: { ...state.profiles[provider], apiKey: '' } } };
+export function selectProviderKey(state: ProviderState, provider: ProviderId, id: string | null): ProviderState {
+  const credentials = state.credentials[provider];
+  const key = credentials.keys.find((entry) => entry.id === id);
+  if (id !== null && !key) throw new Error('找不到这条 API Key，请重新选择。');
+  const profile = state.profiles[provider];
+  return {
+    ...state,
+    credentials: { ...state.credentials, [provider]: { ...credentials, activeId: id } },
+    profiles: { ...state.profiles, [provider]: {
+      ...profile, apiKey: key?.apiKey ?? '',
+      baseUrl: key?.baseUrl ?? profile.baseUrl,
+      relayWebSearch: key?.relayWebSearch ?? profile.relayWebSearch,
+    } },
+  };
+}
+
+export function saveProviderKey(state: ProviderState, config: ProviderConfig, entry: Pick<ProviderKey, 'id' | 'label' | 'apiKey'>, replace: boolean): ProviderState {
+  const { provider, relayWebSearch } = config;
+  const { keys, activeId } = state.credentials[provider];
+  const existing = keys.find((key) => key.id === entry.id);
+  if (replace && !existing) throw new Error('找不到要更换的 API Key。');
+  const baseUrl = config.baseUrl.trim().replace(/\/+$/, '');
+  const endpoint = buildChatCompletionsUrl(baseUrl);
+  const apiKey = entry.apiKey.trim();
+  if (!apiKey || /\s/u.test(apiKey)) throw new Error('请输入有效的 API Key，密钥中不能有空格。');
+  if (keys.some((key) => key.id !== entry.id && key.apiKey === apiKey && buildChatCompletionsUrl(key.baseUrl) === endpoint)) {
+    throw new Error('这个地址已经保存了同一条 Key。');
+  }
+  const label = entry.label.trim();
+  const savedKeys = [
+    apiKey, ...Object.values(state.credentials).flatMap(({ keys }) => keys.map((key) => key.apiKey)),
+    ...Object.values(state.exaByProvider).map((exa) => exa.apiKey),
+  ];
+  if (label && label !== redactSecrets(label, savedKeys)) {
+    throw new Error('请用好辨认的名称标记 Key，例如「个人」或「备用」。');
+  }
+  if (baseUrl !== redactSecrets(baseUrl, savedKeys.filter((secret) => secret.length >= 8))) {
+    throw new Error('请填写 API 基础地址，将密钥放在 API Key 输入框。');
+  }
+  let number = keys.length + 1;
+  while (keys.some((key) => key.label === `Key ${number}`)) number++;
+  const key = { id: entry.id, label: label || existing?.label || `Key ${number}`, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch };
+  const next = { ...state, credentials: { ...state.credentials, [provider]: {
+    activeId, keys: replace ? keys.map((item) => item.id === key.id ? key : item) : [...keys, key],
+  } } };
+  return !keys.length || activeId === key.id ? selectProviderKey(next, provider, key.id) : next;
+}
+
+export function removeProviderKey(state: ProviderState, provider: ProviderId, id: string): ProviderState {
+  const { keys, activeId } = state.credentials[provider];
+  const next = { ...state, credentials: { ...state.credentials, [provider]: { activeId, keys: keys.filter((key) => key.id !== id) } } };
+  return activeId === id ? selectProviderKey(next, provider, null) : next;
 }
 
 export function withoutApiKeys(state: ProviderState): ProviderState {
@@ -64,6 +127,7 @@ export function withoutApiKeys(state: ProviderState): ProviderState {
       openai: { ...state.profiles.openai, apiKey: '' },
       deepseek: { ...state.profiles.deepseek, apiKey: '' },
     },
+    credentials: { openai: { keys: [], activeId: null }, deepseek: { keys: [], activeId: null } },
     exaByProvider: {
       openai: { ...state.exaByProvider.openai, apiKey: '', enabled: false },
       deepseek: { ...state.exaByProvider.deepseek, apiKey: '', enabled: false },
@@ -75,6 +139,7 @@ export function createProviderState(): ProviderState {
   return {
     version: 2,
     activeProvider: 'openai',
+    credentials: { openai: { keys: [], activeId: null }, deepseek: { keys: [], activeId: null } },
     exaByProvider: { openai: restoreExaSettings(), deepseek: restoreExaSettings() },
     profiles: {
       openai: { ...DEFAULT_SETTINGS },
@@ -101,6 +166,7 @@ export function restoreProviderState(value: unknown): ProviderState {
     version?: number;
     exa?: Partial<ExaSettings>;
     exaByProvider?: Partial<Record<ProviderId, Partial<ExaSettings>>>;
+    credentials?: Partial<ProviderState['credentials']>;
   };
   if (saved.version === 2 && saved.profiles) {
     // Copy the old shared Exa settings once. Saved provider settings take precedence on later loads.
@@ -110,6 +176,20 @@ export function restoreProviderState(value: unknown): ProviderState {
         relayWebSearch: provider === 'openai' && saved.profiles[provider]?.relayWebSearch === true,
       };
       state.exaByProvider[provider] = restoreExaSettings(saved.exaByProvider === undefined ? saved.exa : saved.exaByProvider?.[provider]);
+      const credentials = saved.credentials?.[provider];
+      if (!credentials) {
+        importLegacyProviderKey(state, provider);
+        continue;
+      }
+      const keys = Array.isArray(credentials.keys) ? credentials.keys.filter((key) =>
+        key && typeof key.id === 'string' && typeof key.label === 'string' &&
+        typeof key.apiKey === 'string' && Boolean(key.apiKey) && typeof key.baseUrl === 'string')
+        .map(({ id, label, apiKey, baseUrl, relayWebSearch }) => ({
+          id, label, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch === true,
+        })) : [];
+      const activeId = keys.some((key) => key.id === credentials.activeId) ? credentials.activeId : null;
+      state.credentials[provider] = { keys, activeId };
+      state.profiles[provider] = selectProviderKey(state, provider, activeId).profiles[provider];
     }
     state.activeProvider = saved.activeProvider === 'deepseek' ? 'deepseek' : 'openai';
     return state;
@@ -133,7 +213,15 @@ export function restoreProviderState(value: unknown): ProviderState {
     supportsImages: supportsImages ?? defaults.supportsImages, inputBudgetTokens: inputBudgetTokens ?? defaults.inputBudgetTokens,
     outputBudgetTokens: outputBudgetTokens ?? defaults.outputBudgetTokens, autoMemory: autoMemory ?? defaults.autoMemory,
   };
+  importLegacyProviderKey(state, provider);
   return state;
+}
+
+export function importLegacyProviderKey(state: ProviderState, provider: ProviderId): void {
+  const { apiKey, baseUrl, relayWebSearch } = state.profiles[provider];
+  if (typeof apiKey === 'string' && apiKey.trim()) {
+    state.credentials[provider] = { activeId: 'legacy', keys: [{ id: 'legacy', label: '原有 Key', apiKey, baseUrl, relayWebSearch }] };
+  }
 }
 
 export function assertImageCompatibility(settings: ProviderSettings, messages: { image?: unknown }[]): void {

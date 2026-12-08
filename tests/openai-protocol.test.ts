@@ -7,6 +7,7 @@ import {
   createEventStreamParser,
   fetchModelResponse,
   parseModelDetails,
+  readAvailableModels,
 } from '../src/lib/openai-protocol';
 
 test('builds endpoint URLs from root, versioned, and complete endpoints', () => {
@@ -84,6 +85,13 @@ test('parses model IDs and optional context and output limits', () => {
     { id: 'text-small', contextWindow: 32000, maxOutputTokens: 2048 },
     { id: 'vision-large', contextWindow: 128000, maxOutputTokens: 8192 },
   ]);
+});
+
+test('rejects an empty model list and excludes IDs containing saved credentials', () => {
+  const keys = ['active-test-secret', 'inactive-test-secret'];
+  assert.throws(() => readAvailableModels({ data: [] }, keys), /没有获取到可用模型/);
+  assert.throws(() => readAvailableModels({ data: [{ id: keys[0] }] }, keys), /没有获取到可用模型/);
+  assert.deepEqual(readAvailableModels({ data: [{ id: keys[1] }, { id: 'model-example' }] }, keys), [{ id: 'model-example' }]);
 });
 
 test('parses SSE events split across arbitrary CRLF boundaries and flushes the final event', () => {

@@ -51,6 +51,8 @@ const MODE_ICONS = {
   travel: 'map-outline', entertainment: 'ticket-outline', knowledge: 'bulb-outline', news: 'newspaper-outline',
 } as const;
 const LATEST_MESSAGE_DISTANCE = 100;
+const INPUT_VERTICAL_PADDING = 20;
+const INPUT_LINE_HEIGHT = 26;
 const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0 };
 const FOLLOW_LATEST_MESSAGE = { ...KEEP_VISIBLE_MESSAGE, autoscrollToTopThreshold: LATEST_MESSAGE_DISTANCE };
 
@@ -159,7 +161,7 @@ export function ChatScreen(props: Props) {
   const [picking, setPicking] = useState(false);
   const [preview, setPreview] = useState<string>();
   const [inputFocused, setInputFocused] = useState(false);
-  const [inputHeight, setInputHeight] = useState(46);
+  const [contentHeight, setContentHeight] = useState(0);
   const [contextPreview, setContextPreview] = useState('');
   const [mode, setMode] = useState<QuestionMode>();
   const [modePickerOpen, setModePickerOpen] = useState(false);
@@ -178,7 +180,9 @@ export function ChatScreen(props: Props) {
   const hasMessages = Boolean(conversation?.messages.length);
   // The latest message is at offset zero, even before older rows are measured.
   const messages = useMemo(() => conversation?.messages.slice().reverse() ?? [], [conversation?.messages]);
-  const { width } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
+  const minInputHeight = INPUT_VERTICAL_PADDING + Math.ceil(INPUT_LINE_HEIGHT * Math.max(1, fontScale));
+  const inputHeight = text ? Math.max(minInputHeight, contentHeight) : minInputHeight;
   const imageWidth = Math.min(300, width - 116);
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
@@ -278,7 +282,7 @@ export function ChatScreen(props: Props) {
       if (props.onSend(text, image, mode)) {
         draftImage.current = undefined;
         setText('');
-        setInputHeight(46);
+        setContentHeight(0);
         setImage(undefined);
         selectMode(undefined);
         jumpToLatest(false);
@@ -459,6 +463,7 @@ export function ChatScreen(props: Props) {
 
         <View style={styles.composerArea}>
           {contextPreview ? <Text accessibilityRole="alert" style={styles.contextPreview}>{contextPreview}</Text> : null}
+          {selectedMode && !text && !image ? <Text style={styles.promptExample}>{selectedMode.example}</Text> : null}
           <View style={[styles.composer, inputFocused && styles.composerFocused]}>
             {image ? (
               <View style={styles.attachment}>
@@ -478,13 +483,13 @@ export function ChatScreen(props: Props) {
                   setText(value);
                   setActionError('');
                   if (!value) {
-                    setInputHeight(46);
+                    setContentHeight(0);
                   }
                 }}
                 onContentSizeChange={({ nativeEvent }) => {
-                  setInputHeight(Math.min(150, Math.max(46, nativeEvent.contentSize.height)));
+                  setContentHeight(Math.min(150, nativeEvent.contentSize.height));
                 }}
-                placeholder={selectedMode?.placeholder ?? '输入问题，或添加图片…'} placeholderTextColor={colors.muted}
+                placeholder="输入问题" placeholderTextColor={colors.muted}
                 editable={!busy} accessibilityLabel="聊天消息" maxLength={32000}
                 onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
                 selectionColor={colors.primary}
@@ -615,10 +620,11 @@ const styles = StyleSheet.create({
   retryActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
   retryText: { fontFamily: fonts.medium, color: colors.primary, fontSize: 13 },
   composerArea: { paddingHorizontal: 16, paddingTop: 12, maxWidth: 800, width: '100%', alignSelf: 'center', backgroundColor: colors.background },
+  promptExample: { fontFamily: fonts.regular, fontSize: 13, lineHeight: 20, color: colors.muted, marginHorizontal: 8, marginBottom: 8 },
   composer: { padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 22, backgroundColor: colors.surface, boxShadow: '0 4px 20px rgba(41, 56, 48, 0.04)' },
   composerFocused: { borderColor: colors.primary },
   inputRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 4 },
-  textInput: { flex: 1, minWidth: 0, fontFamily: fonts.regular, fontSize: 16, color: colors.text, paddingHorizontal: 6, paddingVertical: 10, minHeight: 46, maxHeight: 160, textAlignVertical: 'top', lineHeight: 26, outlineWidth: 0 },
+  textInput: { flex: 1, minWidth: 0, fontFamily: fonts.regular, fontSize: 16, color: colors.text, paddingHorizontal: 6, paddingVertical: INPUT_VERTICAL_PADDING / 2, textAlignVertical: 'top', lineHeight: INPUT_LINE_HEIGHT, outlineWidth: 0 },
   imageButton: { width: 44, height: 46, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   sendButton: { width: 44, height: 44, marginBottom: 1, borderRadius: 15, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
   disabled: { backgroundColor: colors.disabled },

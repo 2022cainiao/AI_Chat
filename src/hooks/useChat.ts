@@ -12,8 +12,8 @@ import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
-import { assertImageCompatibility, clearProviderKey, createProviderState, getConversationModel, withProviderKey } from '../lib/providers';
-import type { ProviderConfig } from '../lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, removeProviderKey, saveProviderKey, selectProviderKey, withProviderKey } from '../lib/providers';
+import type { ExaConfigChange, ProviderConfig } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
@@ -46,6 +46,8 @@ type RetryEvidence = SearchEvidence & {
 
 export function useChat() {
   const [providers, setProviders] = useState(createProviderState);
+  const latestProviders = useRef(providers);
+  const providersReadable = useRef(false);
   const [conversation, setConversation] = useState<Conversation | undefined>();
   const [draftModel, setDraftModel] = useState<ModelSelection>();
   const rememberedModel = conversation ? getConversationModel(conversation) : draftModel;
@@ -109,6 +111,8 @@ export function useChat() {
         return;
       }
       if (config.status === 'fulfilled') {
+        latestProviders.current = config.value;
+        providersReadable.current = true;
         setProviders(config.value);
       }
       if (secureStorage.status === 'fulfilled') {
@@ -137,7 +141,7 @@ export function useChat() {
         historyWritable.current = false;
         setError('聊天记录无法读取。为避免覆盖旧记录，已暂停发送和历史修改。请先重启应用或恢复本地数据。');
       } else if (config.status === 'rejected') {
-        setError('API 配置读取失败，请检查后重新保存配置。');
+        setError('已有 API 配置读取失败，请重启后重试。');
       } else if (search.status === 'rejected') {
         setError('联网偏好读取失败，当前按提问场景决定是否联网。');
       }
@@ -238,13 +242,15 @@ export function useChat() {
   }
 
   async function persistProviders(update: (state: ProviderState) => ProviderState, afterSave?: () => Promise<void>) {
+    if (!providersReadable.current) throw new Error('无法读取已有配置，请重启后重试。');
     if (request.current || savingProvider.current || historyOperation.current) {
       throw new Error('请等待当前回复或配置保存完成后再切换。');
     }
-    const next = update(providers);
+    const next = update(latestProviders.current);
     savingProvider.current = true;
     try {
       await saveSettings(next);
+      latestProviders.current = next;
       setProviders(next);
       await afterSave?.();
     } finally {
@@ -253,18 +259,27 @@ export function useChat() {
   }
 
   function providerWithKey(config: ProviderConfig, replacement: string) {
-    return withProviderKey(config, providers.profiles[config.provider].apiKey, replacement);
+    return withProviderKey(config, latestProviders.current.profiles[config.provider], replacement);
   }
 
-  function saveProvider(config: ProviderConfig, replacement: string, applyModel: boolean) {
+  function saveProvider(config: ProviderConfig, applyModel: boolean, exaChange: ExaConfigChange) {
     return persistProviders((previous) => {
-      const normalized = validateSettings(providerWithKey(config, replacement));
+      const normalized = validateSettings(providerWithKey(config, ''), false);
+      const { keys, activeId } = previous.credentials[normalized.provider];
+      const { enabled, monthlyLimit, replacement, removeKey } = exaChange;
+      const apiKey = removeKey ? '' : replacement.trim() || previous.exaByProvider[normalized.provider].apiKey;
+      if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数作为 Exa 月度上限。`);
+      if (!apiKey && enabled && !removeKey) throw new Error('请先填写 Exa API Key，或关闭 Exa 联网开关。');
+      if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
       return {
         ...previous,
-        activeProvider: normalized.provider,
+        activeProvider: normalized.apiKey && normalized.model ? normalized.provider : previous.activeProvider,
         profiles: { ...previous.profiles, [normalized.provider]: normalized },
+        credentials: { ...previous.credentials, [normalized.provider]: { activeId, keys: keys.map((key) =>
+          key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch } : key) } },
+        exaByProvider: { ...previous.exaByProvider, [normalized.provider]: { apiKey, enabled: !removeKey && enabled, monthlyLimit } },
       };
-    }, applyModel ? async () => {
+    }, applyModel && config.model.trim() ? async () => {
       try {
         await rememberModel({ provider: config.provider, model: config.model.trim() });
       } catch (cause) {
@@ -273,29 +288,21 @@ export function useChat() {
     } : undefined);
   }
 
-  function deleteProviderKey(provider: ProviderId) {
-    return persistProviders((previous) => clearProviderKey(previous, provider));
+  function storeProviderKey(config: ProviderConfig, label: string, apiKey: string, replaceId?: string) {
+    return persistProviders((previous) => saveProviderKey(previous, config, { id: replaceId ?? createId(), label, apiKey }, replaceId !== undefined));
   }
 
-  function saveExaSettings(provider: ProviderId, enabled: boolean, monthlyLimit: number, replacement: string) {
-    return persistProviders((previous) => {
-      if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数。`);
-      const apiKey = replacement.trim() || previous.exaByProvider[provider].apiKey;
-      if (!apiKey && enabled) throw new Error('请先填写 Exa API Key。');
-      if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
-      return { ...previous, exaByProvider: { ...previous.exaByProvider, [provider]: { apiKey, enabled, monthlyLimit } } };
-    });
+  function activateProviderKey(provider: ProviderId, id: string) {
+    return persistProviders((previous) => selectProviderKey(previous, provider, id));
   }
 
-  function deleteExaKey(provider: ProviderId) {
-    return persistProviders((previous) => ({
-      ...previous,
-      exaByProvider: { ...previous.exaByProvider, [provider]: { ...previous.exaByProvider[provider], apiKey: '', enabled: false } },
-    }));
+  function deleteProviderKey(provider: ProviderId, id: string) {
+    return persistProviders((previous) => removeProviderKey(previous, provider, id));
   }
 
   function configuredKeys() {
-    return [...Object.values(providers.exaByProvider), ...Object.values(providers.profiles)].map(({ apiKey }) => apiKey);
+    return [...Object.values(providers.exaByProvider), ...Object.values(providers.credentials).flatMap(({ keys }) => keys)]
+      .map(({ apiKey }) => apiKey);
   }
 
   function testProviderConnection(config: ProviderConfig, replacement: string, signal: AbortSignal) {
@@ -306,8 +313,8 @@ export function useChat() {
     });
   }
 
-  function getProviderModels(config: ProviderConfig, replacement: string, signal: AbortSignal) {
-    return fetchProviderModels(providerWithKey(config, replacement), signal);
+  function getProviderModels(config: ProviderConfig, signal: AbortSignal) {
+    return fetchProviderModels(providerWithKey(config, ''), signal, configuredKeys());
   }
 
   async function rememberModel(selection: ModelSelection) {
@@ -748,11 +755,11 @@ export function useChat() {
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
-    exaEnabled, exaUsage, exaProgress, saveExaSettings, deleteExaKey,
+    exaEnabled, exaUsage, exaProgress,
     searchPreference, changeSearchPreference,
     conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
-    saveProvider, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
+    saveProvider, storeProviderKey, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
     send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
     stop: () => {
       request.current?.abort();
