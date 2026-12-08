@@ -72,6 +72,7 @@ export default function App() {
         exaUsed={exaUsed}
         onSave={chat.saveProvider}
         onStoreKey={chat.storeProviderKey}
+        onRenameKey={chat.changeProviderKeyLabel}
         onActivateKey={chat.activateProviderKey}
         onDeleteKey={chat.deleteProviderKey}
         onTestConnection={chat.testProviderConnection}

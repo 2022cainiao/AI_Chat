@@ -7,6 +7,7 @@ import type { ASTNode, RenderRules } from 'react-native-markdown-display';
 
 import { colors, fonts } from '../theme';
 import { createMessageParser } from '../lib/message-markdown';
+import { summarizeWebSources } from '../lib/web-search';
 import type { WebCitation } from '../types';
 
 const monospace = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
@@ -94,20 +95,19 @@ function openLink(url: string): boolean {
 
 function WebSources({ citations }: { citations: WebCitation[] }) {
   const [expanded, setExpanded] = useState(false);
-  const sources = useMemo(() => Array.from(new Map(citations.map(({ url, title }) => [url, title])), ([url, title]) => ({
-    url, title, domain: new URL(url).hostname,
-  })), [citations]);
+  const sources = useMemo(() => summarizeWebSources(citations), [citations]);
+  if (!sources.length) return null;
   return (
     <View style={styles.sources}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded }} style={styles.sourceToggle} onPress={() => setExpanded((value) => !value)}>
         <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={colors.primary} />
         <Text style={styles.sourceTitle}>网页来源（{sources.length}）</Text>
       </Pressable>
-      {expanded ? sources.map(({ url, title, domain }) => (
+      {expanded ? sources.map(({ url, title, domain, path }) => (
         <Pressable key={url} accessibilityRole="link" style={styles.sourceRow} onPress={() => openLink(url)}>
           <View style={styles.sourceText}>
-            <Text style={styles.sourceTitle} numberOfLines={2}>{title || domain}</Text>
-            {title && title !== domain ? <Text style={styles.sourceDomain} numberOfLines={1}>{domain}</Text> : null}
+            <Text style={styles.sourceTitle} numberOfLines={2}>{title && title !== domain ? title : path || domain}</Text>
+            {(title && title !== domain) || path ? <Text style={styles.sourceDomain} numberOfLines={1}>{domain}</Text> : null}
           </View>
           <Ionicons name="open-outline" size={16} color={colors.primary} />
         </Pressable>

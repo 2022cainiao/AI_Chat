@@ -17,7 +17,7 @@ import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
 import { FEATURED_QUESTION_MODES, QUESTION_MODE_GROUPS, QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { getWebSearchEndpoint, limitWebSearchInput, webSearchSetupHint } from '../lib/web-search';
+import { getWebSearchEndpoint, limitWebSearchInput, WEB_SEARCH_CHANNEL_NAMES, webSearchSetupHint } from '../lib/web-search';
 import type { SearchSettings } from '../lib/web-search';
 import { resolveReplySearch } from '../lib/search-intent';
 import type { ExaProgress } from '../lib/exa-research';
@@ -77,11 +77,14 @@ function QuestionModeOptions({ modes, selected, onSelect }: {
 
 function webSearchLabel(message: ChatMessage): string {
   switch (message.webSearch?.status) {
-    case 'searched':
-      if (message.webSearch.pageRead === 'fresh') return '已联网搜索 · 已读取原页';
-      if (message.webSearch.pageRead === 'limited') return '已联网搜索 · 原页资料有限';
-      if (message.webSearch.pageRead === 'unavailable') return '已联网搜索 · 本次仅采用搜索摘录';
-      return '已联网搜索';
+    case 'searched': {
+      const { channel, pageRead } = message.webSearch;
+      const label = channel ? `已联网搜索 · ${WEB_SEARCH_CHANNEL_NAMES[channel]}` : '已联网搜索';
+      if (pageRead === 'fresh') return `${label} · 已读取原页`;
+      if (pageRead === 'limited') return `${label} · 原页资料有限`;
+      if (pageRead === 'unavailable') return `${label} · 本次仅采用搜索摘录`;
+      return label;
+    }
     case 'skipped': return '本次未执行网页搜索';
     case 'failed': return '联网搜索未完成';
     case 'pending': return message.status === 'streaming' ? '正在准备回复…' : '联网查询已停止';
@@ -172,7 +175,8 @@ export function ChatScreen(props: Props) {
   const usingExa = exa !== undefined;
   const nativeSearch = usingExa ? undefined : getWebSearchEndpoint(settings);
   const searchAvailable = configured && (usingExa || Boolean(nativeSearch));
-  const searchLabel = usingExa ? 'Exa 按需联网' : nativeSearch?.relay ? '中转站按需联网' : '按需联网已开启';
+  const searchChannel = usingExa ? 'exa' : nativeSearch?.relay ? 'relay' : settings.provider;
+  const searchLabel = `${WEB_SEARCH_CHANNEL_NAMES[searchChannel]} 按需联网`;
   const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
   const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);

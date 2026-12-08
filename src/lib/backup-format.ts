@@ -396,6 +396,7 @@ function parseConversation(value: unknown): Conversation {
       ...(questionMode === undefined ? {} : { questionMode }),
       webSearch: webSearch && {
         status: webSearch.status,
+        ...(webSearch.channel === undefined ? {} : { channel: webSearch.channel }),
         ...(webSearch.pageRead === undefined ? {} : { pageRead: webSearch.pageRead }),
         citations: webSearch.citations?.map(({ url, title, end }) => ({ url, title, end })),
       },

@@ -82,6 +82,32 @@ export function selectProviderKey(state: ProviderState, provider: ProviderId, id
   };
 }
 
+function storedApiKeys(state: ProviderState): string[] {
+  return [
+    ...Object.values(state.credentials).flatMap(({ keys }) => keys.map((key) => key.apiKey)),
+    ...Object.values(state.exaByProvider).map((exa) => exa.apiKey),
+  ];
+}
+
+function validateKeyLabel(value: string, apiKeys: string[]): string {
+  const label = value.trim();
+  if (label.length > 32) throw new Error('Key 别名最多 32 个字符。');
+  if (label && label !== redactSecrets(label, apiKeys)) {
+    throw new Error('请用好辨认的名称标记 Key，例如「个人」或「备用」。');
+  }
+  return label;
+}
+
+export function renameProviderKey(state: ProviderState, provider: ProviderId, id: string, value: string): ProviderState {
+  const { keys, activeId } = state.credentials[provider];
+  if (!keys.some((key) => key.id === id)) throw new Error('找不到要重命名的 API Key。');
+  const label = validateKeyLabel(value, storedApiKeys(state));
+  if (!label) throw new Error('请输入 Key 别名。');
+  return { ...state, credentials: { ...state.credentials, [provider]: {
+    activeId, keys: keys.map((key) => key.id === id ? { ...key, label } : key),
+  } } };
+}
+
 export function saveProviderKey(state: ProviderState, config: ProviderConfig, entry: Pick<ProviderKey, 'id' | 'label' | 'apiKey'>, replace: boolean): ProviderState {
   const { provider, relayWebSearch } = config;
   const { keys, activeId } = state.credentials[provider];
@@ -94,14 +120,8 @@ export function saveProviderKey(state: ProviderState, config: ProviderConfig, en
   if (keys.some((key) => key.id !== entry.id && key.apiKey === apiKey && buildChatCompletionsUrl(key.baseUrl) === endpoint)) {
     throw new Error('这个地址已经保存了同一条 Key。');
   }
-  const label = entry.label.trim();
-  const savedKeys = [
-    apiKey, ...Object.values(state.credentials).flatMap(({ keys }) => keys.map((key) => key.apiKey)),
-    ...Object.values(state.exaByProvider).map((exa) => exa.apiKey),
-  ];
-  if (label && label !== redactSecrets(label, savedKeys)) {
-    throw new Error('请用好辨认的名称标记 Key，例如「个人」或「备用」。');
-  }
+  const savedKeys = [apiKey, ...storedApiKeys(state)];
+  const label = validateKeyLabel(entry.label, savedKeys);
   if (baseUrl !== redactSecrets(baseUrl, savedKeys.filter((secret) => secret.length >= 8))) {
     throw new Error('请填写 API 基础地址，将密钥放在 API Key 输入框。');
   }

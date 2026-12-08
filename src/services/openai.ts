@@ -238,7 +238,9 @@ export async function requestCompletion(options: {
         deferTextUntilFinal: search.relay,
         signal: controller.signal,
         onDelta,
-        onResult: onWebSearch,
+        onResult: ({ content, webSearch }) => onWebSearch({
+          content, webSearch: { ...webSearch, channel: search.relay ? 'relay' : settings.provider },
+        }),
       });
       return;
     }

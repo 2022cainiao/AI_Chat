@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, removeProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, removeProviderKey, renameProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
 import type { Conversation } from '../src/types';
 
@@ -15,6 +15,24 @@ test('restores the model from each chat independently and prefers a saved switch
   assert.deepEqual(getConversationModel(switched), { provider: 'openai', model: 'gpt-new' });
   assert.deepEqual(getConversationModel(chat), { provider: 'deepseek', model: 'deepseek-flash' });
   assert.equal(getConversationModel({ ...chat, messages: [] }), undefined);
+});
+
+test('renames a saved key without replacing its secret, endpoint or selection', () => {
+  const legacy = restoreProviderState({ apiKey: 'original-test-key', baseUrl: 'https://relay.example/v1', model: 'gpt-example' });
+  const relay = { ...legacy.profiles.openai, relayWebSearch: true };
+  const state = saveProviderKey(legacy, relay, { id: 'secondary', label: '备用', apiKey: 'secondary-test-key' }, false);
+
+  const renamed = renameProviderKey(state, 'openai', 'legacy', '  官方个人  ');
+  assert.deepEqual(renamed.profiles, state.profiles);
+  assert.equal(renamed.activeProvider, state.activeProvider);
+  assert.equal(renamed.credentials.openai.activeId, 'legacy');
+  assert.deepEqual(renamed.credentials.openai.keys, [
+    { ...state.credentials.openai.keys[0], label: '官方个人' }, state.credentials.openai.keys[1],
+  ]);
+  assert.equal(getProviderConfigView(restoreProviderState(renamed)).credentials.openai.keys[0].label, '官方个人');
+  assert.throws(() => renameProviderKey(state, 'openai', 'missing', '个人'), /找不到/);
+  assert.throws(() => renameProviderKey(state, 'openai', 'legacy', '  '), /请输入/);
+  assert.throws(() => renameProviderKey(state, 'openai', 'legacy', 'secondary-test-key'), /好辨认/);
 });
 
 test('creates independent OpenAI and DeepSeek profiles', () => {

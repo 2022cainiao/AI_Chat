@@ -1,4 +1,4 @@
-import type { ProviderSettings, WebCitation, WebSearch } from '../types';
+import type { ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
 import { SEARCH_COVERAGE_GUIDANCE } from './search-intent';
@@ -11,6 +11,10 @@ type SearchInput = {
 const MAX_CITATIONS = 40;
 const DEEPSEEK_RESPONSES_URL = 'https://api.deepseek.com/responses';
 const HI_CODE_CN_RESPONSES_URL = 'https://api-cn.hi-code.cc/v1/responses';
+
+export const WEB_SEARCH_CHANNEL_NAMES: Record<WebSearchChannel, string> = {
+  exa: 'Exa', openai: 'OpenAI 官方', relay: '中转站', deepseek: 'DeepSeek 官方',
+};
 
 function getSearchChatUrl(baseUrl: string): string | undefined {
   try {
@@ -148,6 +152,33 @@ export function sourceUrl(value: unknown): URL | undefined {
   return undefined;
 }
 
+function sourceIdentity(url: URL): string {
+  const parts = /^(https?:\/\/[^/?#]+)([^?#]*)(?:\?([^#]*))?(#.*)?$/i.exec(url.href);
+  if (!parts) return url.href;
+  const [, origin, path, search = '', fragment = ''] = parts;
+  // Preserve hash-based page routes while ignoring anchors within an article.
+  const hash = /^#(?:\/|!)/.test(fragment) ? fragment : '';
+  const query = search.split('&').filter((part) => part && !/^(?:utm_[a-z_]+|gclid|fbclid|msclkid)(?:=|$)/i.test(part)).join('&');
+  return `${origin.toLowerCase()}${path || '/'}${query ? `?${query}` : ''}${hash}`;
+}
+
+export function summarizeWebSources(citations: readonly WebCitation[]) {
+  const sources = new Map<string, { url: string; title: string; domain: string; path: string }>();
+  for (const citation of citations) {
+    const url = sourceUrl(citation.url);
+    if (!url) continue;
+    const key = sourceIdentity(url);
+    const title = citation.title.trim();
+    const domain = url.hostname;
+    const previous = sources.get(key);
+    if (!previous || ((!previous.title || previous.title === previous.domain) && title && title !== domain)) {
+      const path = key.replace(/^https?:\/\/[^/?#]+\/?/i, '');
+      sources.set(key, { url: citation.url, title, domain, path });
+    }
+  }
+  return [...sources.values()];
+}
+
 export function containsCredential(url: string, apiKeys: readonly string[]): boolean {
   let decoded = url;
   try {
@@ -162,6 +193,7 @@ export function containsCredential(url: string, apiKeys: readonly string[]): boo
 export function redactWebSearchSources(search: WebSearch, apiKeys: readonly string[]): WebSearch {
   return {
     status: search.status,
+    ...(search.channel === undefined ? {} : { channel: search.channel }),
     pageRead: search.pageRead,
     citations: search.citations?.filter(({ url }) => !containsCredential(url, apiKeys)).map(({ url, title, end }) => ({
       url, title: redactSecrets(title, apiKeys).slice(0, 300), end,
@@ -171,8 +203,9 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
 
 export function isWebSearch(value: unknown, contentLength: number): value is WebSearch {
   if (!value || typeof value !== 'object') return false;
-  const { status, citations, pageRead } = value as WebSearch;
+  const { status, channel, citations, pageRead } = value as WebSearch;
   return ['pending', 'searched', 'skipped', 'failed'].includes(status) &&
+    (channel === undefined || (typeof channel === 'string' && Object.hasOwn(WEB_SEARCH_CHANNEL_NAMES, channel))) &&
     (pageRead === undefined || (status === 'searched' && ['fresh', 'limited', 'unavailable'].includes(pageRead))) &&
     (citations === undefined || (
     Array.isArray(citations) && citations.length <= MAX_CITATIONS && citations.every((citation) =>
@@ -204,7 +237,7 @@ export function parseWebSearchResult(response: SearchResponse, apiKey = '', comp
     const { url: rawUrl, title } = value as { url?: unknown; title?: unknown };
     const url = sourceUrl(rawUrl);
     if (!url || typeof rawUrl !== 'string' || containsCredential(rawUrl, [apiKey])) return;
-    const key = `${url.href}\n${end ?? ''}`;
+    const key = `${sourceIdentity(url)}\n${end ?? ''}`;
     if (seen.has(key)) return;
     seen.add(key);
     citations.push({ url: rawUrl, title: (typeof title === 'string' && redactSecrets(title, [apiKey]).trim() || url.hostname).slice(0, 300), end });

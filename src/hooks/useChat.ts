@@ -12,7 +12,7 @@ import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
-import { assertImageCompatibility, createProviderState, getConversationModel, removeProviderKey, saveProviderKey, selectProviderKey, withProviderKey } from '../lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, removeProviderKey, renameProviderKey, saveProviderKey, selectProviderKey, withProviderKey } from '../lib/providers';
 import type { ExaConfigChange, ProviderConfig } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
@@ -241,7 +241,7 @@ export function useChat() {
     }
   }
 
-  async function persistProviders(update: (state: ProviderState) => ProviderState, afterSave?: () => Promise<void>) {
+  async function persistProviders(update: (state: ProviderState) => ProviderState) {
     if (!providersReadable.current) throw new Error('无法读取已有配置，请重启后重试。');
     if (request.current || savingProvider.current || historyOperation.current) {
       throw new Error('请等待当前回复或配置保存完成后再切换。');
@@ -252,7 +252,6 @@ export function useChat() {
       await saveSettings(next);
       latestProviders.current = next;
       setProviders(next);
-      await afterSave?.();
     } finally {
       savingProvider.current = false;
     }
@@ -262,7 +261,7 @@ export function useChat() {
     return withProviderKey(config, latestProviders.current.profiles[config.provider], replacement);
   }
 
-  function saveProvider(config: ProviderConfig, applyModel: boolean, exaChange: ExaConfigChange) {
+  function saveProvider(config: ProviderConfig, exaChange: ExaConfigChange) {
     return persistProviders((previous) => {
       const normalized = validateSettings(providerWithKey(config, ''), false);
       const { keys, activeId } = previous.credentials[normalized.provider];
@@ -273,23 +272,20 @@ export function useChat() {
       if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
       return {
         ...previous,
-        activeProvider: normalized.apiKey && normalized.model ? normalized.provider : previous.activeProvider,
         profiles: { ...previous.profiles, [normalized.provider]: normalized },
         credentials: { ...previous.credentials, [normalized.provider]: { activeId, keys: keys.map((key) =>
           key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch } : key) } },
         exaByProvider: { ...previous.exaByProvider, [normalized.provider]: { apiKey, enabled: !removeKey && enabled, monthlyLimit } },
       };
-    }, applyModel && config.model.trim() ? async () => {
-      try {
-        await rememberModel({ provider: config.provider, model: config.model.trim() });
-      } catch (cause) {
-        throw new Error('供应商配置已保存，但当前对话的模型未能保存。请重试。', { cause });
-      }
-    } : undefined);
+    });
   }
 
   function storeProviderKey(config: ProviderConfig, label: string, apiKey: string, replaceId?: string) {
     return persistProviders((previous) => saveProviderKey(previous, config, { id: replaceId ?? createId(), label, apiKey }, replaceId !== undefined));
+  }
+
+  function changeProviderKeyLabel(provider: ProviderId, id: string, label: string) {
+    return persistProviders((previous) => renameProviderKey(previous, provider, id, label));
   }
 
   function activateProviderKey(provider: ProviderId, id: string) {
@@ -432,7 +428,7 @@ export function useChat() {
       }
       if (evidence) {
         const { citations, pageRead } = evidence.result;
-        searchResult = { status: 'searched', citations, pageRead };
+        searchResult = { status: 'searched', channel: 'exa', citations, pageRead };
         if (!retainedReply) updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;
@@ -759,7 +755,7 @@ export function useChat() {
     searchPreference, changeSearchPreference,
     conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
-    saveProvider, storeProviderKey, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
+    saveProvider, storeProviderKey, changeProviderKeyLabel, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
     send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
     stop: () => {
       request.current?.abort();

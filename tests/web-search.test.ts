@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice } from '../src/lib/web-search';
+import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
+
+test('groups tracking variants while keeping different articles and navigation routes from the same host', () => {
+  const sources = summarizeWebSources([
+    { url: 'https://apnews.com/article/one?utm_source=search#top', title: 'apnews.com', end: 3 },
+    { url: 'https://apnews.com/article/one?fbclid=abc#details', title: 'Article one', end: 6 },
+    { url: 'https://apnews.com/article/two', title: 'apnews.com' },
+    { url: 'https://apnews.com/find?id=10&utm_medium=search', title: '' },
+    { url: 'https://apnews.com/find?id=20', title: '' },
+    { url: 'https://apnews.com/app#/one', title: '' },
+    { url: 'https://apnews.com/app#/two', title: '' },
+    { url: 'https://apnews.com/test?id=%', title: '' },
+  ]);
+
+  assert.deepEqual(sources.map(({ path }) => path), ['article/one', 'article/two', 'find?id=10', 'find?id=20', 'app#/one', 'app#/two', 'test?id=%']);
+  assert.equal(sources[0].title, 'Article one');
+  assert.equal(sources[0].url, 'https://apnews.com/article/one?fbclid=abc#details');
+});
 import { DEFAULT_SETTINGS } from '../src/types';
 import { resolveReplySearch, SEARCH_COVERAGE_GUIDANCE, searchRetryFailure } from '../src/lib/search-intent';
 

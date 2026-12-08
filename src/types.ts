@@ -36,8 +36,10 @@ export type ImageAttachment = {
 
 export type WebCitation = { url: string; title: string; end?: number };
 
+export type WebSearchChannel = 'exa' | 'openai' | 'relay' | 'deepseek';
 export type WebSearch = {
   status: 'pending' | 'searched' | 'skipped' | 'failed';
+  channel?: WebSearchChannel;
   citations?: WebCitation[];
   pageRead?: 'fresh' | 'limited' | 'unavailable';
 };
