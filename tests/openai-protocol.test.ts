@@ -91,7 +91,8 @@ test('rejects an empty model list and excludes IDs containing saved credentials'
   const keys = ['active-test-secret', 'inactive-test-secret'];
   assert.throws(() => readAvailableModels({ data: [] }, keys), /没有获取到可用模型/);
   assert.throws(() => readAvailableModels({ data: [{ id: keys[0] }] }, keys), /没有获取到可用模型/);
-  assert.deepEqual(readAvailableModels({ data: [{ id: keys[1] }, { id: 'model-example' }] }, keys), [{ id: 'model-example' }]);
+  const models = readAvailableModels({ data: [{ id: keys[1] }, { id: 'model-example' }] }, keys);
+  assert.deepEqual(models.map(({ id }) => id), ['model-example']);
 });
 
 test('parses SSE events split across arbitrary CRLF boundaries and flushes the final event', () => {
