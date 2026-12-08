@@ -3,10 +3,11 @@ import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
 import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
 import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { useFonts } from 'expo-font';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useMemo, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { initialWindowMetrics, SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ChatScreen } from './src/components/ChatScreen';
 import { HistoryModal } from './src/components/HistoryModal';
@@ -16,6 +17,10 @@ import { useChat } from './src/hooks/useChat';
 import { getProviderConfigView } from './src/lib/providers';
 import { exaUsageCount } from './src/lib/exa-usage';
 import { colors } from './src/theme';
+
+if (Platform.OS !== 'web') {
+  void SplashScreen.preventAutoHideAsync().catch(() => undefined);
+}
 
 export default function App() {
   const chat = useChat();
@@ -32,81 +37,88 @@ export default function App() {
     Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
   });
 
-  if (!chat.ready || (!fontsLoaded && !fontError)) {
-    return <View style={styles.loading}><ActivityIndicator size="large" color={colors.primary} /></View>;
-  }
+  const ready = chat.ready && (fontsLoaded || Boolean(fontError));
 
   return (
-    <SafeAreaProvider>
+    <SafeAreaProvider initialMetrics={initialWindowMetrics} style={styles.root}>
       <StatusBar style="dark" />
-      <ChatScreen
-        key={chat.history.activeId ?? 'new-conversation'}
-        conversation={chat.conversation}
-        configured={chat.configured}
-        model={chat.settings.model}
-        provider={chat.settings.provider}
-        settings={chatConfig}
-        exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[chat.settings.provider].monthlyLimit } : undefined}
-        exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
-        reopenChat={reopenChat}
-        searchPreference={chat.searchPreference}
-        busy={chat.busy}
-        retainedReplyId={chat.retainedReplyId}
-        canReuseSearchEvidence={chat.canReuseSearchEvidence}
-        error={chat.error}
-        onSettings={() => setSettingsOpen(true)}
-        onModels={() => setModelsOpen(true)}
-        onHistory={() => setHistoryOpen(true)}
-        onDismissError={chat.dismissError}
-        onSearchPreferenceChange={chat.changeSearchPreference}
-        onSend={chat.send}
-        onStop={chat.stop}
-        onRetry={chat.retry}
-      />
-      <SettingsModal
-        visible={settingsOpen}
-        providers={providerConfigs}
-        conversationProvider={chat.settings.provider}
-        busy={chat.busy}
-        secureStorageReady={chat.secureStorageReady}
-        exaUsed={exaUsed}
-        onSave={chat.saveProvider}
-        onStoreKey={chat.storeProviderKey}
-        onRenameKey={chat.changeProviderKeyLabel}
-        onActivateKey={chat.activateProviderKey}
-        onDeleteKey={chat.deleteProviderKey}
-        onTestConnection={chat.testProviderConnection}
-        onGetModels={chat.getProviderModels}
-        onClose={() => setSettingsOpen(false)}
-      />
-      <ProviderPicker
-        visible={modelsOpen}
-        providers={providerConfigs}
-        activeModel={{ provider: chat.settings.provider, model: chat.settings.model }}
-        busy={chat.busy}
-        onActivate={chat.activateModel}
-        onClose={() => setModelsOpen(false)}
-        onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}
-      />
-      <HistoryModal
-        visible={historyOpen}
-        busy={chat.busy}
-        history={chat.history}
-        onSelect={(id) => {
-          if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
-          else void chat.selectConversation(id);
-        }}
-        onDelete={chat.deleteConversations}
-        onSearchMessages={chat.searchHistory}
-        onRename={chat.renameConversation}
-        onExport={chat.exportBackup}
-        onImport={chat.importBackup}
-        onClose={() => setHistoryOpen(false)}
-      />
+      {ready ? <View style={styles.root} onLayout={hideSplashScreen}>
+        <ChatScreen
+          key={chat.history.activeId ?? 'new-conversation'}
+          conversation={chat.conversation}
+          configured={chat.configured}
+          model={chat.settings.model}
+          provider={chat.settings.provider}
+          settings={chatConfig}
+          exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[chat.settings.provider].monthlyLimit } : undefined}
+          exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
+          reopenChat={reopenChat}
+          searchPreference={chat.searchPreference}
+          busy={chat.busy}
+          retainedReplyId={chat.retainedReplyId}
+          canReuseSearchEvidence={chat.canReuseSearchEvidence}
+          error={chat.error}
+          onSettings={() => setSettingsOpen(true)}
+          onModels={() => setModelsOpen(true)}
+          onHistory={() => setHistoryOpen(true)}
+          onDismissError={chat.dismissError}
+          onSearchPreferenceChange={chat.changeSearchPreference}
+          onSend={chat.send}
+          onStop={chat.stop}
+          onRetry={chat.retry}
+        />
+        <SettingsModal
+          visible={settingsOpen}
+          providers={providerConfigs}
+          conversationProvider={chat.settings.provider}
+          busy={chat.busy}
+          secureStorageReady={chat.secureStorageReady}
+          exaUsed={exaUsed}
+          onSave={chat.saveProvider}
+          onStoreKey={chat.storeProviderKey}
+          onRenameKey={chat.changeProviderKeyLabel}
+          onActivateKey={chat.activateProviderKey}
+          onDeleteKey={chat.deleteProviderKey}
+          onTestConnection={chat.testProviderConnection}
+          onGetModels={chat.getProviderModels}
+          onClose={() => setSettingsOpen(false)}
+        />
+        <ProviderPicker
+          visible={modelsOpen}
+          providers={providerConfigs}
+          activeModel={{ provider: chat.settings.provider, model: chat.settings.model }}
+          busy={chat.busy}
+          onActivate={chat.activateModel}
+          onClose={() => setModelsOpen(false)}
+          onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}
+        />
+        <HistoryModal
+          visible={historyOpen}
+          busy={chat.busy}
+          history={chat.history}
+          onSelect={(id) => {
+            if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
+            else void chat.selectConversation(id);
+          }}
+          onDelete={chat.deleteConversations}
+          onSearchMessages={chat.searchHistory}
+          onRename={chat.renameConversation}
+          onExport={chat.exportBackup}
+          onImport={chat.importBackup}
+          onClose={() => setHistoryOpen(false)}
+        />
+      </View> : Platform.OS === 'web' ? (
+        <View style={styles.loading}><ActivityIndicator size="large" color={colors.primary} /></View>
+      ) : null}
     </SafeAreaProvider>
   );
 }
 
+function hideSplashScreen() {
+  if (Platform.OS !== 'web') void SplashScreen.hideAsync().catch(() => undefined);
+}
+
 const styles = StyleSheet.create({
-  loading: { flex: 1, backgroundColor: colors.background, alignItems: 'center', justifyContent: 'center' },
+  root: { flex: 1, backgroundColor: colors.background },
+  loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
 });

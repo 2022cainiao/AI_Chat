@@ -2,7 +2,7 @@
   "name": "ai-chat",
   "description": "A personal AI chat app with custom API keys and image understanding.",
   "license": "Apache-2.0",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/2022cainiao/AI_Chat.git"
@@ -21,6 +21,7 @@
     "expo-image-picker": "~58.0.10",
     "expo-secure-store": "~58.0.3",
     "expo-sharing": "~58.0.24",
+    "expo-splash-screen": "~58.0.15",
     "expo-status-bar": "~58.0.5",
     "fflate": "^0.8.3",
     "gpt-tokenizer": "^4.1.2",

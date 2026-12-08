@@ -12,6 +12,7 @@
 | `expo-sharing` | 58.0.24 | npm，见 `package-lock.json` | 通过 Android 与 iOS 系统分享菜单导出备份 ZIP | `node_modules/expo-sharing` | 保留，备份功能运行依赖 |
 | `expo-clipboard` | 58.0.4，2026-12-05 | npm，见 `package-lock.json` | 在 Android 与 iOS 将整条模型回复写入系统剪贴板 | `node_modules/expo-clipboard`、本机 npm 缓存 | 保留，复制功能的运行依赖。npm 缓存可重新下载 |
 | `expo-application` | 58.1.2，2026-12-08 | npm，见 `package-lock.json` | 读取 Android 已安装包的原生版本号与应用 ID，供手动检查更新使用 | `node_modules/expo-application`、本机临时 npm 缓存 `aichat-npm` | 保留，检查更新的运行依赖。npm 缓存可重新下载 |
+| `expo-splash-screen` | 58.0.15，2026-12-08 | npm，见 `package-lock.json` | 保持原生启动画面直到聊天界面完成首次布局 | `node_modules/expo-splash-screen`、本机临时 npm 缓存 `aichat-npm` | 保留，原生启动依赖。npm 缓存可重新下载 |
 | `fflate` | 0.8.3 | npm，见 `package-lock.json` | 生成和校验 ZIP 备份归档 | `node_modules/fflate` | 保留，备份格式运行依赖 |
 | `@types/node` | 26.6.11 | npm，见 `package-lock.json` | 为 `node:test` 自动化测试提供 TypeScript 类型 | `node_modules/@types/node` | 保留，开发时类型检查依赖 |
 | `tsx` | 4.20.6 | npm，由 CI 的 `npx --yes` 获取 | 运行 TypeScript 自动化测试 | GitHub runner 的 npm 缓存 | 临时，由 runner 回收 |
