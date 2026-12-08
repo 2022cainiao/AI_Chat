@@ -107,15 +107,12 @@ function ExaSearchActivity({ progress }: { progress: ExaProgress }) {
           <Text style={styles.searchText} accessibilityLiveRegion="polite">{label}</Text>
         </Pressable>
       ) : <Text style={styles.messageModel} accessibilityLiveRegion="polite">{label}</Text>}
-      {expanded ? activities.map(({ kind, label: detail, focus, status }, index) => (
-        <View key={index}>
-          <Text style={styles.messageModel} numberOfLines={3}>
-            {EXA_ACTIVITY_LABELS[kind][status]} · {(focus ?? detail).replace(/\s+/g, ' ')}
-          </Text>
-          {focus ? <Text style={styles.messageModel} numberOfLines={2}>{detail.replace(/\s+/g, ' ')}</Text> : null}
-        </View>
+      {expanded ? activities.map(({ kind, label: detail, status }, index) => (
+        <Text key={index} style={styles.messageModel} numberOfLines={3}>
+          {EXA_ACTIVITY_LABELS[kind][status]} · {detail.replace(/\s+/g, ' ')}
+        </Text>
       )) : active?.status === 'running' ? (
-        <Text style={styles.messageModel} numberOfLines={2}>{(active.focus ?? active.label).replace(/\s+/g, ' ')}</Text>
+        <Text style={styles.messageModel} numberOfLines={2}>{active.label.replace(/\s+/g, ' ')}</Text>
       ) : null}
     </View>
   );

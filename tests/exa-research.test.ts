@@ -192,27 +192,30 @@ test('keeps planning for versioned, time-sensitive or ambiguous questions', asyn
 
 test('counts each search before sending and avoids retrying the same uncovered check', async () => {
   const report = { ...target, url: 'https://example.org/report', title: '甲市交通规定发布', highlights: ['甲市发布了新版交通规定。'] };
-  const run = mockResearch([{ query: '甲市 2026 新版交通规定' }, { sources: [2], focus: '实施公告 生效日期' },
+  const run = mockResearch([{ query: '甲市 2026 新版交通规定' }, { sources: [2], focus: '实施公告 生效日期', nextSearches: [{ check: 'focus', query: '甲市 2026 新版交通规定 正式实施公告 生效日期' }] },
     { sources: [2, 1], focus: '另一个问题' }], [[wrong, report], [target, report]]);
   const response = await researchWithExa(run.options);
   assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model', 'reserve', 'search', 'model']);
-  assert.match(run.queries[1], /甲市 2026 新版交通规定\n只补查：实施公告 生效日期/);
+  assert.equal(run.queries[1], '甲市 2026 新版交通规定 正式实施公告 生效日期');
   assert.ok('citations' in response);
   assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }, { url: report.url, title: `[2] ${report.title}` }]);
 });
 
 test('supplements missing coverage using the same workflow across different topics', async () => {
-  for (const { question, checks, primary, secondary } of [
+  for (const { question, checks, supplemental, primary, secondary } of [
     {
       question: '开拓者接下来的比赛有哪些？', checks: ['开拓者近期常规赛对阵', '开拓者同期 NBA 杯对阵与待定安排'],
+      supplemental: '开拓者 NBA 杯 待定比赛 对阵安排',
       primary: '开拓者常规赛安排在周五。', secondary: '开拓者 NBA 杯比赛安排在周三。',
     },
     {
       question: '下周去当地博物馆，什么时候开馆？', checks: ['博物馆平日开放时间', '出行期间的节假日开放例外'],
+      supplemental: '当地博物馆 下周节假日 特殊开放时间',
       primary: '平日开放时间为 9:00 至 17:00。', secondary: '节假日期间周一照常开放。',
     },
     {
       question: '这个工具更新后在哪些环境可以用？', checks: ['新版工具的官方桌面支持', '新版工具的移动端限制'],
+      supplemental: '新版工具 移动端支持条件',
       primary: '桌面版支持本次更新。', secondary: '移动端功能仍处于测试阶段。',
     },
   ]) {
@@ -221,15 +224,15 @@ test('supplements missing coverage using the same workflow across different topi
     const mainEvidence = { id: 1, quote: primary };
     const run = mockResearch([
       { query: question, checks },
-      { sources: [1], coverage: [mainEvidence, null], focus: '' },
+      { sources: [1], coverage: [mainEvidence, null], nextSearches: [{ check: 2, query: supplemental }] },
       { sources: [1], coverage: [mainEvidence, { id: 2, quote: secondary }], focus: '' },
     ], [[first], [second]], question);
     const response = await researchWithExa({ ...run.options, optionalSearch: true });
     assert.ok('citations' in response);
     assert.deepEqual(response.citations.map(({ url }) => url), [first.url, second.url]);
     assert.deepEqual(response.unverifiedChecks, []);
-    assert.ok(run.queries[0].includes(checks[0]) && run.queries[0].includes(checks[1]));
-    assert.ok(run.queries[1].endsWith(`只补查：${checks[1]}`));
+    assert.doesNotMatch(run.queries[0], /核对范围/);
+    assert.equal(run.queries[1].split('\n')[0], supplemental);
     assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model', 'reserve', 'search', 'model']);
   }
 });
@@ -242,7 +245,8 @@ test('accepts direct coverage and flags unsupported claims if the Exa budget pre
   for (const covered of [true, false]) {
     const run = mockResearch([
       { query: current, checks: [check] },
-      { sources: [1], coverage: [{ id: 1, quote: covered ? quote : '节假日整个星期闭馆。' }], focus: '' },
+      { sources: [1], coverage: [{ id: 1, quote: covered ? quote : '节假日整个星期闭馆。' }],
+        nextSearches: [{ check: 1, query: '展览 下周节假日开放安排' }] },
     ], [[source]], current);
     let requests = 0;
     run.options.reserve = async () => {
@@ -261,13 +265,14 @@ test('searches unresolved checks individually by priority, even when a lookup ha
   const checks = ['正式支持的桌面系统', '移动设备使用限制', '离线使用限制'];
   const run = mockResearch([
     { query: current, checks },
-    { sources: [1], coverage: [null, null, null], focus: '其他潜在限制' },
+    { sources: [1], coverage: [null, null, null], focus: '其他潜在限制',
+      nextSearches: checks.map((check, index) => ({ check: index + 1, query: `新版工具 ${check}` })) },
   ], [[target], [], [], []], current);
   const progress: ExaProgress[] = [];
   run.options.onProgress = (snapshot) => progress.push(snapshot);
   const result = await researchWithExa(run.options);
   assert.ok('citations' in result);
-  assert.deepEqual(run.queries.slice(1).map((query) => query.split('只补查：')[1]), checks);
+  assert.deepEqual(run.queries.slice(1), checks.map((check) => `新版工具 ${check}`));
   assert.equal(run.queries.length, MAX_EXA_SEARCHES);
   assert.deepEqual(result.unverifiedChecks, [...checks, '其他潜在限制']);
   assert.equal(progress[0].phase, 'planning');
@@ -283,15 +288,62 @@ test('reviews evidence between lookups and skips a second check resolved by the 
   const guide = { ...wrong, title: '新版工具移动端和离线指南', highlights: ['移动设备可以使用，离线模式将在后续版本开放。'] };
   const run = mockResearch([
     { query: current, checks },
-    { sources: [1], coverage: [{ id: 1, quote: desktop.highlights[0] }, null, null] },
+    { sources: [1], coverage: [{ id: 1, quote: desktop.highlights[0] }, null, null],
+      nextSearches: [{ check: 2, query: '新版工具 移动设备使用限制' }, { check: 3, query: '新版工具 离线使用限制' }] },
     { sources: [1, 2], coverage: [{ id: 1, quote: desktop.highlights[0] },
       { id: 2, quote: '移动设备可以使用' }, { id: 2, quote: '离线模式将在后续版本开放' }] },
   ], [[desktop], [guide]], current);
   const result = await researchWithExa(run.options);
   assert.ok('citations' in result);
   assert.deepEqual(result.unverifiedChecks, []);
-  assert.deepEqual(run.queries.slice(1).map((query) => query.split('只补查：')[1]), [checks[1]]);
+  assert.deepEqual(run.queries.slice(1), ['新版工具 移动设备使用限制']);
   assert.deepEqual(result.citations.map(({ url }) => url), [desktop.url, guide.url]);
+});
+
+test('skips repeated queries and searches for the next distinct gap without reserving duplicate usage', async () => {
+  const current = '新版工具支持哪些环境？';
+  const checks = ['桌面版支持范围', '移动端支持条件', '离线模式限制'];
+  const run = mockResearch([
+    { query: current, checks },
+    { sources: [1], coverage: [null, null, null], nextSearches: [
+      { check: 1, query: '新版工具支持哪些环境?' },
+      { check: 2, query: '新版工具 移动端支持条件' },
+      { check: 3, query: '新版工具　移动端支持条件！' },
+    ] },
+  ], [[target], []], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.deepEqual(run.queries, [current, '新版工具 移动端支持条件']);
+  assert.equal(run.calls.filter((call) => call === 'reserve').length, 2);
+  assert.deepEqual(result.unverifiedChecks, checks);
+});
+
+test('skips a focused query that changes the requested version and searches a valid remaining gap', async () => {
+  const current = '`React` 19 移动端支持和离线限制';
+  const checks = ['移动端支持', '离线限制'];
+  const run = mockResearch([
+    { query: current, checks },
+    { sources: [1], coverage: [null, null], nextSearches: [
+      { check: 1, query: 'React 18 移动端 文档' },
+      { check: 2, query: 'React 19 离线限制 原始文档' },
+    ] },
+  ], [[target], []], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.deepEqual(run.queries, [current, 'React 19 离线限制 原始文档']);
+  assert.deepEqual(result.unverifiedChecks, checks);
+});
+
+test('allows a query about one numeric check to omit numbers from other checks', async () => {
+  const current = '某游戏服装 +3 和 +5 分别有什么强化收益？';
+  const query = '某游戏服装 +5 强化收益 技能说明';
+  const run = mockResearch([
+    { query: current, checks: ['服装 +3 强化收益', '服装 +5 强化收益'] },
+    { sources: [1], coverage: [null, null], nextSearches: [{ check: 2, query }] },
+  ], [[target], []], current);
+  const result = await researchWithExa(run.options);
+  assert.ok('citations' in result);
+  assert.deepEqual(run.queries, [current, query]);
 });
 
 test('requires retrieved quote coverage before clearing a gap discovered during review', async () => {
@@ -302,7 +354,7 @@ test('requires retrieved quote coverage before clearing a gap discovered during 
   for (const covered of [true, false]) {
     const run = mockResearch([
       { query: current },
-      { sources: [1], focus: gap },
+      { sources: [1], focus: gap, nextSearches: [{ check: 'focus', query: gap }] },
       { sources: [1, 2], coverage: covered ? [{ id: 2, quote: secondary.highlights[0] }] : [], focus: '' },
     ], [[primary], [secondary]], current);
     const result = await researchWithExa(run.options);
@@ -331,11 +383,12 @@ test('reports a gap discovered during review beyond the original checks', async 
   const quote = 'Windows 和 macOS 均支持。';
   const run = mockResearch([
     { query: current, checks: [check] },
-    { sources: [1], coverage: [{ id: 1, quote }], focus: gap },
+    { sources: [1], coverage: [{ id: 1, quote }], focus: gap,
+      nextSearches: [{ check: 'focus', query: '新版工具 离线环境使用条件' }] },
   ], [[{ ...target, highlights: [quote] }], []], current);
   const response = await researchWithExa({ ...run.options, optionalSearch: true });
   assert.ok('citations' in response);
-  assert.ok(run.queries[1].endsWith(`只补查：${gap}`));
+  assert.equal(run.queries[1], '新版工具 离线环境使用条件');
   assert.deepEqual(response.unverifiedChecks, [gap]);
 });
 
@@ -433,7 +486,7 @@ test('rejects the superseded version after a nearby correction that omits the li
 test('combines complementary passages from the same page without duplicating its citation', async () => {
   const initial = { ...target, highlights: ['甲市公布新版交通规定，实施日期见公告。'] };
   const extra = { ...target, url: `${target.url}?utm_source=search#dates` };
-  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '施行日期' }, { sources: [1] }], [[initial], [extra]]);
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '施行日期', nextSearches: [{ check: 'focus', query: '甲市新版交通规定 施行日期' }] }, { sources: [1] }], [[initial], [extra]]);
   const response = await researchWithExa(run.options);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
@@ -451,7 +504,7 @@ test('asks for an unknown subject without using Exa', async () => {
 });
 
 test('recovers from an unrelated first batch through a targeted supplemental search', async () => {
-  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [], focus: '甲市交通部门实施日期' },
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [], focus: '甲市交通部门实施日期', nextSearches: [{ check: 'focus', query: '甲市交通部门 正式实施日期 原文' }] },
     { sources: [1] }], [[wrong], [target]]);
   const response = await researchWithExa(run.options);
   assert.ok('citations' in response);
@@ -460,7 +513,7 @@ test('recovers from an unrelated first batch through a targeted supplemental sea
 });
 
 test('keeps first-pass evidence when the supplemental request cannot reserve quota', async () => {
-  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告' }], [[target]]);
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告', nextSearches: [{ check: 'focus', query: '甲市交通规定 官方执法公告' }] }], [[target]]);
   let reservations = 0;
   run.options.reserve = async () => {
     if (++reservations > 1) throw new Error('本月已达到本机 Exa 搜索上限');
@@ -472,7 +525,7 @@ test('keeps first-pass evidence when the supplemental request cannot reserve quo
 });
 
 test('cancelling during review prevents supplemental search and answer generation', async () => {
-  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告' }], [[target]]);
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], focus: '官方执法公告', nextSearches: [{ check: 'focus', query: '甲市交通规定 官方执法公告' }] }], [[target]]);
   const decide = run.options.decide;
   run.options.decide = async (instructions, input, signal) => {
     const response = await decide(instructions, input, signal);
@@ -487,7 +540,7 @@ test('marks a cancelled supplemental lookup and makes no further requests', asyn
   const current = '新版工具支持哪些环境？';
   const run = mockResearch([
     { query: current, checks: ['桌面支持范围', '移动端限制'] },
-    { sources: [1], coverage: [null, null] },
+    { sources: [1], coverage: [null, null], nextSearches: [{ check: 1, query: '新版工具 桌面支持范围' }] },
   ], [[target]], current);
   const progress: ExaProgress[] = [];
   run.options.onProgress = (snapshot) => progress.push(snapshot);
@@ -515,7 +568,7 @@ test('reads a selected page by URL, reviews its newer evidence and avoids unnece
     assert.equal(request.redirect, 'error');
     assert.equal(new Headers(request.headers).get('x-api-key'), key);
     assert.deepEqual(JSON.parse(String(request.body)), {
-      urls: [target.url], highlights: { query: '甲市新版交通规定\n具体生效日期', maxCharacters: 1800 },
+      urls: [target.url], highlights: { query: '具体生效日期', maxCharacters: 1800 },
       maxAgeHours: 0, livecrawlTimeout: 8000,
     });
     return Response.json({ results: [{ ...target, highlights: [latest] }], statuses: [{ id: target.url, status: 'success', source: 'crawled' }] });
@@ -548,7 +601,8 @@ test('keeps cached and unavailable source status distinct, with no invented cita
 
 test('can search for a missing fact after reading pages and caps both actions', async () => {
   const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus: '生效日期' },
-    { sources: [1], coverage: [{ id: 1, quote: target.highlights[0] }], open: [1], focus: '过渡期豁免' },
+    { sources: [1], coverage: [{ id: 1, quote: target.highlights[0] }], open: [1], focus: '过渡期豁免',
+      nextSearches: [{ check: 'focus', query: '甲市交通规定 过渡期豁免' }] },
     { sources: [1, 2], coverage: [{ id: 1, quote: target.highlights[0] }, null], open: [2], focus: '更新公告' }], [[target], [wrong]]);
   const search = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => {
@@ -589,24 +643,25 @@ test('keeps search evidence if the page request cannot reserve usage', async () 
 test('looks for the same missing fact elsewhere if the selected page cannot be read', async () => {
   const initial = { ...target, url: 'https://example.org/announcement', highlights: ['甲市发布新版规定，实施日另行通知。'] };
   const focus = '正式生效日期';
-  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus },
+  const run = mockResearch([{ query: '甲市新版交通规定' }, { sources: [1], open: [1], focus, nextSearches: [{ check: 'focus', query: '甲市交通规定 正式生效日期' }] },
     { sources: [2] }], [[initial], [target]]);
   const fetchSearch = run.options.fetchSearch;
   run.options.fetchSearch = async (url, request) => url.endsWith('/contents') ? Response.json({}, { status: 503 }) : fetchSearch(url, request);
   const response = await researchWithExa(run.options);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
-  assert.match(run.queries[1], /只补查：正式生效日期/);
+  assert.equal(run.queries[1], '甲市交通规定 正式生效日期');
 });
 
 test('narrows the search to primary sources when the missing fact already appears in the query', async () => {
   const current = '甲市新版交通规定的正式生效日期';
   const initial = { ...target, url: 'https://example.org/draft', highlights: ['甲市发布征求意见稿，实施日另行通知。'] };
-  const run = mockResearch([{ query: current }, { sources: [1], focus: '正式生效日期' }, { sources: [2] }], [[initial], [target]], current);
+  const run = mockResearch([{ query: current }, { sources: [1], focus: '正式生效日期',
+    nextSearches: [{ check: 'focus', query: '甲市新版交通规定 正式生效日期 原始公告' }] }, { sources: [2] }], [[initial], [target]], current);
   const response = await researchWithExa(run.options);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations.map(({ url }) => url), [target.url]);
-  assert.match(run.queries[1], /只补查：正式生效日期.*原始公告/);
+  assert.equal(run.queries[1], '甲市新版交通规定 正式生效日期 原始公告');
   assert.equal(run.calls.filter((call) => call === 'reserve').length, 2);
 });
 
