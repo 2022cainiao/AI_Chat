@@ -14,6 +14,7 @@ import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
 import type { ExaConfigChange, ProviderConfig, ProviderConfigView } from '../lib/providers';
 import { getRelayResponsesUrl } from '../lib/web-search';
 import type { ProviderId } from '../types';
+import { AppUpdateSettings } from './AppUpdateSettings';
 import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
@@ -361,6 +362,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <Text style={styles.introTitle}>连接你自己的模型</Text>
               <Text style={styles.description}>每个服务商可保存多条 Key。模型和 Exa 设置通过本页的「保存配置」更新。</Text>
             </View>
+
+            {visible ? <AppUpdateSettings /> : null}
 
             <View style={styles.providers}>
               {PROVIDERS.map((provider) => (

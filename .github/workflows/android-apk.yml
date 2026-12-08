@@ -4,6 +4,11 @@ on:
   push:
     branches: [main, 'codex/android-apk-*']
   workflow_dispatch:
+    inputs:
+      signed_release:
+        description: Also build a signed APK for release testing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,6 +73,85 @@ jobs:
         with:
           name: AI-Chat-android-preview
           path: ${{ runner.temp }}/android-apk/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  release-apk:
+    name: Sign and verify the release APK
+    if: github.event_name == 'workflow_dispatch' && inputs.signed_release && github.ref == 'refs/heads/main'
+    needs: apk
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the APK from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AI-Chat-android-preview
+          path: ${{ runner.temp }}/android-apk
+
+      - name: Set up Android signing tools
+        shell: bash
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install 'build-tools;37.0.0'
+
+      - name: Verify version and sign with the release key
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          : "${RELEASE_KEYSTORE_BASE64:?Missing release keystore}"
+          : "${RELEASE_STORE_PASSWORD:?Missing keystore password}"
+          : "${RELEASE_KEY_ALIAS:?Missing key alias}"
+          : "${RELEASE_KEY_PASSWORD:?Missing key password}"
+          expected_cert=${RELEASE_CERT_SHA256,,}
+          [[ "$expected_cert" =~ ^[0-9a-f]{64}$ ]]
+
+          version=$(node -p 'require("./app.json").expo.version')
+          version_code=$(node -p 'require("./app.json").expo.android.versionCode')
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$version_code" =~ ^[1-9][0-9]*$ ]]
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          apk="$RUNNER_TEMP/android-apk/AI-Chat-android-preview.apk"
+          package_info=$("$tools/aapt" dump badging "$apk" | sed -n '/^package:/p')
+          expected_package="package: name='com.cainiao.aichat' versionCode='$version_code' versionName='$version'"
+          [[ "$package_info" == "$expected_package" || "$package_info" == "$expected_package "* ]]
+
+          keystore=$(mktemp)
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          delivery="$RUNNER_TEMP/android-release"
+          mkdir -p "$delivery"
+          release_apk="AI-Chat-android-$version_code.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_STORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD \
+            --out "$delivery/$release_apk" "$apk"
+          certs=$("$tools/apksigner" verify --verbose --print-certs "$delivery/$release_apk")
+          actual_cert=$(sed -n 's/^Signer #[0-9]\+ certificate SHA-256 digest: //p' <<< "$certs")
+          [[ "$actual_cert" == "$expected_cert" ]]
+          unzip -Z1 "$delivery/$release_apk" | grep -Fx assets/index.android.bundle
+          cd "$delivery"
+          sha256sum "$release_apk" | tee SHA256SUMS.txt
+
+      - name: Upload signed APK for release testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AI-Chat-android-release
+          path: ${{ runner.temp }}/android-release/
           compression-level: 0
           if-no-files-found: error
           retention-days: 7

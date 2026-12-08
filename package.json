@@ -2,7 +2,7 @@
   "name": "ai-chat",
   "description": "A personal AI chat app with custom API keys and image understanding.",
   "license": "Apache-2.0",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/2022cainiao/AI_Chat.git"
@@ -13,6 +13,7 @@
     "@expo/vector-icons": "^15.0.2",
     "@react-native-async-storage/async-storage": "2.2.0",
     "expo": "~58.1.1",
+    "expo-application": "~58.1.2",
     "expo-clipboard": "~58.0.4",
     "expo-file-system": "~58.0.16",
     "expo-font": "~58.0.12",
