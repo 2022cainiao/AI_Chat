@@ -6,9 +6,8 @@
 
 | 名称 | 版本 | 来源 | 用途 | 保存位置 | 后续处理 |
 | --- | --- | --- | --- | --- | --- |
-| `expo` | 58.1.1（原 58.1.0），2026-12-03 | npm，见 `package-lock.json` | Expo SDK 补丁更新，满足 CI 依赖兼容性检查 | `node_modules/expo`、本机 npm 缓存 | 保留，应用运行与构建依赖。安装缓存可重新下载 |
-| `expo-file-system` | 58.0.16（原 58.0.15），2026-12-03 | npm，见 `package-lock.json` | 文件系统补丁更新，满足 CI 依赖兼容性检查，用于图片和备份读写 | `node_modules/expo-file-system`、本机 npm 缓存 | 保留，文件读写运行依赖。安装缓存可重新下载 |
-| Expo 补丁升级的间接依赖 | 2026-12-03，按 `package-lock.json` 锁定，含 Expo CLI、Expo Modules Core、Metro 和平台可选包 | npm，版本及来源见 `package-lock.json` | 为更新后的 Expo SDK 提供运行、打包与类型支持 | `node_modules`、本机 npm 缓存 | 由 npm 按锁文件管理。安装缓存可重新下载 |
+| Expo SDK 与原生模块补丁 | 58.1.2、`expo-file-system` 58.0.17、`expo-secure-store` 58.0.4、`expo-status-bar` 58.0.6，2026-12-09 | npm，版本及完整性见 `package-lock.json` | 对齐 Expo 58.1.2 官方兼容版本，修复 `expo install --check` 对四项 SDK 模块的检查失败 | `node_modules`、本机 npm 缓存 `aichat-npm` | 保留，应用运行与构建依赖。安装缓存可重新下载 |
+| Expo SDK 补丁的间接依赖 | 2026-12-09，按更新后的 `package-lock.json` 锁定，含 Expo CLI、Babel、Metro 及平台可选包 | npm，版本及来源见 `package-lock.json` | 支持 Expo 58.1.2 并同步解析兼容的间接更新 | `node_modules`、本机 npm 缓存 `aichat-npm` | 由 npm 按锁文件管理。安装缓存可重新下载 |
 | `expo-sharing` | 58.0.24 | npm，见 `package-lock.json` | 通过 Android 与 iOS 系统分享菜单导出备份 ZIP | `node_modules/expo-sharing` | 保留，备份功能运行依赖 |
 | `expo-clipboard` | 58.0.4，2026-12-05 | npm，见 `package-lock.json` | 在 Android 与 iOS 将整条模型回复写入系统剪贴板 | `node_modules/expo-clipboard`、本机 npm 缓存 | 保留，复制功能的运行依赖。npm 缓存可重新下载 |
 | `expo-application` | 58.1.2，2026-12-08 | npm，见 `package-lock.json` | 读取 Android 已安装包的原生版本号与应用 ID，供手动检查更新使用 | `node_modules/expo-application`、本机临时 npm 缓存 `aichat-npm` | 保留，检查更新的运行依赖。npm 缓存可重新下载 |
