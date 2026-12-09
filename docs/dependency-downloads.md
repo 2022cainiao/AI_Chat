@@ -36,6 +36,7 @@
 | Gradle 和原生依赖 | Gradle 9.4.1、AGP 9.2.1；其余按 Expo 58 模板与已锁定的 React Native 及 Expo 包解析 | Gradle 分发站、Google Maven、Maven Central，解析配置见原生构建日志与依赖目录 | 编译 Android 原生代码与打包 | GitHub runner 的 Gradle 缓存 | 临时，由 runner 回收 |
 | AI Chat Android 安装包 | 0.1.0，应用提交 `a642cf6`，2026-12-02 | [GitHub Actions #46846981561](https://github.com/2022cainiao/AI_Chat/actions/runs/46846981561) | 安卓真机安装与回归 | `maintenance/android-builds/AI-Chat-0.1.0-a642cf6-android-preview.apk` | APK 保留至真机回归完成，下载用 ZIP 校验后已清理 |
 | AI Chat 正式签名 APK、校验文件与产物 ZIP | 0.2.1，应用提交 `42db6e4`，2026-12-08 | [GitHub Actions #48070772800](https://github.com/2022cainiao/AI_Chat/actions/runs/48070772800) | 核对 SHA-256 并上传 [GitHub Release v0.2.1](https://github.com/2022cainiao/AI_Chat/releases/tag/v0.2.1) | 本机临时目录 `aichat-v021-release-a2cb9710768b4d2b969fd41db6cf4a97` | 已核验发布副本，本机临时文件可清理 |
+| AI Chat 正式签名 APK、校验文件与产物 ZIP | 0.2.2，应用提交 `119915d`，2026-12-09 | [GitHub Actions #48230504857](https://github.com/2022cainiao/AI_Chat/actions/runs/48230504857) | 核对 SHA-256 并上传 [GitHub Release v0.2.2](https://github.com/2022cainiao/AI_Chat/releases/tag/v0.2.2) | GitHub Release 资产；本机临时目录 `aichat-v022-publish-*` | APK 与校验文件在线发布 |
 
 ## 清理方法
 
