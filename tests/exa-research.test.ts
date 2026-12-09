@@ -175,6 +175,31 @@ test('reports an unavailable Exa plan separately from an intentional skip', asyn
   assert.deepEqual(run.calls, ['model']);
 });
 
+test('uses the original standalone real-time question if optional planning fails', async () => {
+  const current = 'NBA今天有什么比赛？';
+  const schedule = { ...target, title: 'NBA 今日赛程', highlights: ['NBA 12 月 3 日赛程：凯尔特人对阵老鹰。'] };
+  const run = mockResearch([{ sources: [1] }], [[schedule]], current);
+  const decide = run.options.decide;
+  run.options.decide = (instructions, input, signal) => {
+    if (run.calls.length) return decide(instructions, input, signal);
+    run.calls.push('model');
+    return Promise.reject(new Error('查询规划超时'));
+  };
+  run.options.messages = [turn(current)];
+  const response = await researchWithExa({ ...run.options, optionalSearch: true });
+  assert.ok('citations' in response);
+  assert.equal(run.queries[0], `${current}\n提问日期：2026-12-03。`);
+  assert.deepEqual(run.calls, ['model', 'reserve', 'search', 'model']);
+});
+
+test('honors a successful skip decision for a standalone real-time question', async () => {
+  const current = 'NBA今天有什么比赛？';
+  const run = mockResearch([{ skipSearch: true }], [], current);
+  run.options.messages = [turn(current)];
+  assert.deepEqual(await researchWithExa({ ...run.options, optionalSearch: true }), { skippedSearch: true, skipReason: 'not-needed' });
+  assert.deepEqual(run.calls, ['model']);
+});
+
 test('an optional Exa request that needs sources reserves quota only when searching', async () => {
   const run = mockResearch([{ query: '甲市新版交通规定生效日期' }, { sources: [1] }], [[target]], '甲市新版交通规定什么时候开始执行？');
   const result = await researchWithExa({ ...run.options, optionalSearch: true });

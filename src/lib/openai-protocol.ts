@@ -36,37 +36,53 @@ function isDnsError(error: unknown): boolean {
   return false;
 }
 
-export async function fetchModelResponse<T>(
-  fetchRequest: (url: string, init: RequestInit) => Promise<T>,
+function isConnectionInterrupted(error: unknown): boolean {
+  for (let depth = 0; depth < 4 && error && typeof error === 'object'; depth++) {
+    const { message, code, cause } = error as { message?: unknown; code?: unknown; cause?: unknown };
+    if (code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'UND_ERR_SOCKET' ||
+        (typeof message === 'string' && /\b(?:Connection reset|Failed to connect|unexpected end of stream)\b/i.test(message))) return true;
+    error = cause;
+  }
+  return false;
+}
+
+export async function fetchModelResponse(
+  fetchRequest: (url: string, init: RequestInit) => Promise<Response>,
   url: string,
   init: RequestInit & { signal: AbortSignal },
-  retryDns = false,
-): Promise<T> {
+  retryTransientFailure = false,
+): Promise<Response> {
   const { signal } = init;
-  // A DNS error after following a redirect would not prove the initial request was undelivered.
-  const request = retryDns ? { ...init, redirect: 'error' as const } : init;
-  for (let canRetry = retryDns; ; canRetry = false) {
+  const request = retryTransientFailure ? { ...init, redirect: 'error' as const } : init;
+  for (let canRetry = retryTransientFailure; ; canRetry = false) {
     signal.throwIfAborted();
+    let response: Response | undefined;
     try {
-      return await fetchRequest(url, request);
+      response = await fetchRequest(url, request);
     } catch (error) {
       signal.throwIfAborted();
-      if (!isDnsError(error)) throw error;
-      if (!canRetry) {
+      const dnsFailure = isDnsError(error);
+      if (!canRetry && dnsFailure) {
         throw new Error(`暂时无法解析模型服务地址（${new URL(url).hostname}）。请检查网络或 API 地址后重试。`);
       }
-      await new Promise<void>((resolve, reject) => {
-        const abort = () => {
-          clearTimeout(timer);
-          reject(signal.reason);
-        };
-        const timer = setTimeout(() => {
-          signal.removeEventListener('abort', abort);
-          resolve();
-        }, 750);
-        signal.addEventListener('abort', abort, { once: true });
-      });
+      if (!canRetry || (!dnsFailure && !isConnectionInterrupted(error))) throw error;
     }
+    if (response) {
+      if (!canRetry || ![500, 502, 503, 504].includes(response.status) || response.headers.has('retry-after')) return response;
+      void response.body?.cancel().catch(() => undefined);
+    }
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      }, 750);
+      signal.addEventListener('abort', abort, { once: true });
+    });
   }
 }
 

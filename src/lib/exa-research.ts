@@ -6,6 +6,7 @@ import type { ExaSource } from './exa-search';
 import { conflictsWithSearchScope, explicitVersions, selectRelevantSources } from './exa-relevance';
 import { localDate } from './question-modes';
 import { redactSecrets } from './redact-secrets';
+import { needsCurrentInformation } from './search-intent';
 
 export const MAX_EXA_SEARCHES = 4;
 
@@ -152,7 +153,11 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
   const draft = options.optionalSearch ? await decision(instructions, intent)
     : simpleLookup ? undefined : await decision(PLAN, intent);
   const unresolved = { skippedSearch: true, skipReason: 'unresolved-query' } as const;
-  if (options.optionalSearch && !draft) return { skippedSearch: true, skipReason: 'planning-failed' } as const;
+  // A standalone real-time question can still be searched using the original text
+  // when the planning model is unavailable. Contextual questions need a valid rewrite.
+  const fallbackToQuestion = !draft && history.length === 0 && !followUp &&
+    !messages.at(-1)?.image && needsCurrentInformation(plan.question);
+  if (options.optionalSearch && !draft && !fallbackToQuestion) return { skippedSearch: true, skipReason: 'planning-failed' } as const;
   if (options.optionalSearch && draft?.skipSearch === true) return { skippedSearch: true, skipReason: 'not-needed' } as const;
   if (draft?.clarify === true) return options.optionalSearch && recentConversation.length ? unresolved : clarify;
   const rewritten = shortField(draft?.query, apiKeys, 400);
@@ -180,7 +185,7 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
   if ((correction && (!hasCorrection || !canUseRewrite)) || (subjectMissing && BARE_FOLLOW_UP.test(refined.question))) {
     return options.optionalSearch && recentConversation.length ? unresolved : clarify;
   }
-  if (options.optionalSearch && !canUseRewrite) return unresolved;
+  if (options.optionalSearch && !canUseRewrite && !fallbackToQuestion) return unresolved;
   const scope = followUp && canUseRewrite ? refined.question : plan.question;
   const checks = Array.isArray(draft?.checks)
     ? draft.checks.slice(0, 3).map((value) => shortField(value, apiKeys, 100)).filter((check, index, values) =>

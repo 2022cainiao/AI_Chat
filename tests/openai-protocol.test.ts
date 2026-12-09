@@ -73,6 +73,35 @@ test('does not retry HTTP errors, ambiguous connection failures, or DNS failures
   assert.equal(attempts, 3);
 });
 
+test('retries a temporary gateway error or connection reset once with the same request', async () => {
+  for (const failure of [
+    () => new Response(null, { status: 502 }),
+    () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('read'), { code: 'ECONNRESET' }) }); },
+  ]) {
+    const init = { method: 'POST', body: '{"evidence":"cached"}', signal: new AbortController().signal };
+    let attempts = 0;
+    const response = await fetchModelResponse(async (url, request) => {
+      assert.equal(url, modelEndpoint);
+      assert.deepEqual(request, { ...init, redirect: 'error' });
+      return ++attempts === 1 ? failure() : new Response(null, { status: 503 });
+    }, modelEndpoint, init, true);
+    assert.equal(attempts, 2);
+    assert.equal(response.status, 503);
+  }
+});
+
+test('passes through a server retry delay and authentication error without repeating the request', async () => {
+  for (const response of [new Response(null, { status: 503, headers: { 'Retry-After': '30' } }), new Response(null, { status: 401 })]) {
+    let attempts = 0;
+    const result = await fetchModelResponse(async () => {
+      attempts++;
+      return response;
+    }, modelEndpoint, { signal: new AbortController().signal }, true);
+    assert.equal(result, response);
+    assert.equal(attempts, 1);
+  }
+});
+
 test('parses model IDs and optional context and output limits', () => {
   const models = parseModelDetails({ data: [
     { id: 'vision-large', context_length: 128000, max_output_tokens: 8192 },

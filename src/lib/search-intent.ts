@@ -11,6 +11,10 @@ const LOCAL_EDIT = /^(?:(?:请|帮我|请帮我)?\s*(?:翻译|润色|改写|总�
 const CONCEPT = /^(?:什么是[^？?。\n]+|[^？?。\n]+(?:是什么意思|是什么))[？?。]?$/u;
 const NEEDS_CONTEXT = /这[个条段]|那个|刚才|前面|最近|最新|目前|现在|今日|今天|实况|实时|比分|赛程|营业时间|开放时间|时刻表|票价|余票|预约|新闻|公告|发布|政策|法规|\b(?:latest|current|today|recent|live)\b/iu;
 
+export function needsCurrentInformation(question: string): boolean {
+  return CURRENT_INFORMATION.test(question) && !LOCAL_EDIT.test(question) && !NO_SEARCH.test(question);
+}
+
 export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enabled: boolean, text: string, retry = false): ReplySearch {
   const question = text.trim();
   if (!enabled || (!retry && NO_SEARCH.test(question))) return 'off';
