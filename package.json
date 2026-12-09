@@ -2,7 +2,7 @@
   "name": "ai-chat",
   "description": "A personal AI chat app with custom API keys and image understanding.",
   "license": "Apache-2.0",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "repository": {
     "type": "git",
     "url": "https://github.com/2022cainiao/AI_Chat.git"

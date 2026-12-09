@@ -456,6 +456,7 @@ export function useChat() {
         exaEvidence: evidence?.result.evidence,
         unverifiedSearchChecks: evidence?.result.unverifiedChecks,
         requireSearch: webSearch === 'required',
+        ...(evidence ? { timeoutMs: 300_000 } : {}),
         instructions: !nativeSearch && !evidence
           ? '当前请求未附网页检索资料。对需要核实的新闻与实时事件，前文助手的说法仅用于理解指代，不能当作证据。缺乏依据时说明无法核实，勿补写姓名、日期、地点、事件细节或引用编号。可根据用户提供的材料说明已知内容。'
           : undefined,
@@ -486,9 +487,10 @@ export function useChat() {
       if (!content.trim()) throw new Error('模型没有返回可显示的文字，可以重试。');
       updateReply({ ...generatedReply(), status: 'complete' });
     } catch (cause) {
-      const availableEvidence = [evidence, previousEvidence].find((candidate) => candidate && candidate.expiresAt > Date.now());
+      const availableEvidence = evidence ?? (previousEvidence && previousEvidence.expiresAt > Date.now() ? previousEvidence : undefined);
       if (availableEvidence) {
-        setRetryEvidence({ ...availableEvidence, conversationId, replyId: reply.id, profile, exa, model: settings.model });
+        setRetryEvidence({ ...availableEvidence, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS,
+          conversationId, replyId: reply.id, profile, exa, model: settings.model });
       }
       const stopped = controller.signal.aborted;
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };

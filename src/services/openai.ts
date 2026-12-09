@@ -294,7 +294,11 @@ export async function requestCompletion(options: {
     }
   } catch (error) {
     if (timedOut) {
-      throw new Error(options.timeoutMs ? '请求超时。' : '请求超过 3 分钟，请稍后重试或检查服务商状态。');
+      const timeoutMs = options.timeoutMs ?? 180_000;
+      const duration = timeoutMs < 60_000
+        ? `${Math.ceil(timeoutMs / 1000)} 秒`
+        : `${Math.ceil(timeoutMs / 60_000)} 分钟`;
+      throw new Error(`请求超过 ${duration}，请稍后重试或检查服务商状态。`);
     }
     throw redactRequestError(error, settings.apiKey);
   } finally {
