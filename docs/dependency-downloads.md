@@ -6,6 +6,7 @@
 
 | 名称 | 版本 | 来源 | 用途 | 保存位置 | 后续处理 |
 | --- | --- | --- | --- | --- | --- |
+| React Native 补丁及随版本更新的依赖 | 0.88.2，依赖详见锁文件，2026-12-11 | npm | 对齐 Expo 版本检查要求，构建 Android 0.2.4 | `node_modules`、本机临时目录中的 `aichat-npm` 缓存 | 运行依赖由锁文件管理，缓存可重新下载 |
 | Expo SDK 与原生模块补丁 | 58.1.2、`expo-file-system` 58.0.17、`expo-secure-store` 58.0.4、`expo-status-bar` 58.0.6，2026-12-09 | npm，版本及完整性见 `package-lock.json` | 对齐 Expo 58.1.2 官方兼容版本，修复 `expo install --check` 对四项 SDK 模块的检查失败 | `node_modules`、本机 npm 缓存 `aichat-npm` | 保留，应用运行与构建依赖。安装缓存可重新下载 |
 | Expo SDK 补丁的间接依赖 | 2026-12-09，按更新后的 `package-lock.json` 锁定，含 Expo CLI、Babel、Metro 及平台可选包 | npm，版本及来源见 `package-lock.json` | 支持 Expo 58.1.2 并同步解析兼容的间接更新 | `node_modules`、本机 npm 缓存 `aichat-npm` | 由 npm 按锁文件管理。安装缓存可重新下载 |
 | `expo-sharing` | 58.0.24 | npm，见 `package-lock.json` | 通过 Android 与 iOS 系统分享菜单导出备份 ZIP | `node_modules/expo-sharing` | 保留，备份功能运行依赖 |
