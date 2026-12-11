@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
+import { countTokens } from 'gpt-tokenizer';
+import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, packDelegatedSearch, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
+
+test('packs delegated search with safe, numbered citations and an input limit', () => {
+  const result = packDelegatedSearch('来源详情 search-secret。' + '资料'.repeat(1600), {
+    status: 'searched', channel: 'deepseek', citations: [
+      { url: 'https://example.com/report', title: '报告', end: 3 },
+      { url: 'https://example.com/report?utm_source=search', title: '报告副本' },
+      { url: 'https://example.com/private?token=search-secret', title: '私有链接' },
+    ],
+  }, ['search-secret'], 200);
+  assert.equal(result.channel, 'deepseek');
+  assert.deepEqual(result.citations, [{ url: 'https://example.com/report', title: '[1] 报告' }]);
+  assert.match(result.evidence, /example\.com\/report/);
+  assert.doesNotMatch(result.evidence, /search-secret|私有链接/);
+  assert.ok(countTokens(result.evidence) <= 200);
+});
 
 test('groups tracking variants while keeping different articles and navigation routes from the same host', () => {
   const sources = summarizeWebSources([

@@ -155,6 +155,7 @@ test('migrates per-provider networking settings to existing keys and restores in
 
   relayKey.exa = { apiKey: '', enabled: false, monthlyLimit: 1200 };
   relayKey.searchPreference = false;
+  relayKey.searchSource = { provider: 'openai', keyId: cloud.id, model: 'gpt-5.4-mini' };
   const selected = selectProviderKey(state, 'openai', relay.id);
   const restored = restoreProviderState(JSON.parse(JSON.stringify(selected)), { openai: true });
   assert.deepEqual(restored, selected);
@@ -162,6 +163,8 @@ test('migrates per-provider networking settings to existing keys and restores in
   assert.deepEqual(providerExaSettings(restored, 'openai'), relayKey.exa);
   assert.equal(resolveProviderKey(restored, 'openai')?.searchPreference, false);
   assert.equal(resolveProviderKey(restored, 'openai', cloud.id)?.searchPreference, true);
+  assert.deepEqual(getProviderConfigView(restored).credentials.openai.keys[1].searchSource, relayKey.searchSource);
+  assert.equal(resolveProviderKey(restored, 'openai', cloud.id)?.searchSource, undefined);
   assert.deepEqual(providerExaSettings(selectProviderKey(restored, 'openai', cloud.id), 'openai'), exa);
   const deleted = removeProviderKey(restored, 'openai', cloud.id);
   assert.equal(resolveProviderKey(deleted, 'openai', cloud.id), undefined);

@@ -11,13 +11,13 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { pickImage, removeImage } from '../services/images';
 import { colors, fonts } from '../theme';
 import { PROVIDER_NAMES } from '../lib/providers';
-import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings, ReplyRetryMode } from '../types';
+import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings, ReplyRetryMode, WebSearchChannel } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
 import { FEATURED_QUESTION_MODES, QUESTION_MODE_GROUPS, QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { getWebSearchEndpoint, limitWebSearchInput, WEB_SEARCH_CHANNEL_NAMES, webSearchSetupHint } from '../lib/web-search';
+import { limitWebSearchInput, WEB_SEARCH_CHANNEL_NAMES } from '../lib/web-search';
 import type { SearchSettings } from '../lib/web-search';
 import { resolveReplySearch } from '../lib/search-intent';
 import type { ExaProgress } from '../lib/exa-research';
@@ -33,6 +33,9 @@ type Props = {
   exa?: { used: number | null; limit: number };
   exaProgress?: ExaProgress & { replyId: string };
   searchPreference?: boolean;
+  searchChannel?: WebSearchChannel;
+  searchProvider: ProviderId;
+  nativeSearchAvailable: boolean;
   reopenChat: number;
   busy: boolean;
   retainedReplyId?: string;
@@ -175,12 +178,11 @@ export function ChatScreen(props: Props) {
   const [showLatest, setShowLatest] = useState(false);
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
-  const nativeSearch = usingExa ? undefined : getWebSearchEndpoint(settings);
-  const searchAvailable = configured && (usingExa || Boolean(nativeSearch));
-  const searchChannel = usingExa ? 'exa' : nativeSearch?.relay ? 'relay' : settings.provider;
-  const searchLabel = `${WEB_SEARCH_CHANNEL_NAMES[searchChannel]} 按需联网`;
+  const { searchChannel, searchProvider, nativeSearchAvailable } = props;
+  const searchAvailable = configured && Boolean(searchChannel);
+  const searchLabel = searchChannel ? `${WEB_SEARCH_CHANNEL_NAMES[searchChannel]} 按需联网` : '联网搜索';
   const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
-  const replySearch = resolveReplySearch(settings.provider, usingExa, searchEnabled, text);
+  const replySearch = resolveReplySearch(searchProvider, usingExa, searchEnabled, text);
   const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
@@ -205,7 +207,7 @@ export function ChatScreen(props: Props) {
   useEffect(() => {
     setSearchHelp(false);
     setActionError('');
-  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, usingExa]);
+  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, searchChannel]);
 
   useEffect(() => {
     if (busy || (!text.trim() && !image)) {
@@ -218,7 +220,7 @@ export function ChatScreen(props: Props) {
           id: 'draft', role: 'user', content: text.trim(), image, status: 'complete',
         };
         setContextPreview(contextNotice(
-          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, searchAvailable && replySearch !== 'off' && !usingExa), conversation?.memory).summary,
+          prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, nativeSearchAvailable && replySearch !== 'off'), conversation?.memory).summary,
           '下次',
         ));
       } catch (cause) {
@@ -226,7 +228,7 @@ export function ChatScreen(props: Props) {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, searchAvailable, replySearch, usingExa]);
+  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, nativeSearchAvailable, replySearch]);
 
   useEffect(() => () => {
     if (draftImage.current) {
@@ -533,7 +535,7 @@ export function ChatScreen(props: Props) {
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
               {searchHelp && !searchAvailable
-                ? (configured ? `${webSearchSetupHint(settings)} 也可在设置中启用 Exa。` : '请先配置聊天模型和 API Key。')
+                ? (configured ? '请在 API 配置中选择可用的联网搜索来源。' : '请先配置聊天模型和 API Key。')
                 : replySearch !== 'off' && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。'
                   : replySearch !== 'off' && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
                     : 'AI 可能会出错，请核实重要信息。'}

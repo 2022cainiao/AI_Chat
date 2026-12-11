@@ -12,13 +12,13 @@ import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
 import { assertImageCompatibility, createProviderState, getConversationModel, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, saveProviderKey, selectProviderKey, storedApiKeys, withProviderKey } from '../lib/providers';
-import type { ExaConfigChange, ProviderConfig } from '../lib/providers';
+import type { ProviderConfig, SearchConfigChange } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import { QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput } from '../lib/web-search';
+import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput, packDelegatedSearch } from '../lib/web-search';
 import { resolveReplySearch, searchRetryFailure } from '../lib/search-intent';
 import type { ReplySearch } from '../lib/search-intent';
 import { exaEvidenceBudget, makeExaQuery } from '../lib/exa-search';
@@ -27,14 +27,19 @@ import type { ExaProgress } from '../lib/exa-research';
 import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
-import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderKey, ProviderState, ReplyRetryMode, WebSearch } from '../types';
+import { redactSecrets } from '../lib/redact-secrets';
+import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderKey, ProviderState, ReplyRetryMode, WebSearch, WebSearchChannel } from '../types';
 
 const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: [] };
 const STREAM_UPDATE_MS = 50;
 const EXA_EVIDENCE_TTL_MS = 5 * 60_000;
 
 type ExaEvidence = Extract<Awaited<ReturnType<typeof researchWithExa>>, { evidence: string }>;
-type SearchEvidence = { result: ExaEvidence; expiresAt: number };
+type SearchEvidence = {
+  result: Pick<ExaEvidence, 'evidence' | 'citations'> & Partial<Pick<ExaEvidence, 'unverifiedChecks' | 'pageRead'>>;
+  channel: WebSearchChannel;
+  expiresAt: number;
+};
 type RetryEvidence = SearchEvidence & {
   conversationId: string;
   replyId: string;
@@ -42,6 +47,7 @@ type RetryEvidence = SearchEvidence & {
   exa: ProviderState['exaByProvider'][ProviderId];
   model: string;
   key?: ProviderKey;
+  delegateKey?: ProviderKey;
 };
 
 export function useChat() {
@@ -61,7 +67,19 @@ export function useChat() {
     relayWebSearch: key?.relayWebSearch ?? false,
   };
   const exa = key?.exa ?? providers.exaByProvider[provider];
-  const exaEnabled = Boolean(key && exa.enabled && exa.apiKey);
+  const searchSource = key?.searchSource ?? (exa.enabled ? 'exa' : 'current');
+  const exaEnabled = Boolean(key && searchSource === 'exa' && exa.apiKey);
+  const delegateKey = typeof searchSource === 'object' ? resolveProviderKey(providers, searchSource.provider, searchSource.keyId) : undefined;
+  const delegateSettings = delegateKey && typeof searchSource === 'object'
+    ? { ...providers.profiles[searchSource.provider], model: searchSource.model,
+      apiKey: delegateKey.apiKey, baseUrl: delegateKey.baseUrl, relayWebSearch: delegateKey.relayWebSearch }
+    : undefined;
+  const currentSearch = getWebSearchEndpoint(settings);
+  const nativeSearch = searchSource === 'current' ? currentSearch : undefined;
+  const delegatedSearch = delegateSettings && getWebSearchEndpoint(delegateSettings);
+  const searchProvider = delegatedSearch && delegateSettings ? delegateSettings.provider : provider;
+  const searchChannel: WebSearchChannel | undefined = exaEnabled ? 'exa' : delegatedSearch ? (delegatedSearch.relay ? 'relay' : searchProvider)
+    : nativeSearch ? (nativeSearch.relay ? 'relay' : provider) : undefined;
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
   const searchPreference = key?.searchPreference;
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
@@ -227,6 +245,7 @@ export function useChat() {
   function reusableEvidence(current: Conversation | undefined) {
     if (retryEvidence && current?.id === retryEvidence.conversationId && current.messages.at(-1)?.id === retryEvidence.replyId &&
         retryEvidence.profile === profile && retryEvidence.exa === exa && retryEvidence.model === settings.model && retryEvidence.key === key &&
+        retryEvidence.delegateKey === delegateKey &&
         retryEvidence.expiresAt > Date.now()) return retryEvidence;
     return undefined;
   }
@@ -260,21 +279,31 @@ export function useChat() {
     return withProviderKey(config, latestProviders.current.profiles[config.provider], replacement);
   }
 
-  function saveProvider(config: ProviderConfig, exaChange: ExaConfigChange) {
+  function saveProvider(config: ProviderConfig, searchChange: SearchConfigChange) {
     return persistProviders((previous) => {
       const normalized = validateSettings(providerWithKey(config, ''), false);
       const { keys, activeId } = previous.credentials[normalized.provider];
-      const { enabled, monthlyLimit, replacement, removeKey } = exaChange;
-      const apiKey = removeKey ? '' : replacement.trim() || providerExaSettings(previous, normalized.provider).apiKey;
+      const { source, exa: exaChange } = searchChange;
+      const savedExa = providerExaSettings(previous, normalized.provider);
+      const enabled = source === 'exa';
+      const apiKey = exaChange?.removeKey ? '' : exaChange?.replacement.trim() || savedExa.apiKey;
+      const monthlyLimit = exaChange?.monthlyLimit ?? savedExa.monthlyLimit;
       if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数作为 Exa 月度上限。`);
-      if (!apiKey && enabled && !removeKey) throw new Error('请先填写 Exa API Key，或关闭 Exa 联网开关。');
+      if (!apiKey && enabled) throw new Error('请先填写 Exa API Key。');
       if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
-      const exaSettings = { apiKey, enabled: !removeKey && enabled, monthlyLimit };
+      if (typeof source === 'object') {
+        const target = resolveProviderKey(previous, source.provider, source.keyId);
+        if (!activeId || !target || (source.provider === normalized.provider && source.keyId === activeId) ||
+            !getWebSearchEndpoint({ ...source, baseUrl: target.baseUrl, relayWebSearch: target.relayWebSearch })) {
+          throw new Error('请选择另一条支持联网的已保存 Key。');
+        }
+      }
+      const exaSettings = { apiKey, enabled, monthlyLimit };
       return {
         ...previous,
         profiles: { ...previous.profiles, [normalized.provider]: normalized },
         credentials: { ...previous.credentials, [normalized.provider]: { activeId, keys: keys.map((key) =>
-          key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch, exa: exaSettings } : key) } },
+          key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch, exa: exaSettings, searchSource: source } : key) } },
         exaByProvider: activeId ? previous.exaByProvider : { ...previous.exaByProvider, [normalized.provider]: exaSettings },
       };
     });
@@ -429,12 +458,42 @@ export function useChat() {
           searchResult = { status: result.skipReason === 'not-needed' ? 'skipped' : 'failed' };
           if (!retainedReply) updateReply({ webSearch: searchResult });
         } else {
-          evidence = { result, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+          evidence = { result, channel: 'exa', expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
         }
+      }
+      if (webSearch !== 'off' && delegatedSearch && delegateSettings && !evidence) {
+        const secrets = configuredKeys();
+        try {
+          const current = messages.at(-1);
+          const query = makeExaQuery(current?.content ?? '', secrets, current?.questionMode).query;
+          const budget = exaEvidenceBudget(settings.inputBudgetTokens, preparedContext.minimumInputTokens);
+          let result: { content: string; webSearch: WebSearch } | undefined;
+          await requestCompletion({
+            settings: { ...delegateSettings, autoMemory: false, outputBudgetTokens: Math.min(delegateSettings.outputBudgetTokens, 1500) },
+            messages: [{ id: 'delegated-search', role: 'user', content: query, status: 'complete' }],
+            stream: false, signal: controller.signal, timeoutMs: 45_000, requireSearch: webSearch === 'required',
+            instructions: '为另一个模型检索资料。返回可核实的事实、日期和网页引用。保留冲突与未核实项。',
+            onDelta() {},
+            onWebSearch(value) { result = value; },
+          });
+          if (result?.webSearch.status === 'searched') {
+            const { channel, ...packed } = packDelegatedSearch(result.content, result.webSearch, secrets, budget);
+            evidence = { result: packed, channel: channel ?? delegateSettings.provider, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+          } else {
+            searchResult = { status: result?.webSearch.status ?? 'failed' };
+          }
+        } catch (cause) {
+          controller.signal.throwIfAborted();
+          if (webSearch === 'required') {
+            throw new Error(cause instanceof Error ? redactSecrets(cause.message, secrets) : '独立搜索失败，请重试。');
+          }
+          searchResult = { status: 'failed' };
+        }
+        if (webSearch === 'required' && !evidence) throw new Error('搜索服务未返回可用的联网资料。');
       }
       if (evidence) {
         const { citations, pageRead } = evidence.result;
-        searchResult = { status: 'searched', channel: 'exa', citations, pageRead };
+        searchResult = { status: 'searched', channel: evidence.channel, citations, pageRead };
         if (!retainedReply) updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;
@@ -453,17 +512,18 @@ export function useChat() {
         }
       }
       controller.signal.throwIfAborted();
-      const nativeSearch = webSearch !== 'off' && !exaPlan && !evidence;
+      const useNativeSearch = webSearch !== 'off' && Boolean(nativeSearch) && !evidence;
       await requestCompletion({
         settings,
         messages,
         memory,
         preparedContext: memory === existingMemory ? preparedContext : undefined,
-        exaEvidence: evidence?.result.evidence,
+        exaEvidence: evidence?.channel === 'exa' ? evidence.result.evidence : undefined,
+        delegatedEvidence: evidence && evidence.channel !== 'exa' ? evidence.result.evidence : undefined,
         unverifiedSearchChecks: evidence?.result.unverifiedChecks,
         requireSearch: webSearch === 'required',
         ...(evidence ? { timeoutMs: 300_000 } : {}),
-        instructions: !nativeSearch && !evidence
+        instructions: !useNativeSearch && !evidence
           ? '当前请求未附网页检索资料。对需要核实的新闻与实时事件，前文助手的说法仅用于理解指代，不能当作证据。缺乏依据时说明无法核实，勿补写姓名、日期、地点、事件细节或引用编号。可根据用户提供的材料说明已知内容。'
           : undefined,
         signal: controller.signal,
@@ -478,7 +538,7 @@ export function useChat() {
           if (!displayedContent) flush();
           else if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
         },
-        onWebSearch: nativeSearch ? (result) => {
+        onWebSearch: useNativeSearch ? (result) => {
           clearTimeout(updateTimer);
           updateTimer = undefined;
           content = result.content;
@@ -496,7 +556,7 @@ export function useChat() {
       const availableEvidence = evidence ?? (previousEvidence && previousEvidence.expiresAt > Date.now() ? previousEvidence : undefined);
       if (availableEvidence) {
         setRetryEvidence({ ...availableEvidence, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS,
-          conversationId, replyId: reply.id, profile, exa, model: settings.model, key });
+          conversationId, replyId: reply.id, profile, exa, model: settings.model, key, delegateKey });
       }
       const stopped = controller.signal.aborted;
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
@@ -521,12 +581,15 @@ export function useChat() {
     let webSearch = requestedSearch;
     let searchFallback: WebSearch | undefined;
     const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
-    const nativeSearch = webSearch !== 'off' && !exaQuestion && Boolean(getWebSearchEndpoint(settings));
-    if (!exaQuestion && !nativeSearch) {
+    const useNativeSearch = webSearch !== 'off' && Boolean(nativeSearch);
+    if (webSearch !== 'off' && !searchChannel && searchSource !== 'current') {
+      throw new Error('当前 Key 的搜索来源不可用，请在 API 配置中重新选择。');
+    }
+    if (!exaQuestion && !useNativeSearch && !delegatedSearch) {
       if (webSearch === 'required') assertWebSearchAvailable(settings, []);
       webSearch = 'off';
     }
-    let context = prepareContext(messages, limitWebSearchInput(settings, nativeSearch), memory, evidence?.result.evidence);
+    let context = prepareContext(messages, limitWebSearchInput(settings, useNativeSearch), memory, evidence?.result.evidence);
     let exaPlan: (ReturnType<typeof makeExaQuery> & { tokenBudget: number }) | undefined;
     if (exaQuestion) {
       if (webSearch === 'required' && exaUsage) assertExaBudget(exaUsageCount(exaUsage), exa.monthlyLimit);
@@ -541,7 +604,7 @@ export function useChat() {
         searchFallback = { status: 'failed' };
       }
     }
-    if (nativeSearch) {
+    if (useNativeSearch) {
       try {
         assertWebSearchAvailable(settings, context.messages);
       } catch (cause) {
@@ -570,11 +633,13 @@ export function useChat() {
     };
     const messages = [...(current?.messages ?? []), message];
     const enabled = searchPreference ?? Boolean(questionMode && QUESTION_MODES[questionMode].useSearch);
-    const search = resolveReplySearch(settings.provider, exaEnabled, enabled, message.content);
+    const search = resolveReplySearch(searchProvider, exaEnabled, enabled, message.content);
     const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
-      updateConversation(() => ({ id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages }));
+      updateConversation(() => ({
+        id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages,
+      }));
       setDraftModel(undefined);
     }
     void generateReply(conversationId, messages, current?.memory, context, webSearch, searchFallback, exaPlan);
@@ -597,7 +662,7 @@ export function useChat() {
       if (messages.at(-1)?.role !== 'user') throw new Error('找不到这条回复对应的原问题，请重新发送。');
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
-      const search = resolveReplySearch(settings.provider, exaEnabled, mode === 'search', '', true);
+      const search = resolveReplySearch(searchProvider, exaEnabled, mode === 'search', '', true);
       const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current.memory, search, reuse);
       void generateReply(current.id, messages, current.memory, context, webSearch, searchFallback, exaPlan, reuse, lastMessage);
     }
@@ -754,16 +819,14 @@ export function useChat() {
       return { ...state, credentials: { ...state.credentials, [provider]: {
         ...credentials, keys: credentials.keys.map((entry) => entry.id === key.id ? { ...entry, searchPreference: enabled } : entry),
       } } };
-    }).catch(() => {
-      setError('联网开关保存失败，请重试。');
-    });
+    }).catch(() => setError('联网开关保存失败，请重试。'));
   }
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
     exa, exaEnabled, exaUsage, exaProgress, keyId, keyLabel: key?.label,
     selectedKeyMissing: Boolean(rememberedModel?.keyId && !key),
-    searchPreference, changeSearchPreference,
+    searchPreference, changeSearchPreference, searchChannel, searchProvider, nativeSearchAvailable: Boolean(nativeSearch),
     conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
     saveProvider, storeProviderKey, changeProviderKeyLabel, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,

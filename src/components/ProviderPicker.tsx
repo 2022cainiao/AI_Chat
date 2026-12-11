@@ -29,15 +29,15 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
     }
   }, [visible]);
 
-  const models = PROVIDERS.flatMap<ModelSelection & { label: string; baseUrl: string }>((provider) => {
+  const models = PROVIDERS.flatMap<ModelSelection & { label: string }>((provider) => {
     const model = providers.profiles[provider].model;
     const { keys } = providers.credentials[provider];
-    const choices = keys.flatMap(({ id: keyId, label, baseUrl }) => {
-      const choice = { provider, model, keyId, label, baseUrl };
+    const choices = keys.flatMap(({ id: keyId, label }) => {
+      const choice = { provider, model, keyId, label };
       return provider === activeModel.provider && activeModel.model && activeModel.model !== model
         ? [{ ...choice, model: activeModel.model }, choice] : [choice];
     });
-    return choices.length ? choices : [{ provider, model, keyId: undefined, label: '', baseUrl: '' }];
+    return choices.length ? choices : [{ provider, model, label: '' }];
   });
 
   async function activate(selection: ModelSelection) {
@@ -66,7 +66,7 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
           </View>
           {busy ? <Text style={styles.hint}>正在生成回复，请先停止生成再切换。</Text> : null}
           <ScrollView style={styles.choices}>
-          {models.map(({ provider, model, keyId, label, baseUrl }) => {
+          {models.map(({ provider, model, keyId, label }) => {
             const configured = Boolean(keyId && model);
             const selected = configured && activeModel.provider === provider && activeModel.model === model && activeModel.keyId === keyId;
             return (
@@ -81,7 +81,6 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
                 <View style={styles.info}>
                   <Text style={styles.name} numberOfLines={2}>{label || PROVIDER_NAMES[provider]}</Text>
                   <Text style={styles.model} numberOfLines={2}>{configured ? `${PROVIDER_NAMES[provider]} · ${model}` : '请先填写并保存配置'}</Text>
-                  {baseUrl ? <Text style={styles.model} numberOfLines={1}>{baseUrl}</Text> : null}
                 </View>
                 {selected ? <Ionicons name="checkmark-circle" size={23} color={colors.primary} /> : null}
               </Pressable>

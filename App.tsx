@@ -56,6 +56,9 @@ export default function App() {
           exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
           reopenChat={reopenChat}
           searchPreference={chat.searchPreference}
+          searchChannel={chat.searchChannel}
+          searchProvider={chat.searchProvider}
+          nativeSearchAvailable={chat.nativeSearchAvailable}
           busy={chat.busy}
           retainedReplyId={chat.retainedReplyId}
           canReuseSearchEvidence={chat.canReuseSearchEvidence}

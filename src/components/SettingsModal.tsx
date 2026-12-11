@@ -10,10 +10,10 @@ import type { ModelInfo } from '../lib/openai-protocol';
 import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
 import { MAX_EXA_SEARCHES } from '../lib/exa-research';
 import { colors, fonts } from '../theme';
-import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
-import type { ExaConfigChange, ProviderConfig, ProviderConfigView } from '../lib/providers';
-import { getRelayResponsesUrl } from '../lib/web-search';
-import type { ProviderId } from '../types';
+import { PROVIDERS, PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
+import type { ProviderConfig, ProviderConfigView, SearchConfigChange } from '../lib/providers';
+import { getRelayResponsesUrl, getWebSearchEndpoint } from '../lib/web-search';
+import type { ProviderId, SearchSource } from '../types';
 import { AppUpdateSettings } from './AppUpdateSettings';
 import { ProviderIcon } from './ProviderIcon';
 
@@ -24,7 +24,7 @@ type Props = {
   busy: boolean;
   secureStorageReady: boolean | null;
   exaUsed: number | null;
-  onSave: (config: ProviderConfig, exa: ExaConfigChange) => Promise<void>;
+  onSave: (config: ProviderConfig, search: SearchConfigChange) => Promise<void>;
   onStoreKey: (config: ProviderConfig, label: string, apiKey: string, replaceId?: string) => Promise<void>;
   onRenameKey: (provider: ProviderId, id: string, label: string) => Promise<void>;
   onActivateKey: (provider: ProviderId, id: string) => Promise<void>;
@@ -36,7 +36,7 @@ type Props = {
 
 type KeyEntry = ProviderConfigView['credentials'][ProviderId]['keys'][number];
 type KeyEdit = { action: 'add' } | { action: 'replace' | 'rename'; entry: KeyEntry };
-type ExaDraft = { enabled?: boolean; limit?: string; replacement?: string; action?: 'replace' | 'delete' | null };
+type ExaDraft = { source?: SearchSource; limit?: string; replacement?: string; action?: 'replace' | 'delete' | null };
 
 export function SettingsModal({ visible, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onStoreKey, onRenameKey, onActivateKey, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
   const [selectedProvider, setSelectedProvider] = useState(conversationProvider);
@@ -66,7 +66,31 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const [exaDrafts, setExaDrafts] = useState<Record<string, ExaDraft>>({});
   const exaDraft = exaDrafts[exaDraftId];
   const exaKeyAction = exaDraft?.action;
-  const exaEnabled = exaKeyAction !== 'delete' && (exaDraft?.enabled ?? exa.enabled);
+  const searchSource = exaDraft?.source ?? activeKey?.searchSource ?? (exa.enabled ? 'exa' : 'current');
+  const exaEnabled = searchSource === 'exa';
+  const searchSources: { source: SearchSource; label: string; available: boolean }[] = [
+    { source: 'current', label: '当前聊天模型', available: true },
+    { source: 'exa', label: 'Exa', available: true },
+  ];
+  if (activeKey) {
+    for (const provider of PROVIDERS) {
+      for (const entry of providers.credentials[provider].keys) {
+        if (provider === selectedProvider && entry.id === activeKey.id) continue;
+        const savedModel = providers.profiles[provider].model;
+        const selectedModel = typeof searchSource === 'object' && searchSource.provider === provider &&
+          searchSource.keyId === entry.id ? searchSource.model : savedModel;
+        for (const model of new Set([selectedModel, savedModel])) {
+          const source = { provider, model, keyId: entry.id };
+          if (getWebSearchEndpoint({ ...source, baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch })) {
+            searchSources.push({ source, label: `${entry.label} · ${PROVIDER_NAMES[provider]} · ${model}`, available: true });
+          }
+        }
+      }
+    }
+  }
+  if (!searchSources.some(({ source }) => sameSearchSource(source, searchSource))) {
+    searchSources.push({ source: searchSource, label: '原搜索来源 · 暂不可用', available: false });
+  }
   const exaLimit = exaDraft?.limit ?? String(exa.monthlyLimit);
   const exaReplacement = exaDraft?.replacement ?? '';
   const canSave = !pending && !confirmingDelete && !editingKey;
@@ -152,9 +176,12 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     writing.current = true;
     setTask('save');
     try {
-      if (exaKeyAction === 'replace' && !exaReplacement.trim()) throw new Error('请填写新 Exa Key，或取消更换。');
+      if (exaEnabled && exaKeyAction === 'replace' && !exaReplacement.trim()) throw new Error('请填写新 Exa Key，或取消更换。');
       await onSave(draft, {
-        enabled: exaEnabled, monthlyLimit: Number(exaLimit), replacement: exaReplacement, removeKey: exaKeyAction === 'delete',
+        source: exaKeyAction === 'delete' && exaEnabled ? 'current' : searchSource,
+        exa: exaEnabled ? {
+          monthlyLimit: Number(exaLimit), replacement: exaReplacement, removeKey: exaKeyAction === 'delete',
+        } : undefined,
       });
       setExaDrafts({});
       Keyboard.dismiss();
@@ -524,13 +551,27 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             {modelError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warning}>{modelError}</Text> : null}
             <Text style={styles.hint}>发图提问需要服务商和所选模型支持图片输入。</Text>
 
-            {relayResponsesUrl ? (
+            <View style={styles.exaSection} accessibilityRole="radiogroup">
+              <Text style={styles.providerName}>{activeKey?.label ?? PROVIDER_NAMES[selectedProvider]} · 联网搜索来源</Text>
+              {searchSources.map(({ source, label, available }) => {
+                const checked = sameSearchSource(searchSource, source);
+                const disabled = pending || !available;
+                return (
+                  <Pressable key={JSON.stringify(source)} accessibilityRole="radio" accessibilityState={{ checked, disabled }}
+                    disabled={disabled} style={[styles.modelAction, checked && styles.selectedModel]}
+                    onPress={() => updateExa({ source })}>
+                    <Ionicons name={checked ? 'radio-button-on' : 'radio-button-off'} size={18} color={available ? colors.primary : colors.muted} />
+                    <Text style={styles.searchSourceLabel}>{label}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {relayResponsesUrl && searchSource === 'current' ? (
               <View style={styles.capability}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>中转站联网搜索</Text>
-                  <Text style={styles.hint}>{exa.enabled && exa.hasKey
-                    ? '当前使用下方的 Exa 独立搜索。此开关在关闭 Exa 后生效。'
-                    : '中转站和所选模型支持 /responses 的 web_search 时开启。联网请求使用此处配置的地址、Key 和模型，可能增加 API 用量。'}</Text>
+                  <Text style={styles.hint}>中转站和所选模型支持 /responses 的 web_search 时开启。</Text>
                 </View>
                 <Switch
                   accessibilityLabel="启用中转站联网搜索" value={draft.relayWebSearch} disabled={pending}
@@ -542,17 +583,12 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               </View>
             ) : null}
 
-            <View style={styles.exaSection}>
+            {exaEnabled ? <View style={styles.exaSection}>
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
                   <Text style={styles.providerName}>{activeKey?.label ?? PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
                   <Text style={styles.hint}>Exa 设置随本页的「保存配置」一起生效。每条消息最多搜索 {MAX_EXA_SEARCHES} 次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
                 </View>
-                <Switch
-                  accessibilityLabel="使用 Exa 联网搜索" value={exaEnabled} disabled={pending || exaKeyAction === 'delete'}
-                  trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
-                  onValueChange={(enabled) => updateExa({ enabled })}
-                />
               </View>
 
               <Text style={styles.label}>Exa API Key</Text>
@@ -606,7 +642,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月合计 ${exaUsed} 次，此配置的上限为 ${exa.monthlyLimit} 次。`}
                 {' '}所有 Key 共用本机总用量计数，按 UTC 月份统计。
               </Text>
-            </View>
+            </View> : null}
 
             <View style={styles.capability}>
               <View style={styles.capabilityText}>
@@ -740,6 +776,7 @@ const styles = StyleSheet.create({
   capability: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 20, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, padding: 14 },
   capabilityHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   exaSection: { marginTop: 20, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, padding: 14 },
+  searchSourceLabel: { flexShrink: 1, fontFamily: fonts.medium, color: colors.text, fontSize: 14 },
   capabilityText: { flex: 1 },
   budgetOptions: { flexDirection: 'row', gap: 9, marginTop: 8 },
   budgetOption: { minWidth: 68, alignItems: 'center', borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11 },

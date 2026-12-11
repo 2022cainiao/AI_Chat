@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS } from '../types';
-import type { Conversation, ExaSettings, ModelSelection, ProviderId, ProviderKey, ProviderSettings, ProviderState } from '../types';
+import type { Conversation, ExaSettings, ModelSelection, ProviderId, ProviderKey, ProviderSettings, ProviderState, SearchSource } from '../types';
 import { EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from './exa-usage';
 import { buildChatCompletionsUrl } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
@@ -17,6 +17,18 @@ export function isModelSelection(value: unknown): value is ModelSelection {
     (keyId === undefined || (typeof keyId === 'string' && /^[\w-]{1,128}$/.test(keyId)));
 }
 
+function restoreSearchSource(source: unknown): SearchSource | undefined {
+  if (source === 'current' || source === 'exa') return source;
+  if (isModelSelection(source) && source.keyId) {
+    return { provider: source.provider, keyId: source.keyId, model: source.model };
+  }
+}
+
+export function sameSearchSource(left: SearchSource, right: SearchSource): boolean {
+  return typeof left === 'string' || typeof right === 'string' ? left === right
+    : left.provider === right.provider && left.keyId === right.keyId && left.model === right.model;
+}
+
 export function getConversationModel(conversation: Conversation): ModelSelection | undefined {
   if (conversation.modelSelection) return conversation.modelSelection;
   for (let index = conversation.messages.length - 1; index >= 0; index--) {
@@ -30,8 +42,11 @@ export function getConversationModel(conversation: Conversation): ModelSelection
 
 export type ProviderConfig = Omit<ProviderSettings, 'apiKey'>;
 export type ExaConfig = Omit<ExaSettings, 'apiKey'> & { hasKey: boolean };
-export type ExaConfigChange = { enabled: boolean; monthlyLimit: number; replacement: string; removeKey: boolean };
-type ProviderKeyView = Pick<ProviderKey, 'id' | 'label' | 'baseUrl' | 'relayWebSearch'>;
+export type SearchConfigChange = {
+  source: SearchSource;
+  exa?: { monthlyLimit: number; replacement: string; removeKey: boolean };
+};
+type ProviderKeyView = Pick<ProviderKey, 'id' | 'label' | 'baseUrl' | 'relayWebSearch' | 'searchSource'>;
 export type ProviderConfigView = {
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderConfig>;
@@ -49,7 +64,7 @@ export function getProviderConfigView(state: ProviderState): ProviderConfigView 
     hasKey: { openai: Boolean(openaiKey), deepseek: Boolean(deepseekKey) },
     credentials: Object.fromEntries(PROVIDERS.map((provider) => {
       const { keys, activeId } = state.credentials[provider];
-      return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch }) => ({ id, label, baseUrl, relayWebSearch })) }];
+      return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch, searchSource }) => ({ id, label, baseUrl, relayWebSearch, searchSource })) }];
     })) as ProviderConfigView['credentials'],
     exa: {
       openai: exaConfig(providerExaSettings(state, 'openai')),
@@ -222,13 +237,15 @@ export function restoreProviderState(value: unknown, legacyPreferences: Partial<
       const keys = Array.isArray(credentials.keys) ? credentials.keys.filter((key) =>
         key && typeof key.id === 'string' && typeof key.label === 'string' &&
         typeof key.apiKey === 'string' && Boolean(key.apiKey) && typeof key.baseUrl === 'string')
-        .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference }) => {
+        .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference, searchSource }) => {
           const preference = typeof searchPreference === 'boolean' ? searchPreference
             : exa === undefined ? legacyPreferences[provider] : undefined;
+          const source = restoreSearchSource(searchSource);
           return {
             id, label, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch === true,
             exa: restoreExaSettings(exa ?? state.exaByProvider[provider]),
             ...(preference === undefined ? {} : { searchPreference: preference }),
+            ...(source === undefined ? {} : { searchSource: source }),
           };
         }) : [];
       if (keys.length) state.exaByProvider[provider] = restoreExaSettings();

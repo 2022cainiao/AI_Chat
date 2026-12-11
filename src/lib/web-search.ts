@@ -1,3 +1,4 @@
+import { countTokens } from 'gpt-tokenizer';
 import type { ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
@@ -199,6 +200,25 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
       url, title: redactSecrets(title, apiKeys).slice(0, 300), end,
     })),
   };
+}
+
+export function packDelegatedSearch(
+  content: string, search: WebSearch, apiKeys: readonly string[], budget: number,
+) {
+  const safe = redactWebSearchSources(search, apiKeys);
+  const citations = summarizeWebSources(safe.citations ?? []).slice(0, 5)
+    .map(({ url, title }, index) => ({ url, title: `[${index + 1}] ${title}`.slice(0, 300) }));
+  const text = redactSecrets(content, apiKeys).trim();
+  if (!text) throw new Error('搜索服务没有返回可用资料。');
+  const sources = citations.map(({ title, url }, index) => ({ number: index + 1, title: title.slice(0, 100), url }));
+  const pack = (report: string) => '\n\n以下为独立搜索服务返回的资料（JSON）\n' + JSON.stringify({ sources, report });
+  let excerpt = [...text].slice(0, 6000).join('');
+  while (countTokens(pack(excerpt)) > budget && excerpt.length > 1) {
+    excerpt = excerpt.slice(0, Math.floor(excerpt.length * 0.8)).replace(/[\uD800-\uDBFF]$/u, '');
+  }
+  const evidence = pack(excerpt);
+  if (!excerpt || countTokens(evidence) > budget) throw new Error('输入预算不足以附上搜索资料。');
+  return { evidence, citations, channel: safe.channel };
 }
 
 export function isWebSearch(value: unknown, contentLength: number): value is WebSearch {
