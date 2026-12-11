@@ -48,6 +48,7 @@ export type WebCitation = { url: string; title: string; end?: number };
 
 export type WebSearchChannel = 'exa' | 'openai' | 'relay' | 'deepseek';
 export type WebSearch = {
+  coverage?: 'partial';
   status: 'pending' | 'searched' | 'skipped' | 'failed';
   channel?: WebSearchChannel;
   citations?: WebCitation[];

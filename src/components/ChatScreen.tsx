@@ -85,6 +85,7 @@ function webSearchLabel(message: ChatMessage): string {
     case 'searched': {
       const { channel, pageRead } = message.webSearch;
       const label = channel ? `已联网搜索 · ${WEB_SEARCH_CHANNEL_NAMES[channel]}` : '已联网搜索';
+      if (message.webSearch?.coverage === 'partial') return `${label} · 清单未核全`;
       if (pageRead === 'fresh') return `${label} · 已读取原页`;
       if (pageRead === 'limited') return `${label} · 原页资料有限`;
       if (pageRead === 'unavailable') return `${label} · 本次仅采用搜索摘录`;

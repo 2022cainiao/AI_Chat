@@ -18,7 +18,8 @@ import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import { QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput, packDelegatedSearch } from '../lib/web-search';
+import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput } from '../lib/web-search';
+import { researchWithDelegate } from '../lib/delegated-research';
 import { resolveReplySearch, searchRetryFailure } from '../lib/search-intent';
 import type { ReplySearch } from '../lib/search-intent';
 import { exaEvidenceBudget, makeExaQuery } from '../lib/exa-search';
@@ -36,7 +37,7 @@ const EXA_EVIDENCE_TTL_MS = 5 * 60_000;
 
 type ExaEvidence = Extract<Awaited<ReturnType<typeof researchWithExa>>, { evidence: string }>;
 type SearchEvidence = {
-  result: Pick<ExaEvidence, 'evidence' | 'citations'> & Partial<Pick<ExaEvidence, 'unverifiedChecks' | 'pageRead'>>;
+  result: Pick<ExaEvidence, 'evidence' | 'citations'> & Partial<Pick<ExaEvidence, 'unverifiedChecks' | 'pageRead'>> & Pick<WebSearch, 'coverage'>;
   channel: WebSearchChannel;
   expiresAt: number;
 };
@@ -463,24 +464,40 @@ export function useChat() {
       }
       if (webSearch !== 'off' && delegatedSearch && delegateSettings && !evidence) {
         const secrets = configuredKeys();
+        const searchSettings = { ...delegateSettings, autoMemory: false, outputBudgetTokens: Math.min(delegateSettings.outputBudgetTokens, 1500) };
         try {
-          const current = messages.at(-1);
-          const query = makeExaQuery(current?.content ?? '', secrets, current?.questionMode).query;
           const budget = exaEvidenceBudget(settings.inputBudgetTokens, preparedContext.minimumInputTokens);
-          let result: { content: string; webSearch: WebSearch } | undefined;
-          await requestCompletion({
-            settings: { ...delegateSettings, autoMemory: false, outputBudgetTokens: Math.min(delegateSettings.outputBudgetTokens, 1500) },
-            messages: [{ id: 'delegated-search', role: 'user', content: query, status: 'complete' }],
-            stream: false, signal: controller.signal, timeoutMs: 45_000, requireSearch: webSearch === 'required',
-            instructions: '为另一个模型检索资料。返回可核实的事实、日期和网页引用。保留冲突与未核实项。',
-            onDelta() {},
-            onWebSearch(value) { result = value; },
+          const result = await researchWithDelegate({
+            messages, apiKeys: secrets, budget, signal: controller.signal,
+            async search({ query, instructions, timeoutMs, followUp }) {
+              const activity = { kind: 'searching', label: followUp ? '核对清单缺项' : '查询网页资料' } as const;
+              setExaProgress((progress) => ({ conversationId, replyId: reply.id, phase: 'searching',
+                activities: [...(progress?.activities ?? []), { ...activity, status: 'running' }],
+              }));
+              let found: { content: string; webSearch: WebSearch } | undefined;
+              let succeeded = false;
+              try {
+                await requestCompletion({
+                  settings: searchSettings,
+                  messages: [{ id: 'delegated-search', role: 'user', content: query, status: 'complete', questionMode: messages.at(-1)?.questionMode }],
+                  stream: false, signal: controller.signal, timeoutMs, requireSearch: followUp || webSearch === 'required',
+                  instructions, onDelta() {}, onWebSearch(value) { found = value; },
+                });
+                succeeded = found?.webSearch.status === 'searched';
+                return found;
+              } finally {
+                const status = controller.signal.aborted ? 'stopped' : succeeded ? 'done' : 'failed';
+                setExaProgress((progress) => progress && { ...progress, phase: undefined,
+                  activities: [...progress.activities.slice(0, -1), { ...activity, status }],
+                });
+              }
+            },
           });
-          if (result?.webSearch.status === 'searched') {
-            const { channel, ...packed } = packDelegatedSearch(result.content, result.webSearch, secrets, budget);
-            evidence = { result: packed, channel: channel ?? delegateSettings.provider, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+          if (result.status === 'searched') {
+            const { channel, citations, coverage, evidence: report } = result;
+            evidence = { result: { citations, coverage, evidence: report }, channel: channel ?? delegateSettings.provider, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
           } else {
-            searchResult = { status: result?.webSearch.status ?? 'failed' };
+            searchResult = { status: result.status };
           }
         } catch (cause) {
           controller.signal.throwIfAborted();
@@ -492,8 +509,8 @@ export function useChat() {
         if (webSearch === 'required' && !evidence) throw new Error('搜索服务未返回可用的联网资料。');
       }
       if (evidence) {
-        const { citations, pageRead } = evidence.result;
-        searchResult = { status: 'searched', channel: evidence.channel, citations, pageRead };
+        const { citations, pageRead, coverage } = evidence.result;
+        searchResult = { status: 'searched', channel: evidence.channel, citations, pageRead, coverage };
         if (!retainedReply) updateReply({ webSearch: searchResult });
       }
       let memory = existingMemory;

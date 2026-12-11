@@ -1,5 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
-import type { ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
+import type { ChatMessage, ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
+import { isFollowUp, referencedTurns } from './context';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
 import { SEARCH_COVERAGE_GUIDANCE } from './search-intent';
@@ -10,6 +11,7 @@ type SearchInput = {
   content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[];
 };
 const MAX_CITATIONS = 40;
+const MAX_DELEGATED_SOURCES = 16;
 const DEEPSEEK_RESPONSES_URL = 'https://api.deepseek.com/responses';
 const HI_CODE_CN_RESPONSES_URL = 'https://api-cn.hi-code.cc/v1/responses';
 
@@ -195,6 +197,7 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
   return {
     status: search.status,
     ...(search.channel === undefined ? {} : { channel: search.channel }),
+    ...(search.coverage === undefined ? {} : { coverage: search.coverage }),
     pageRead: search.pageRead,
     citations: search.citations?.filter(({ url }) => !containsCredential(url, apiKeys)).map(({ url, title, end }) => ({
       url, title: redactSecrets(title, apiKeys).slice(0, 300), end,
@@ -202,30 +205,86 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
   };
 }
 
+export const COVERAGE_FOLLOW_UP = /^(?:(?:是不是|是否|还有|怎么会).{0,15}(?:少|漏|没列)|(?:还)?漏了(?:哪|什么)|还有吗|有遗漏吗)/u;
+
+export function buildDelegatedSearchQuery(messages: ChatMessage[], apiKeys: readonly string[]) {
+  const question = redactSecrets(messages.at(-1)?.content ?? '', apiKeys).trim();
+  if (!question || !question.replace(/\[已隐藏(?:密钥)?\]/gu, '').trim()) {
+    throw new Error('联网搜索需要文字问题。请补充要搜索的内容。');
+  }
+  if (question.length > 2000) throw new Error('联网搜索问题过长，请缩短至 2,000 字符以内。');
+
+  const history = messages.slice(0, -1);
+  const referenced = referencedTurns(history, question).map(([user]) => user);
+  const shortSubject = /^[\p{L}\p{N}· -]{1,12}呢[？?。！!]*$/u.test(question) &&
+    !/什么|多少|哪|怎么|几场|几时|今天|明天|昨天|最新/u.test(question);
+  const followUp = isFollowUp(question) || shortSubject || COVERAGE_FOLLOW_UP.test(question);
+  const related = followUp && !referenced.length ? history.filter(({ role }) => role === 'user') : referenced;
+  const recentUserQuestions = [...new Set(related.slice(-3).map(({ content }) =>
+    redactSecrets(content, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '')))].filter(Boolean);
+  return { question, ...(recentUserQuestions.length ? { recentUserQuestions } : {}) };
+}
+
 export function packDelegatedSearch(
   content: string, search: WebSearch, apiKeys: readonly string[], budget: number,
+  coverage?: { complete: boolean; expected?: number; listed: number },
 ) {
   const safe = redactWebSearchSources(search, apiKeys);
-  const citations = summarizeWebSources(safe.citations ?? []).slice(0, 5)
-    .map(({ url, title }, index) => ({ url, title: `[${index + 1}] ${title}`.slice(0, 300) }));
-  const text = redactSecrets(content, apiKeys).trim();
-  if (!text) throw new Error('搜索服务没有返回可用资料。');
-  const sources = citations.map(({ title, url }, index) => ({ number: index + 1, title: title.slice(0, 100), url }));
-  const pack = (report: string) => '\n\n以下为独立搜索服务返回的资料（JSON）\n' + JSON.stringify({ sources, report });
-  let excerpt = [...text].slice(0, 6000).join('');
-  while (countTokens(pack(excerpt)) > budget && excerpt.length > 1) {
-    excerpt = excerpt.slice(0, Math.floor(excerpt.length * 0.8)).replace(/[\uD800-\uDBFF]$/u, '');
+  const text = redactSecrets(content, apiKeys);
+  if (!text.trim() || !safe.citations?.length) throw new Error('搜索服务没有返回带网页来源的可用资料。');
+
+  const positioned = text === content;
+  const sourceKey = (url: string) => {
+    const parsed = sourceUrl(url);
+    return parsed ? sourceIdentity(parsed) : '';
+  };
+  let excerpt = text.slice(0, 8000).replace(/[\uD800-\uDBFF]$/u, '');
+  let sourceLimit = MAX_DELEGATED_SOURCES;
+  while (excerpt.trim()) {
+    const relevant = safe.citations.filter(({ end }) => !positioned || end === undefined || end <= excerpt.length);
+    const uniqueSources = summarizeWebSources(relevant);
+    const sources = uniqueSources.slice(0, sourceLimit).map(({ title, url }, index) =>
+      ({ number: index + 1, title: title.slice(0, 100), url }));
+    const numbers = new Map(sources.map(({ url, number }) => [sourceKey(url), number]));
+    const markers = new Map<number, Set<number>>();
+    if (positioned) {
+      for (const { url, end } of relevant) {
+        const number = numbers.get(sourceKey(url));
+        if (!number || !end || end < 1) continue;
+        const at = markers.get(end) ?? new Set<number>();
+        at.add(number);
+        markers.set(end, at);
+      }
+    }
+    let report = excerpt;
+    for (const [end, at] of [...markers].sort(([left], [right]) => right - left)) {
+      report = `${report.slice(0, end)} ${[...at].map((number) => `〔来源 ${number}〕`).join('')}${report.slice(end)}`;
+    }
+    const truncated = excerpt.length < text.length || sources.length < uniqueSources.length || !positioned;
+    const partial = coverage !== undefined && (!coverage.complete || truncated);
+    const evidence = '\n\n以下为独立搜索服务返回的资料（JSON）\n' + JSON.stringify({
+      sources, report, truncated, ...(coverage ? { coverage: { ...coverage, complete: !partial } } : {}),
+    });
+    if (sources.length && countTokens(evidence) <= budget) {
+      const citations = sources.map(({ number, url, title }) => ({ url, title: `[${number}] ${title}` }));
+      return { evidence, citations, channel: safe.channel, coverage: partial ? 'partial' as const : undefined };
+    }
+    if (sources.length > 1 && countTokens(JSON.stringify(sources)) > budget / 2) sourceLimit = sources.length - 1;
+    else {
+      const shortened = excerpt.slice(0, Math.floor(excerpt.length * 0.8));
+      const lineBreak = shortened.lastIndexOf('\n');
+      excerpt = (lineBreak >= shortened.length * 0.8 ? shortened.slice(0, lineBreak) : shortened).replace(/[\uD800-\uDBFF]$/u, '');
+    }
   }
-  const evidence = pack(excerpt);
-  if (!excerpt || countTokens(evidence) > budget) throw new Error('输入预算不足以附上搜索资料。');
-  return { evidence, citations, channel: safe.channel };
+  throw new Error('输入预算不足以附上带网页来源的搜索资料。');
 }
 
 export function isWebSearch(value: unknown, contentLength: number): value is WebSearch {
   if (!value || typeof value !== 'object') return false;
-  const { status, channel, citations, pageRead } = value as WebSearch;
+  const { status, channel, citations, pageRead, coverage } = value as WebSearch;
   return ['pending', 'searched', 'skipped', 'failed'].includes(status) &&
     (channel === undefined || (typeof channel === 'string' && Object.hasOwn(WEB_SEARCH_CHANNEL_NAMES, channel))) &&
+    (coverage === undefined || (status === 'searched' && coverage === 'partial')) &&
     (pageRead === undefined || (status === 'searched' && ['fresh', 'limited', 'unavailable'].includes(pageRead))) &&
     (citations === undefined || (
     Array.isArray(citations) && citations.length <= MAX_CITATIONS && citations.every((citation) =>

@@ -2,7 +2,36 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { countTokens } from 'gpt-tokenizer';
-import { assertWebSearchAvailable, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, packDelegatedSearch, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
+import { assertWebSearchAvailable, buildDelegatedSearchQuery, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, packDelegatedSearch, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
+import type { ChatMessage } from '../src/types';
+
+test('sends prior user questions only when delegated search needs follow-up context', () => {
+  const history: ChatMessage[] = [
+    { id: '1', role: 'user', content: 'NBA今日战绩 search-secret', status: 'complete' },
+    { id: '2', role: 'assistant', content: '共八场', status: 'complete' },
+  ];
+  for (const question of ['是不是少了', '开拓者呢？']) {
+    const query = buildDelegatedSearchQuery([...history, { id: '3', role: 'user', content: question, status: 'complete' }], ['search-secret']);
+    assert.deepEqual(query, { question, recentUserQuestions: ['NBA今日战绩 [已隐藏]'] });
+  }
+  const newQuestion = '上海明天天气怎么样呢？';
+  assert.deepEqual(buildDelegatedSearchQuery([...history, { id: '4', role: 'user', content: newQuestion, status: 'complete' }], []), { question: newQuestion });
+});
+
+test('keeps sources beyond five with their associated claims in delegated evidence', () => {
+  const lines = Array.from({ length: 13 }, (_, index) => `第 ${index + 1} 场赛果。`);
+  let end = 0;
+  const citations = lines.map((line, index) => {
+    const citation = { url: `https://example.org/game/${index + 1}`, title: `第 ${index + 1} 场`, end: end + line.length };
+    end = citation.end + 1;
+    return citation;
+  });
+  const content = lines.join('\n');
+  const packed = packDelegatedSearch(content, { status: 'searched', citations }, [], 2400);
+  assert.equal(packed.citations.length, 13);
+  assert.match(packed.evidence, /第 13 场赛果。 〔来源 13〕/u);
+  assert.throws(() => packDelegatedSearch(content, { status: 'searched', citations: [] }, [], 2400), /没有返回带网页来源/);
+});
 
 test('packs delegated search with safe, numbered citations and an input limit', () => {
   const result = packDelegatedSearch('来源详情 search-secret。' + '资料'.repeat(1600), {
