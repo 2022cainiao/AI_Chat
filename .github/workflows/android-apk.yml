@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       signed_release:
-        description: Also build a signed APK for release testing
+        description: Sign the APK and prepare a GitHub Release draft
         type: boolean
         default: false
 
@@ -84,6 +84,9 @@ jobs:
     environment: android-release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.sign.outputs.tag }}
+      apk-name: ${{ steps.sign.outputs.apk-name }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,6 +109,7 @@ jobs:
           "$sdkmanager" --sdk_root="$ANDROID_HOME" --install 'build-tools;37.0.0'
 
       - name: Verify version and sign with the release key
+        id: sign
         shell: bash
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
@@ -154,8 +158,10 @@ jobs:
           unzip -Z1 "$delivery/$release_apk" | grep -Fx assets/index.android.bundle
           cd "$delivery"
           sha256sum "$release_apk" | tee SHA256SUMS.txt
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "apk-name=$release_apk" >> "$GITHUB_OUTPUT"
 
-      - name: Upload signed APK for release testing
+      - name: Upload the signed APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: AI-Chat-android-release
@@ -163,3 +169,64 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+
+  release-draft:
+    name: Prepare GitHub Release draft
+    needs: release-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: android-release-draft
+      cancel-in-progress: false
+    steps:
+      - name: Download the signed APK from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AI-Chat-android-release
+          path: ${{ runner.temp }}/android-release
+
+      - name: Create an unpublished release with the verified APK
+        working-directory: ${{ runner.temp }}/android-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-apk.outputs.tag }}
+          APK_NAME: ${{ needs.release-apk.outputs.apk-name }}
+        run: |
+          sha256sum --check --strict SHA256SUMS.txt
+          version_code=${APK_NAME#AI-Chat-android-}
+          version_code=${version_code%.apk}
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add')
+          existing=$(jq -c --arg tag "$RELEASE_TAG" 'map(select(.tag_name == $tag)) | .[0] // empty' <<< "$releases")
+          if jq -e --argjson code "$version_code" 'any(.[]; .draft == false and .prerelease == false and
+            any(.assets[]; .state == "uploaded" and
+              (try (.name | capture("^AI-Chat-android-(?<code>[1-9][0-9]*)\\.apk$").code | tonumber >= $code) catch false)))' \
+            <<< "$releases" > /dev/null; then
+            echo 'The APK versionCode must be greater than every published Android versionCode.' >&2
+            exit 1
+          fi
+
+          if [[ -n "$existing" ]]; then
+            apk_digest="sha256:$(sha256sum "$APK_NAME" | cut -d ' ' -f 1)"
+            sums_digest="sha256:$(sha256sum SHA256SUMS.txt | cut -d ' ' -f 1)"
+            if ! jq -e --arg sha "$GITHUB_SHA" --arg apk "$APK_NAME" --arg apk_digest "$apk_digest" --arg sums_digest "$sums_digest" '
+              .draft and .target_commitish == $sha and (.assets | length == 2) and
+              any(.assets[]; .name == $apk and .state == "uploaded" and .digest == $apk_digest) and
+              any(.assets[]; .name == "SHA256SUMS.txt" and .state == "uploaded" and .digest == $sums_digest)' \
+              <<< "$existing" > /dev/null; then
+              echo "Release $RELEASE_TAG already exists with a different commit, different files, or an incomplete upload. Check it in GitHub Releases before retrying." >&2
+              exit 1
+            fi
+            draft_url=$(jq -r '.html_url' <<< "$existing")
+          else
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")
+            if jq -e --arg ref "refs/tags/$RELEASE_TAG" 'any(.[]; .ref == $ref)' <<< "$tags" > /dev/null; then
+              echo "Tag $RELEASE_TAG already exists. Check the tag before creating a release." >&2
+              exit 1
+            fi
+            draft_url=$(gh release create "$RELEASE_TAG" "$APK_NAME" SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --generate-notes --draft)
+          fi
+          printf '[Open the %s Release draft](%s) to review and publish it.\n' "$RELEASE_TAG" "$draft_url" >> "$GITHUB_STEP_SUMMARY"

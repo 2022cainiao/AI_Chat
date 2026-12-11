@@ -155,9 +155,9 @@ npx eas-cli build --platform android --profile preview
 在 Android 版的「API 配置」中点「检查更新」。有新版本时，页面显示版本号和更新说明。点「在浏览器下载 APK」，下载后打开文件，由 Android 确认安装。更新来源为本项目的 [GitHub Releases](https://github.com/2022cainiao/AI_Chat/releases)。
 
 1. 首次发布前，在 GitHub 仓库创建 `android-release` 环境，将部署分支限制为 `main`。由仓库维护者保管并备份正式签名密钥库。环境 Secrets 分别配置 `ANDROID_RELEASE_KEYSTORE_BASE64`、`ANDROID_RELEASE_STORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS` 和 `ANDROID_RELEASE_KEY_PASSWORD`。在该环境的配置变量 `ANDROID_RELEASE_CERT_SHA256` 填入正式签名证书的 SHA-256 指纹，使用无冒号的 64 位十六进制。后续版本沿用同一密钥和证书。
-2. 保持包名 `com.cainiao.aichat`。在 `app.json` 更新展示版本 `expo.version` 并递增 `expo.android.versionCode`。在 `main` 手动运行 `Android preview APK` 工作流，勾选 `signed_release`。下载 `AI-Chat-android-release` 产物，其中 `AI-Chat-android-<versionCode>.apk` 已校验发布证书、包名和版本，同包附有 `SHA256SUMS.txt`。[Android preview APK 工作流](https://github.com/2022cainiao/AI_Chat/actions/workflows/android-apk.yml)
+2. 保持包名 `com.cainiao.aichat`。更新 `app.json`、`package.json` 和 `package-lock.json` 的项目版本，并递增 `app.json` 的 `expo.android.versionCode`。推送到 `main` 后，手动运行 `Android preview APK` 工作流并勾选 `signed_release`。工作流校验发布证书、包名和版本，生成 `AI-Chat-android-release` 产物，并为本次构建提交创建 `v<expo.version>` 的 Release 草稿，附上 `AI-Chat-android-<versionCode>.apk` 和 `SHA256SUMS.txt`。[Android preview APK 工作流](https://github.com/2022cainiao/AI_Chat/actions/workflows/android-apk.yml)
 3. 使用同一正式证书签名的较低 `versionCode` 和候选 APK 完成 [Android 覆盖安装验收](docs/device-validation-backlog.md#android-更新验收)。此前安装的是 Debug 签名预览包且签名不同时，先备份聊天和图片，再卸载预览包、安装正式包、导入备份并重新填写 API Key。此后用同一正式签名覆盖升级。
-4. 验收通过后，从候选 APK 的构建提交创建 `v<expo.version>` 标签，例如 `v0.2.0`。在 GitHub 创建正式 Release，写入更新说明，上传签名 APK 和校验文件，保持 APK 文件名不变，并将最新正式版标记为 Latest。App 从 APK 文件名读取已校验的 `versionCode`，与设备上实际安装包的版本号比较。
+4. 验收通过后，从 Actions 运行摘要打开 Release 草稿，或在仓库的 Releases 列表里找到它。检查版本、更新说明和附件，保持「This is a pre-release」未勾选，勾选「Set as latest release」，然后点「Publish release」。App 的「检查更新」在正式发布后读取最新版本，并将 APK 文件名中的 `versionCode` 与设备已安装版本比较。[GitHub Releases](https://github.com/2022cainiao/AI_Chat/releases)
 
 ## 项目结构
 
