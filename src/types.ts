@@ -1,7 +1,7 @@
 import type { QuestionMode } from './lib/question-modes';
 
 export type ProviderId = 'openai' | 'deepseek';
-export type ModelSelection = { provider: ProviderId; model: string };
+export type ModelSelection = { provider: ProviderId; model: string; keyId?: string };
 
 export type ProviderSettings = {
   provider: ProviderId;
@@ -16,7 +16,15 @@ export type ProviderSettings = {
 };
 
 export type ExaSettings = { apiKey: string; enabled: boolean; monthlyLimit: number };
-export type ProviderKey = { id: string; label: string; apiKey: string; baseUrl: string; relayWebSearch: boolean };
+export type ProviderKey = {
+  id: string;
+  label: string;
+  apiKey: string;
+  baseUrl: string;
+  relayWebSearch: boolean;
+  exa: ExaSettings;
+  searchPreference?: boolean;
+};
 
 export type ProviderState = {
   version: 2;

@@ -1,12 +1,13 @@
 import { countTokens } from 'gpt-tokenizer';
-import type { ChatMessage, ContextSummary, ConversationMemory, MemoryFact, ProviderSettings } from '../types';
+import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings } from '../types';
 
 const IMAGE_TOKEN_ESTIMATE = 1800;
 const IMAGE_TEXT = '（较早消息中的图片未附在本次请求中。）';
-const MEMORY_HEADER = '以下记忆来自用户较早的原文。引号内是原文依据，摘要只用于索引，可能有损。回答事实时以引号内原文为准，不要从摘要扩展推断。记忆按时间从旧到新排列，冲突时优先较新的用户原文，当前消息中的明确更正优先。';
+const MEMORY_HEADER = '以下是找回的用户原文摘录，按会话顺序排列。标注为更正的原文只覆盖它明确更新的条件。结合会话中的用户原文判断时间和适用范围，以当前消息的明确更正为准。';
 export const USER_CORRECTION_GUIDANCE = '沿用当前问题指向的对话原文。对象、版本、日期或其他条件有冲突时，以该对象最近一次明确的用户更正为准。用户换了话题时只沿用仍适用的条件。';
 const MAX_RECENT_TURNS = 12;
 const MAX_RETRIEVED_TURNS = 2;
+const MAX_MEMORY_SOURCES = 8;
 const MAX_IDENTIFIER_SCAN = 8192;
 const MAX_IMAGES = 2;
 const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
@@ -201,22 +202,85 @@ function retrieveTurns(query: string, candidates: ChatMessage[][]) {
   return { turns: selected.sort((left, right) => left - right).map((index) => compatible[index]), exactTurn };
 }
 
-function validFacts(memory: ConversationMemory | undefined, messages: ChatMessage[]): MemoryFact[] {
-  if (!memory || !Array.isArray(memory.facts)) return [];
-  const byId = new Map(messages.map((message) => [message.id, message]));
-  return memory.facts.filter((fact) => {
-    if (!fact || typeof fact.text !== 'string' || fact.text.length > 400 || typeof fact.quote !== 'string' || !fact.quote || fact.quote.length > 600 || !Array.isArray(fact.sourceIds)) return false;
-    return fact.sourceIds.some((id) => {
-      const source = byId.get(id);
-      return source?.role === 'user' && source.content.includes(fact.quote);
-    });
-  });
+type MemoryExcerpt = { id: string; index: number; quote: string; correction?: boolean };
+type MemoryMatch = { excerpt: MemoryExcerpt; score: number };
+
+function memoryTerms(text: string): Set<string> {
+  return new Set(searchTerms(text.normalize('NFKC').replace(FOLLOW_UP_FILLERS, ' '))
+    .filter((term) => /\p{L}/u.test(term) && !TOPIC_FILLERS.has(term)));
 }
 
-function getMemoryText(facts: MemoryFact[]): string {
-  if (facts.length === 0) return '';
-  const lines = facts.slice(-40).map((fact) => `- [${fact.kind}] ${fact.text} (原文依据：${fact.quote})`);
+function hasMemoryOverlap(queryTerms: string[], overlap: string[]): boolean {
+  return overlap.length >= 2 || overlap.some((term) => /^[a-z][\w-]{2,}$/u.test(term)) ||
+    (queryTerms.length === 1 && (overlap[0]?.length ?? 0) >= 2);
+}
+
+function rankMemory(memory: ConversationMemory | undefined, messages: ChatMessage[], query: string): MemoryMatch[] {
+  if (!memory || !Array.isArray(memory.facts)) return [];
+  const queryTerms = [...memoryTerms(query)];
+  const matchers = identifierMatchers(query.normalize('NFKC'));
+  if (!queryTerms.length && !matchers.length) return [];
+  const queryNames = topicNames(query);
+  const byId = new Map(messages.map((source, index) => [source.id, { source, index }]));
+  const matches = memory.facts.flatMap((fact): MemoryMatch[] => {
+    if (!fact || typeof fact.text !== 'string' || fact.text.length > 400 || typeof fact.quote !== 'string' ||
+        !fact.quote || fact.quote.length > 600 || !Array.isArray(fact.sourceIds)) return [];
+    const origin = fact.sourceIds.reduce<{ source: ChatMessage; index: number } | undefined>((latest, id) => {
+      const candidate = byId.get(id);
+      return candidate?.source.role === 'user' && candidate.source.content.includes(fact.quote) &&
+        (!latest || candidate.index > latest.index) ? candidate : latest;
+    }, undefined);
+    if (!origin) return [];
+    const quote = fact.quote.normalize('NFKC');
+    const indexedText = `${quote}\n${fact.text}`;
+    if (hasConflictingTopicName(queryNames, topicNames(indexedText))) return [];
+    const factTerms = memoryTerms(indexedText);
+    const quoteTerms = memoryTerms(quote);
+    const overlap = queryTerms.filter((term) => factTerms.has(term));
+    const exact = matchers.filter((matcher) => matcher.test(indexedText.toLowerCase())).length;
+    if (!exact && !hasMemoryOverlap(queryTerms, overlap)) return [];
+    const score = exact * 4 + overlap.reduce((sum, term) => sum + (quoteTerms.has(term) ? 2 : 1), 0);
+    return [{ excerpt: { id: origin.source.id, index: origin.index, quote: fact.quote }, score }];
+  });
+  return matches.sort((a, b) => b.score - a.score || b.excerpt.index - a.excerpt.index);
+}
+
+function getMemoryText(excerpts: MemoryExcerpt[]): string {
+  if (excerpts.length === 0) return '';
+  const lines = [...excerpts].sort((a, b) => a.index - b.index)
+    .map(({ quote, correction }) => `- ${correction ? '更正 ' : ''}${JSON.stringify(quote)}`);
   return `${MEMORY_HEADER}\n${lines.join('\n')}`;
+}
+
+// A correction often repeats the subject but changes the verb, value and scope.
+// Match the subject of the changed clause to the verified excerpt.
+function correctionSubject(text: string): string {
+  return text.normalize('NFKC').toLowerCase()
+    .replace(/^(?:更正|纠正|actually|correction)[：:\s,，]*/u, '')
+    .split(/改成|改用|改为|调整为|更新为|应为|应该是|[,，。；;\n]/u, 1)[0].trim();
+}
+
+function relatedMemoryCorrections(excerpt: MemoryExcerpt, history: ChatMessage[], corrections: MemoryExcerpt[]): MemoryExcerpt[] {
+  const normalizedQuote = excerpt.quote.normalize('NFKC').toLowerCase();
+  const names = topicNames(normalizedQuote);
+  const clauses = normalizedQuote.split(/[,，。；;\n：:]/u).map((clause) => clause.trimStart());
+  let previousUser = history[excerpt.index];
+  let cursor = excerpt.index + 1;
+  return corrections.filter((correction) => {
+    if (correction.index <= excerpt.index) return false;
+    const bare = bareVersionCorrection(correction.quote);
+    if (bare) {
+      while (cursor < correction.index) {
+        const message = history[cursor++];
+        if (message.role === 'user' && !bareVersionCorrection(message.content)) previousUser = message;
+      }
+      return previousUser.id === excerpt.id || (names.size > 0 && sharesTopicName(names, topicNames(previousUser.content)));
+    }
+    const subject = correctionSubject(correction.quote);
+    if (hasConflictingTopicName(names, topicNames(subject))) return false;
+    return subject.length >= 3 && clauses.some((clause) => clause.startsWith(subject) &&
+      !(/[a-z0-9_]$/u.test(subject) && /^[a-z0-9_]/u.test(clause.slice(subject.length))));
+  });
 }
 
 const IMAGE_NOUN = '(?:图片|截图|照片|图(?!表|纸|书))';
@@ -319,7 +383,6 @@ export function prepareContext(
 ): PreparedContext {
   const budget = usableInputBudget(settings.inputBudgetTokens);
   const additionalTokens = additionalInput ? textTokens(additionalInput) : 0;
-  const facts = settings.autoMemory ? validFacts(memory, source).slice(-40) : [];
   const current = source.at(-1);
   const older = source.slice(0, -1);
   const recentUsers = older.filter((message) => message.role === 'user').slice(-MAX_RECENT_TURNS);
@@ -336,13 +399,15 @@ export function prepareContext(
     : '';
   const referenced = referencedTurns(older, query);
   const protectedIds = new Set(referenced.flatMap((turn) => turn.map(({ id }) => id)));
+  const memoryMatches = settings.autoMemory ? rankMemory(memory, older, query) : [];
   const { turns: retrievedTurns, exactTurn } = retrieveTurns(query, turns(archived));
   const ranked = retrievedTurns.flat();
   const retrievedIds = new Set(ranked.map((message) => message.id));
   const recentIds = new Set(recent.map((message) => message.id));
   const latestUserIds = new Set(recentUsers.slice(-2).map(({ id }) => id));
   const exactTurnId = exactTurn?.[0].id;
-  const recentWithRetrieved = older.filter(({ id }) => retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id) || requiredTurnIds.has(id));
+  const recentWithRetrieved = older.filter(({ id }) =>
+    retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id) || requiredTurnIds.has(id));
   const imageCount = (messages: ChatMessage[]) => messages.filter((message) => message.image).length;
   const trimImages = (messages: ChatMessage[], maxImages: number) => {
     const withImages = messages.filter(({ image }) => image).reverse();
@@ -358,17 +423,13 @@ export function prepareContext(
   const historyImageLimit = current?.image ? MAX_IMAGES - 1 : MAX_IMAGES;
   let retainedHistory = recentWithRetrieved;
   let selected = trimImages(retainedHistory, historyImageLimit);
-  let memoryText = getMemoryText(facts);
+  let memoryText = '';
   const all = () => [...selected, ...(current ? [current] : [])];
   const systemContext = () => [memoryText, imageContext].filter(Boolean).join('\n\n');
   const cost = () => estimateAll(all(), systemContext()) + additionalTokens;
 
   if (current && estimateMessageTokens(current) + 12 > budget) {
     throw new Error(`当前消息约需 ${estimateMessageTokens(current)} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
-  }
-  while (cost() > budget && facts.length > 0) {
-    facts.shift();
-    memoryText = getMemoryText(facts);
   }
   while (cost() > budget && selected.length > 0) {
     const selectedTurns = turns(retainedHistory);
@@ -395,6 +456,61 @@ export function prepareContext(
     ? '当前消息和网页资料超出输入预算。请缩短消息、提高输入预算或关闭联网搜索。'
     : '当前消息超出输入预算，请缩短消息或降低图片尺寸后重试。');
 
+  const memoryBudget = Math.min(600, Math.floor(budget * 0.15));
+  const corrections = memoryMatches.length ? older.flatMap(({ id, role, content }, index): MemoryExcerpt[] =>
+    role === 'user' && (CORRECTION.test(content) || /改为|调整为|更新为/u.test(content))
+      ? [{ id, index, quote: content, correction: true }] : []) : [];
+  const memoryGroups: MemoryExcerpt[][] = [];
+  const queryTerms = memoryMatches.length ? [...memoryTerms(query)] : [];
+  const optionalTurns = memoryMatches.length ? turns(retainedHistory).filter((turn) => {
+    const [user] = turn;
+    if (latestUserIds.has(user.id) ||
+        turn.some(({ id }) => requiredTurnIds.has(id) || protectedIds.has(id) || retrievedIds.has(id))) return false;
+    const terms = memoryTerms(user.content);
+    return !hasMemoryOverlap(queryTerms, queryTerms.filter((term) => terms.has(term)));
+  }) : [];
+
+  // Recompute the excerpts against each proposed history so a group never loses
+  // its correction, even when the correction's original turn is evicted.
+  function missingExcerpts(groups: MemoryExcerpt[][], history: ChatMessage[]): MemoryExcerpt[] {
+    const present = new Set(history.map(({ id }) => id));
+    const missing = new Map<string, MemoryExcerpt>();
+    for (const excerpt of groups.flat()) {
+      if (present.has(excerpt.id)) continue;
+      const existing = missing.get(excerpt.quote);
+      if (!existing || (excerpt.correction && !existing.correction) ||
+          (Boolean(excerpt.correction) === Boolean(existing.correction) && excerpt.index > existing.index)) {
+        missing.set(excerpt.quote, excerpt);
+      }
+    }
+    return [...missing.values()];
+  }
+  let memoryFacts = 0;
+  for (const { excerpt } of memoryMatches.slice(0, MAX_MEMORY_SOURCES)) {
+    const group = [excerpt, ...relatedMemoryCorrections(excerpt, older, corrections)];
+    const groups = [...memoryGroups, group];
+    const removed = new Set<string>();
+    for (let index = 0; ; index++) {
+      const candidate = removed.size ? retainedHistory.filter(({ id }) => !removed.has(id)) : retainedHistory;
+      const missing = missingExcerpts(groups, candidate);
+      const nextMemory = getMemoryText(missing);
+      if (textTokens(nextMemory) > memoryBudget) break;
+      const candidateMessages = trimImages(candidate, historyImageLimit);
+      const nextSystem = [nextMemory, imageContext].filter(Boolean).join('\n\n');
+      if (estimateAll(current ? [...candidateMessages, current] : candidateMessages, nextSystem) + additionalTokens <= budget) {
+        retainedHistory = candidate;
+        selected = candidateMessages;
+        memoryGroups.push(group);
+        memoryText = nextMemory;
+        memoryFacts = missing.length;
+        break;
+      }
+      const turn = optionalTurns[index];
+      if (!turn) break;
+      for (const { id } of turn) removed.add(id);
+    }
+  }
+
   const outgoing = all();
   const sentIds = new Set(outgoing.map((message) => message.id));
   const outgoingImageIds = new Set(outgoing.filter((message) => message.image).map((message) => message.id));
@@ -408,7 +524,7 @@ export function prepareContext(
       sentImages: imageCount(outgoing),
       omittedImages: source.filter((message) => message.image && !outgoingImageIds.has(message.id)).length,
       estimatedTokens: cost(),
-      memoryFacts: facts.length,
+      memoryFacts,
       retrievedMessages: ranked.filter((message) => sentIds.has(message.id)).length,
     },
   };

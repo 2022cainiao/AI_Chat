@@ -61,8 +61,10 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const pending = task !== null || busy;
   const exa = providers.exa[selectedProvider];
   const credentials = providers.credentials[selectedProvider];
-  const [exaDrafts, setExaDrafts] = useState<Partial<Record<ProviderId, ExaDraft>>>({});
-  const exaDraft = exaDrafts[selectedProvider];
+  const activeKey = credentials.keys.find(({ id }) => id === credentials.activeId);
+  const exaDraftId = JSON.stringify([selectedProvider, credentials.activeId]);
+  const [exaDrafts, setExaDrafts] = useState<Record<string, ExaDraft>>({});
+  const exaDraft = exaDrafts[exaDraftId];
   const exaKeyAction = exaDraft?.action;
   const exaEnabled = exaKeyAction !== 'delete' && (exaDraft?.enabled ?? exa.enabled);
   const exaLimit = exaDraft?.limit ?? String(exa.monthlyLimit);
@@ -70,7 +72,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const canSave = !pending && !confirmingDelete && !editingKey;
   const keyConfig = editingKey?.action === 'replace'
     ? { ...draft, baseUrl: editingKey.entry.baseUrl, relayWebSearch: editingKey.entry.relayWebSearch }
-    : draft;
+    : editingKey?.action === 'add' ? { ...draft, relayWebSearch: false } : draft;
   const filteredModels = modelIds.filter((id) => id.toLowerCase().includes(search.trim().toLowerCase()));
 
   function cancelRequest() {
@@ -80,7 +82,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   }
 
   function updateExa(change: ExaDraft) {
-    setExaDrafts((previous) => ({ ...previous, [selectedProvider]: { ...previous[selectedProvider], ...change } }));
+    setExaDrafts((previous) => ({ ...previous, [exaDraftId]: { ...previous[exaDraftId], ...change } }));
     setFeedback('');
   }
 
@@ -224,7 +226,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               renaming
                 ? () => onRenameKey(selectedProvider, edit.entry.id, keyLabel)
                 : () => onStoreKey(keyConfig, keyLabel, replacement, adding ? undefined : edit.entry.id),
-              renaming ? 'Key 别名已保存。' : adding && credentials.keys.length ? 'API Key 已保存，点选后使用。' : 'API Key 已保存。',
+              renaming ? 'Key 别名已保存。' : 'API Key 已保存。',
             )}>
             <Text style={styles.secondaryText}>{task === 'key' ? '正在保存…' : renaming ? '保存别名' : '保存 Key'}</Text>
           </Pressable>
@@ -264,7 +266,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   async function getModels() {
     if (activeRequest.current || writing.current || pending) return;
     if (editingKey) {
-      setModelError('请先保存这条 Key，并选为「使用中」，然后获取模型列表。');
+      setModelError('请先保存这条 Key，并选为默认项，然后获取模型列表。');
       return;
     }
     setTask('models');
@@ -392,7 +394,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <View style={styles.intro}>
               <Text style={styles.introTitle}>连接你自己的模型</Text>
-              <Text style={styles.description}>在这里管理各服务商的 Key、默认模型和联网配置。切换当前会话的服务商或模型，请点聊天顶部的模型名称。</Text>
+              <Text style={styles.description}>在这里管理各服务商的 Key、默认模型和联网配置。切换当前会话的模型或 Key 可点聊天顶部。</Text>
             </View>
 
             {visible ? <AppUpdateSettings /> : null}
@@ -428,29 +430,33 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             ) : null}
 
             <Text style={styles.label}>API Key</Text>
-            <Text style={styles.hint}>每条 Key 绑定自己的 API 地址。切换后，使用该供应商的对话会用这条 Key。</Text>
+            <Text style={styles.hint}>每条 Key 有独立的 API 地址和联网设置。点选下面的 Key 可设为供应商默认项并管理其配置。</Text>
             {credentials.keys.map((entry) => {
               const active = credentials.activeId === entry.id;
               const deleting = confirmingDelete === entry.id;
               return (
                 <View key={entry.id} style={styles.keyEntry}>
                   <Pressable style={[styles.savedKey, active && styles.selectedModel]} disabled={pending || Boolean(editingKey) || Boolean(confirmingDelete)}
-                    accessibilityRole="radio" accessibilityState={{ checked: active }} accessibilityLabel={`使用 ${entry.label}，${entry.baseUrl}`}
+                    accessibilityRole="radio" accessibilityState={{ checked: active }} accessibilityLabel={`设为默认 Key，${entry.label}，${entry.baseUrl}`}
                     onPress={() => {
                       if (active) return;
                       void changeKey(async () => {
                         await onActivateKey(selectedProvider, entry.id);
+                        setModelIds([]);
+                        setModelDetails({});
+                        setModelError('');
+                        setSearch('');
                         setDrafts((current) => ({ ...current, [selectedProvider]: {
                           ...current[selectedProvider], baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch,
                         } }));
-                      }, '已切换 API Key。');
+                      }, '已设为默认 Key。');
                     }}>
                     <Ionicons name={active ? 'radio-button-on' : 'radio-button-off'} size={18} color={colors.primary} />
                     <View style={styles.keyDetails}>
                       <Text style={styles.providerName}>{entry.label}</Text>
                       <Text style={styles.providerStatus}>{entry.baseUrl}</Text>
                     </View>
-                    <Text style={styles.providerStatus}>{active ? '使用中' : '••••••••'}</Text>
+                    <Text style={styles.providerStatus}>{active ? '默认' : '••••••••'}</Text>
                   </Pressable>
                   {deleting ? <Text style={styles.hint}>{active ? '删除后，请手动选择另一条 Key。' : '确认删除这条 Key。'}</Text> : null}
                   <View style={styles.modelActions}>
@@ -539,7 +545,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             <View style={styles.exaSection}>
               <View style={styles.capabilityHeader}>
                 <View style={styles.capabilityText}>
-                  <Text style={styles.providerName}>{PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
+                  <Text style={styles.providerName}>{activeKey?.label ?? PROVIDER_NAMES[selectedProvider]} · 独立网页搜索（Exa）</Text>
                   <Text style={styles.hint}>Exa 设置随本页的「保存配置」一起生效。每条消息最多搜索 {MAX_EXA_SEARCHES} 次、读取两个原页。Exa 请求计入本机月度上限，原页按页计费，改写和核对使用模型额度。</Text>
                 </View>
                 <Switch
@@ -597,8 +603,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 keyboardType="number-pad" editable={!pending}
               />
               <Text accessibilityLiveRegion="polite" style={styles.hint}>
-                {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月合计 ${exaUsed} 次，${PROVIDER_NAMES[selectedProvider]} 的上限为 ${exa.monthlyLimit} 次。`}
-                {' '}两套配置都使用本机总用量计数，按 UTC 月份统计。
+                {exaUsed === null ? '暂时无法读取本机 Exa 用量。' : `本机本月合计 ${exaUsed} 次，此配置的上限为 ${exa.monthlyLimit} 次。`}
+                {' '}所有 Key 共用本机总用量计数，按 UTC 月份统计。
               </Text>
             </View>
 

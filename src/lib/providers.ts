@@ -12,8 +12,9 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
 
 export function isModelSelection(value: unknown): value is ModelSelection {
   if (!value || typeof value !== 'object') return false;
-  const { provider, model } = value as Partial<ModelSelection>;
-  return (provider === 'openai' || provider === 'deepseek') && typeof model === 'string' && Boolean(model.trim());
+  const { provider, model, keyId } = value as Partial<ModelSelection>;
+  return (provider === 'openai' || provider === 'deepseek') && typeof model === 'string' && Boolean(model.trim()) &&
+    (keyId === undefined || (typeof keyId === 'string' && /^[\w-]{1,128}$/.test(keyId)));
 }
 
 export function getConversationModel(conversation: Conversation): ModelSelection | undefined {
@@ -30,11 +31,12 @@ export function getConversationModel(conversation: Conversation): ModelSelection
 export type ProviderConfig = Omit<ProviderSettings, 'apiKey'>;
 export type ExaConfig = Omit<ExaSettings, 'apiKey'> & { hasKey: boolean };
 export type ExaConfigChange = { enabled: boolean; monthlyLimit: number; replacement: string; removeKey: boolean };
+type ProviderKeyView = Pick<ProviderKey, 'id' | 'label' | 'baseUrl' | 'relayWebSearch'>;
 export type ProviderConfigView = {
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderConfig>;
   hasKey: Record<ProviderId, boolean>;
-  credentials: Record<ProviderId, { keys: Omit<ProviderKey, 'apiKey'>[]; activeId: string | null }>;
+  credentials: Record<ProviderId, { keys: ProviderKeyView[]; activeId: string | null }>;
   exa: Record<ProviderId, ExaConfig>;
 };
 
@@ -49,8 +51,20 @@ export function getProviderConfigView(state: ProviderState): ProviderConfigView 
       const { keys, activeId } = state.credentials[provider];
       return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch }) => ({ id, label, baseUrl, relayWebSearch })) }];
     })) as ProviderConfigView['credentials'],
-    exa: { openai: exaConfig(state.exaByProvider.openai), deepseek: exaConfig(state.exaByProvider.deepseek) },
+    exa: {
+      openai: exaConfig(providerExaSettings(state, 'openai')),
+      deepseek: exaConfig(providerExaSettings(state, 'deepseek')),
+    },
   };
+}
+
+export function providerExaSettings(state: ProviderState, provider: ProviderId): ExaSettings {
+  return resolveProviderKey(state, provider)?.exa ?? state.exaByProvider[provider];
+}
+
+export function resolveProviderKey(state: ProviderState, provider: ProviderId, keyId?: string): ProviderKey | undefined {
+  const { keys, activeId } = state.credentials[provider];
+  return keys.find(({ id }) => id === (keyId ?? activeId));
 }
 
 function exaConfig({ apiKey, ...settings }: ExaSettings): ExaConfig {
@@ -82,9 +96,9 @@ export function selectProviderKey(state: ProviderState, provider: ProviderId, id
   };
 }
 
-function storedApiKeys(state: ProviderState): string[] {
+export function storedApiKeys(state: ProviderState): string[] {
   return [
-    ...Object.values(state.credentials).flatMap(({ keys }) => keys.map((key) => key.apiKey)),
+    ...Object.values(state.credentials).flatMap(({ keys }) => keys.flatMap((key) => [key.apiKey, key.exa.apiKey])),
     ...Object.values(state.exaByProvider).map((exa) => exa.apiKey),
   ];
 }
@@ -127,10 +141,14 @@ export function saveProviderKey(state: ProviderState, config: ProviderConfig, en
   }
   let number = keys.length + 1;
   while (keys.some((key) => key.label === `Key ${number}`)) number++;
-  const key = { id: entry.id, label: label || existing?.label || `Key ${number}`, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch };
+  const key: ProviderKey = {
+    ...existing, id: entry.id, label: label || existing?.label || `Key ${number}`, apiKey, baseUrl,
+    relayWebSearch: provider === 'openai' && relayWebSearch,
+    exa: existing?.exa ?? (keys.length ? restoreExaSettings() : state.exaByProvider[provider]),
+  };
   const next = { ...state, credentials: { ...state.credentials, [provider]: {
     activeId, keys: replace ? keys.map((item) => item.id === key.id ? key : item) : [...keys, key],
-  } } };
+  } }, exaByProvider: { ...state.exaByProvider, [provider]: restoreExaSettings() } };
   return !keys.length || activeId === key.id ? selectProviderKey(next, provider, key.id) : next;
 }
 
@@ -177,7 +195,7 @@ function restoreExaSettings(value?: Partial<ExaSettings>): ExaSettings {
   };
 }
 
-export function restoreProviderState(value: unknown): ProviderState {
+export function restoreProviderState(value: unknown, legacyPreferences: Partial<Record<ProviderId, boolean>> = {}): ProviderState {
   const state = createProviderState();
   if (!value || typeof value !== 'object') {
     return state;
@@ -198,15 +216,22 @@ export function restoreProviderState(value: unknown): ProviderState {
       state.exaByProvider[provider] = restoreExaSettings(saved.exaByProvider === undefined ? saved.exa : saved.exaByProvider?.[provider]);
       const credentials = saved.credentials?.[provider];
       if (!credentials) {
-        importLegacyProviderKey(state, provider);
+        importLegacyProviderKey(state, provider, legacyPreferences[provider]);
         continue;
       }
       const keys = Array.isArray(credentials.keys) ? credentials.keys.filter((key) =>
         key && typeof key.id === 'string' && typeof key.label === 'string' &&
         typeof key.apiKey === 'string' && Boolean(key.apiKey) && typeof key.baseUrl === 'string')
-        .map(({ id, label, apiKey, baseUrl, relayWebSearch }) => ({
-          id, label, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch === true,
-        })) : [];
+        .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference }) => {
+          const preference = typeof searchPreference === 'boolean' ? searchPreference
+            : exa === undefined ? legacyPreferences[provider] : undefined;
+          return {
+            id, label, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch === true,
+            exa: restoreExaSettings(exa ?? state.exaByProvider[provider]),
+            ...(preference === undefined ? {} : { searchPreference: preference }),
+          };
+        }) : [];
+      if (keys.length) state.exaByProvider[provider] = restoreExaSettings();
       const activeId = keys.some((key) => key.id === credentials.activeId) ? credentials.activeId : null;
       state.credentials[provider] = { keys, activeId };
       state.profiles[provider] = selectProviderKey(state, provider, activeId).profiles[provider];
@@ -233,14 +258,18 @@ export function restoreProviderState(value: unknown): ProviderState {
     supportsImages: supportsImages ?? defaults.supportsImages, inputBudgetTokens: inputBudgetTokens ?? defaults.inputBudgetTokens,
     outputBudgetTokens: outputBudgetTokens ?? defaults.outputBudgetTokens, autoMemory: autoMemory ?? defaults.autoMemory,
   };
-  importLegacyProviderKey(state, provider);
+  importLegacyProviderKey(state, provider, legacyPreferences[provider]);
   return state;
 }
 
-export function importLegacyProviderKey(state: ProviderState, provider: ProviderId): void {
+export function importLegacyProviderKey(state: ProviderState, provider: ProviderId, searchPreference?: boolean): void {
   const { apiKey, baseUrl, relayWebSearch } = state.profiles[provider];
   if (typeof apiKey === 'string' && apiKey.trim()) {
-    state.credentials[provider] = { activeId: 'legacy', keys: [{ id: 'legacy', label: '原有 Key', apiKey, baseUrl, relayWebSearch }] };
+    state.credentials[provider] = { activeId: 'legacy', keys: [{
+      id: 'legacy', label: '原有 Key', apiKey, baseUrl, relayWebSearch, exa: state.exaByProvider[provider],
+      ...(searchPreference === undefined ? {} : { searchPreference }),
+    }] };
+    state.exaByProvider[provider] = restoreExaSettings();
   }
 }
 

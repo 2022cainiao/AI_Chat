@@ -27,8 +27,8 @@ export default function App() {
   const exaUsed = chat.exaUsage ? exaUsageCount(chat.exaUsage) : null;
   const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
   const chatProfile = providerConfigs.profiles[chat.settings.provider];
-  const chatModel = chat.settings.model;
-  const chatConfig = useMemo(() => ({ ...chatProfile, model: chatModel }), [chatProfile, chatModel]);
+  const { model: chatModel, baseUrl, relayWebSearch } = chat.settings;
+  const chatConfig = useMemo(() => ({ ...chatProfile, model: chatModel, baseUrl, relayWebSearch }), [chatProfile, chatModel, baseUrl, relayWebSearch]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reopenChat, setReopenChat] = useState(0);
@@ -48,9 +48,11 @@ export default function App() {
           conversation={chat.conversation}
           configured={chat.configured}
           model={chat.settings.model}
+          keyLabel={chat.keyLabel}
+          selectedKeyMissing={chat.selectedKeyMissing}
           provider={chat.settings.provider}
           settings={chatConfig}
-          exa={chat.exaEnabled ? { used: exaUsed, limit: providerConfigs.exa[chat.settings.provider].monthlyLimit } : undefined}
+          exa={chat.exaEnabled ? { used: exaUsed, limit: chat.exa.monthlyLimit } : undefined}
           exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
           reopenChat={reopenChat}
           searchPreference={chat.searchPreference}
@@ -86,7 +88,7 @@ export default function App() {
         <ProviderPicker
           visible={modelsOpen}
           providers={providerConfigs}
-          activeModel={{ provider: chat.settings.provider, model: chat.settings.model }}
+          activeModel={{ provider: chat.settings.provider, model: chat.settings.model, keyId: chat.keyId }}
           busy={chat.busy}
           onActivate={chat.activateModel}
           onClose={() => setModelsOpen(false)}

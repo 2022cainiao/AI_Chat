@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
@@ -29,10 +29,15 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
     }
   }, [visible]);
 
-  const models = PROVIDERS.flatMap((provider) => {
-    const defaultModel = { provider, model: providers.profiles[provider].model };
-    return provider === activeModel.provider && activeModel.model && activeModel.model !== defaultModel.model
-      ? [activeModel, defaultModel] : [defaultModel];
+  const models = PROVIDERS.flatMap<ModelSelection & { label: string; baseUrl: string }>((provider) => {
+    const model = providers.profiles[provider].model;
+    const { keys } = providers.credentials[provider];
+    const choices = keys.flatMap(({ id: keyId, label, baseUrl }) => {
+      const choice = { provider, model, keyId, label, baseUrl };
+      return provider === activeModel.provider && activeModel.model && activeModel.model !== model
+        ? [{ ...choice, model: activeModel.model }, choice] : [choice];
+    });
+    return choices.length ? choices : [{ provider, model, keyId: undefined, label: '', baseUrl: '' }];
   });
 
   async function activate(selection: ModelSelection) {
@@ -54,32 +59,35 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
         <Pressable accessibilityLabel="关闭模型切换" style={StyleSheet.absoluteFill} onPress={onClose} disabled={saving} />
         <SafeAreaView edges={['bottom']} style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>切换模型</Text>
+            <Text style={styles.title}>切换模型和 Key</Text>
             <Pressable style={styles.close} accessibilityLabel="关闭模型选择" onPress={onClose} disabled={saving}>
               <Ionicons name="close" size={22} color={colors.text} />
             </Pressable>
           </View>
-          <Text style={styles.hint}>{busy ? '正在生成回复，请先停止生成再切换。' : '当前对话会记住所选模型。下一条消息会带上当前对话的历史。'}</Text>
-          {models.map(({ provider, model }) => {
-            const configured = providers.hasKey[provider] && Boolean(model);
-            const selected = activeModel.provider === provider && activeModel.model === model;
+          {busy ? <Text style={styles.hint}>正在生成回复，请先停止生成再切换。</Text> : null}
+          <ScrollView style={styles.choices}>
+          {models.map(({ provider, model, keyId, label, baseUrl }) => {
+            const configured = Boolean(keyId && model);
+            const selected = configured && activeModel.provider === provider && activeModel.model === model && activeModel.keyId === keyId;
             return (
               <Pressable
-                key={`${provider}:${model}`} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${model}`}
+                key={JSON.stringify([provider, model, keyId])} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${label} ${model}`}
                 accessibilityRole="radio" aria-checked={selected}
                 disabled={busy || saving || !configured}
                 style={[styles.row, selected && styles.selected, !configured && styles.unconfigured]}
-                onPress={() => activate({ provider, model })}
+                onPress={() => activate({ provider, model, keyId })}
               >
                 <ProviderIcon provider={provider} size={30} />
                 <View style={styles.info}>
-                  <Text style={styles.name}>{PROVIDER_NAMES[provider]}</Text>
-                  <Text style={styles.model} numberOfLines={2}>{model || '请先填写并保存配置'}</Text>
+                  <Text style={styles.name} numberOfLines={2}>{label || PROVIDER_NAMES[provider]}</Text>
+                  <Text style={styles.model} numberOfLines={2}>{configured ? `${PROVIDER_NAMES[provider]} · ${model}` : '请先填写并保存配置'}</Text>
+                  {baseUrl ? <Text style={styles.model} numberOfLines={1}>{baseUrl}</Text> : null}
                 </View>
                 {selected ? <Ionicons name="checkmark-circle" size={23} color={colors.primary} /> : null}
               </Pressable>
             );
           })}
+          </ScrollView>
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
           {saving ? <ActivityIndicator style={styles.loader} color={colors.primary} /> : null}
           <Pressable style={styles.settings} accessibilityLabel="管理服务商和模型" onPress={onSettings} disabled={saving}>
@@ -94,7 +102,8 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, backgroundColor: '#1B26225C', justifyContent: 'flex-end' },
-  sheet: { paddingHorizontal: 22, paddingTop: 16, backgroundColor: colors.background, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
+  sheet: { maxHeight: '85%', paddingHorizontal: 22, paddingTop: 16, backgroundColor: colors.background, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
+  choices: { flexGrow: 0, flexShrink: 1, marginTop: 8 },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   title: { fontFamily: fonts.semibold, color: colors.text, fontSize: 20 },
   close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },

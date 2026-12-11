@@ -26,6 +26,8 @@ type Props = {
   conversation?: Conversation;
   configured: boolean;
   model: string;
+  keyLabel?: string;
+  selectedKeyMissing: boolean;
   provider: ProviderId;
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   exa?: { used: number | null; limit: number };
@@ -325,9 +327,13 @@ export function ChatScreen(props: Props) {
           </Pressable>
           <View style={styles.headerTitle}>
             <Text style={styles.brand}>AI Chat</Text>
-            <Pressable style={styles.modelButton} onPress={props.onModels} accessibilityLabel="切换当前模型">
+            <Pressable style={styles.modelButton} onPress={props.onModels}
+              accessibilityLabel={`切换模型或 API Key${configured && props.keyLabel ? `，当前使用 ${props.keyLabel}` : ''}`}>
               <ProviderIcon provider={props.provider} size={14} />
-              <Text style={styles.model} numberOfLines={1}>{configured ? model : '配置模型'}</Text>
+              <View style={styles.modelDetails}>
+                <Text style={styles.model} numberOfLines={1}>{configured ? model : props.selectedKeyMissing ? '重新选择 API Key' : '配置模型'}</Text>
+                {configured && props.keyLabel ? <Text style={styles.model} numberOfLines={1}>{props.keyLabel}</Text> : null}
+              </View>
               <Ionicons name="chevron-down" size={12} color={colors.muted} />
             </Pressable>
           </View>
@@ -581,6 +587,7 @@ const styles = StyleSheet.create({
   headerTitle: { flex: 1, alignItems: 'center', paddingHorizontal: 16, gap: 5 },
   brand: { fontFamily: fonts.bold, fontSize: 18, color: colors.text },
   modelButton: { flexDirection: 'row', gap: 5, alignItems: 'center', maxWidth: '100%', minHeight: 22 },
+  modelDetails: { flexShrink: 1, alignItems: 'center' },
   model: { flexShrink: 1, fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
   errorBanner: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: colors.dangerSoft, padding: 12 },
   errorText: { flex: 1, fontFamily: fonts.regular, color: colors.danger, fontSize: 13 },

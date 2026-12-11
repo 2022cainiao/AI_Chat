@@ -27,7 +27,7 @@ function mergeMissingApiKeys(target: ProviderState, legacy: ProviderState): Prov
   for (const provider of ['openai', 'deepseek'] as const) {
     if (!target.profiles[provider].apiKey && legacy.profiles[provider].apiKey) {
       target.profiles[provider].apiKey = legacy.profiles[provider].apiKey;
-      importLegacyProviderKey(target, provider);
+      importLegacyProviderKey(target, provider, legacy.credentials[provider].keys[0]?.searchPreference);
     }
   }
   return target;
@@ -39,11 +39,12 @@ async function sanitizeLegacyAsyncSettings(state: ProviderState): Promise<void> 
 }
 
 export async function loadSettings(): Promise<ProviderState> {
+  const legacyPreferences = loadLegacyWebSearchPreferences().catch(() => ({}));
   if (await SecureStore.isAvailableAsync()) {
     const secureV2 = await SecureStore.getItemAsync(SECURE_PROVIDERS_KEY);
     const secureLegacy = secureV2 ? null : await SecureStore.getItemAsync(SECRET_KEY);
     if (secureV2 || secureLegacy) {
-      const state = restoreProviderState(JSON.parse(secureV2 ?? secureLegacy!));
+      const state = restoreProviderState(JSON.parse(secureV2 ?? secureLegacy!), await legacyPreferences);
       if (!secureV2) {
         await SecureStore.setItemAsync(SECURE_PROVIDERS_KEY, JSON.stringify(state), {
           keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
@@ -59,7 +60,7 @@ export async function loadSettings(): Promise<ProviderState> {
     const state = restoreProviderState(metadata ? JSON.parse(metadata) : null);
     state.exaByProvider = withoutApiKeys(state).exaByProvider;
     if (metadata || legacySettings) {
-      if (legacySettings) mergeMissingApiKeys(state, restoreProviderState(JSON.parse(legacySettings)));
+      if (legacySettings) mergeMissingApiKeys(state, restoreProviderState(JSON.parse(legacySettings), await legacyPreferences));
       await SecureStore.setItemAsync(SECURE_PROVIDERS_KEY, JSON.stringify(state), {
         keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
       });
@@ -90,19 +91,13 @@ export async function saveSettings(state: ProviderState): Promise<void> {
 
 const enqueueWrite = createHistoryWriteQueue();
 const enqueueExaUsage = createHistoryWriteQueue();
-const enqueueWebSearchPreference = createHistoryWriteQueue();
-
-export async function loadWebSearchPreferences(): Promise<Partial<Record<ProviderId, boolean>>> {
+async function loadLegacyWebSearchPreferences(): Promise<Partial<Record<ProviderId, boolean>>> {
   const legacy = await AsyncStorage.getItem(WEB_SEARCH_PREFERENCE_KEY);
   const entries = await Promise.all(PROVIDERS.map(async (provider) => {
     const value = await AsyncStorage.getItem(`${WEB_SEARCH_PREFERENCE_KEY}.${provider}`) ?? legacy;
     return [provider, value === 'true' ? true : value === 'false' ? false : undefined] as const;
   }));
   return Object.fromEntries(entries);
-}
-
-export function saveWebSearchPreference(provider: ProviderId, enabled: boolean) {
-  return enqueueWebSearchPreference(() => AsyncStorage.setItem(`${WEB_SEARCH_PREFERENCE_KEY}.${provider}`, String(enabled)));
 }
 
 export function loadExaUsage() {

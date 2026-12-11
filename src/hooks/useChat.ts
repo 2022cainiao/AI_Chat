@@ -6,13 +6,12 @@ import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
 import { fetchProviderModels, requestCompletion, requestSearchDecision, validateSettings } from '../services/openai';
 import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
-import { loadWebSearchPreferences, saveWebSearchPreference } from '../services/storage';
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
-import { assertImageCompatibility, createProviderState, getConversationModel, removeProviderKey, renameProviderKey, saveProviderKey, selectProviderKey, withProviderKey } from '../lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, saveProviderKey, selectProviderKey, storedApiKeys, withProviderKey } from '../lib/providers';
 import type { ExaConfigChange, ProviderConfig } from '../lib/providers';
 import { prepareContext } from '../lib/context';
 import type { PreparedContext } from '../lib/context';
@@ -28,7 +27,7 @@ import type { ExaProgress } from '../lib/exa-research';
 import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } from '../lib/exa-usage';
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
-import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderState, ReplyRetryMode, WebSearch } from '../types';
+import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderKey, ProviderState, ReplyRetryMode, WebSearch } from '../types';
 
 const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: [] };
 const STREAM_UPDATE_MS = 50;
@@ -42,6 +41,7 @@ type RetryEvidence = SearchEvidence & {
   profile: ProviderState['profiles'][ProviderId];
   exa: ProviderState['exaByProvider'][ProviderId];
   model: string;
+  key?: ProviderKey;
 };
 
 export function useChat() {
@@ -53,13 +53,17 @@ export function useChat() {
   const rememberedModel = conversation ? getConversationModel(conversation) : draftModel;
   const provider = rememberedModel?.provider ?? providers.activeProvider;
   const profile = providers.profiles[provider];
-  const settings = rememberedModel ? { ...profile, model: rememberedModel.model } : profile;
-  const exa = providers.exaByProvider[provider];
-  const exaEnabled = exa.enabled && Boolean(exa.apiKey);
+  const key = resolveProviderKey(providers, provider, rememberedModel?.keyId);
+  const keyId = rememberedModel?.keyId ?? key?.id;
+  const settings = {
+    ...profile, model: rememberedModel?.model ?? profile.model,
+    apiKey: key?.apiKey ?? '', baseUrl: key?.baseUrl ?? profile.baseUrl,
+    relayWebSearch: key?.relayWebSearch ?? false,
+  };
+  const exa = key?.exa ?? providers.exaByProvider[provider];
+  const exaEnabled = Boolean(key && exa.enabled && exa.apiKey);
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
-  const [searchPreferences, setSearchPreferences] = useState<Partial<Record<ProviderId, boolean>>>({});
-  const searchPreferenceRevisions = useRef({ openai: 0, deepseek: 0 });
-  const searchPreference = searchPreferences[provider];
+  const searchPreference = key?.searchPreference;
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
   const [ready, setReady] = useState(false);
   const [secureStorageReady, setSecureStorageReady] = useState<boolean | null>(null);
@@ -105,8 +109,8 @@ export function useChat() {
     let mounted = true;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     void loadExaUsage().then((usage) => { if (mounted) setExaUsage(usage); }).catch(() => undefined);
-    const startup = [loadSettings(), loadHistory(), secureStorageAvailable(), loadWebSearchPreferences()] as const;
-    Promise.allSettled(startup).then(async ([config, saved, secureStorage, search]) => {
+    const startup = [loadSettings(), loadHistory(), secureStorageAvailable()] as const;
+    Promise.allSettled(startup).then(async ([config, saved, secureStorage]) => {
       if (!mounted) {
         return;
       }
@@ -117,9 +121,6 @@ export function useChat() {
       }
       if (secureStorage.status === 'fulfilled') {
         setSecureStorageReady(secureStorage.value);
-      }
-      if (search.status === 'fulfilled') {
-        setSearchPreferences(search.value);
       }
       if (saved.status === 'fulfilled') {
         historyWritable.current = true;
@@ -142,8 +143,6 @@ export function useChat() {
         setError('聊天记录无法读取。为避免覆盖旧记录，已暂停发送和历史修改。请先重启应用或恢复本地数据。');
       } else if (config.status === 'rejected') {
         setError('已有 API 配置读取失败，请重启后重试。');
-      } else if (search.status === 'rejected') {
-        setError('联网偏好读取失败，当前按提问场景决定是否联网。');
       }
       if (!mounted) return;
       setReady(true);
@@ -227,7 +226,7 @@ export function useChat() {
 
   function reusableEvidence(current: Conversation | undefined) {
     if (retryEvidence && current?.id === retryEvidence.conversationId && current.messages.at(-1)?.id === retryEvidence.replyId &&
-        retryEvidence.profile === profile && retryEvidence.exa === exa && retryEvidence.model === settings.model &&
+        retryEvidence.profile === profile && retryEvidence.exa === exa && retryEvidence.model === settings.model && retryEvidence.key === key &&
         retryEvidence.expiresAt > Date.now()) return retryEvidence;
     return undefined;
   }
@@ -266,16 +265,17 @@ export function useChat() {
       const normalized = validateSettings(providerWithKey(config, ''), false);
       const { keys, activeId } = previous.credentials[normalized.provider];
       const { enabled, monthlyLimit, replacement, removeKey } = exaChange;
-      const apiKey = removeKey ? '' : replacement.trim() || previous.exaByProvider[normalized.provider].apiKey;
+      const apiKey = removeKey ? '' : replacement.trim() || providerExaSettings(previous, normalized.provider).apiKey;
       if (!isExaMonthlyLimit(monthlyLimit)) throw new Error(`请输入 1 至 ${EXA_MONTHLY_LIMIT} 之间的整数作为 Exa 月度上限。`);
       if (!apiKey && enabled && !removeKey) throw new Error('请先填写 Exa API Key，或关闭 Exa 联网开关。');
       if (apiKey.length > 256 || /\s/.test(apiKey)) throw new Error('Exa API Key 格式无效。');
+      const exaSettings = { apiKey, enabled: !removeKey && enabled, monthlyLimit };
       return {
         ...previous,
         profiles: { ...previous.profiles, [normalized.provider]: normalized },
         credentials: { ...previous.credentials, [normalized.provider]: { activeId, keys: keys.map((key) =>
-          key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch } : key) } },
-        exaByProvider: { ...previous.exaByProvider, [normalized.provider]: { apiKey, enabled: !removeKey && enabled, monthlyLimit } },
+          key.id === activeId ? { ...key, baseUrl: normalized.baseUrl, relayWebSearch: normalized.relayWebSearch, exa: exaSettings } : key) } },
+        exaByProvider: activeId ? previous.exaByProvider : { ...previous.exaByProvider, [normalized.provider]: exaSettings },
       };
     });
   }
@@ -297,8 +297,7 @@ export function useChat() {
   }
 
   function configuredKeys() {
-    return [...Object.values(providers.exaByProvider), ...Object.values(providers.credentials).flatMap(({ keys }) => keys)]
-      .map(({ apiKey }) => apiKey);
+    return storedApiKeys(latestProviders.current);
   }
 
   function testProviderConnection(config: ProviderConfig, replacement: string, signal: AbortSignal) {
@@ -320,7 +319,8 @@ export function useChat() {
       return;
     }
     if (!historyWritable.current) throw new Error('当前对话无法保存模型，请先恢复聊天记录。');
-    if (current.modelSelection?.provider === selection.provider && current.modelSelection.model === selection.model) return;
+    if (current.modelSelection?.provider === selection.provider && current.modelSelection.model === selection.model &&
+        current.modelSelection.keyId === selection.keyId) return;
 
     historyOperation.current = true;
     try {
@@ -340,8 +340,14 @@ export function useChat() {
     if (request.current || savingProvider.current || historyOperation.current) {
       throw new Error('请等待当前回复或保存完成后再切换。');
     }
-    const { provider, model } = validateSettings({ ...providers.profiles[selection.provider], model: selection.model });
-    await rememberModel({ provider, model });
+    const state = latestProviders.current;
+    const selectedKey = resolveProviderKey(state, selection.provider, selection.keyId);
+    if (!selectedKey) throw new Error('找不到这条 API Key，请重新选择。');
+    const { provider, model } = validateSettings({
+      ...state.profiles[selection.provider], model: selection.model,
+      apiKey: selectedKey.apiKey, baseUrl: selectedKey.baseUrl, relayWebSearch: selectedKey.relayWebSearch,
+    });
+    await rememberModel({ provider, model, keyId: selectedKey.id });
   }
 
   async function generateReply(
@@ -379,7 +385,7 @@ export function useChat() {
       ? {
         ...current,
         messages: [...messages, { ...(retainedReply ?? { ...reply, webSearch: searchResult }), status: 'streaming', error: undefined }],
-        modelSelection: { provider: settings.provider, model: settings.model },
+        modelSelection: { provider: settings.provider, model: settings.model, ...(rememberedModel?.keyId ? { keyId } : {}) },
       }
       : current);
     let content = '';
@@ -490,7 +496,7 @@ export function useChat() {
       const availableEvidence = evidence ?? (previousEvidence && previousEvidence.expiresAt > Date.now() ? previousEvidence : undefined);
       if (availableEvidence) {
         setRetryEvidence({ ...availableEvidence, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS,
-          conversationId, replyId: reply.id, profile, exa, model: settings.model });
+          conversationId, replyId: reply.id, profile, exa, model: settings.model, key });
       }
       const stopped = controller.signal.aborted;
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
@@ -742,18 +748,21 @@ export function useChat() {
   }
 
   function changeSearchPreference(enabled: boolean) {
-    const revision = ++searchPreferenceRevisions.current[provider];
-    setSearchPreferences((previous) => ({ ...previous, [provider]: enabled }));
-    void saveWebSearchPreference(provider, enabled).catch(() => {
-      if (revision === searchPreferenceRevisions.current[provider]) {
-        setError('联网偏好保存失败，当前选择在本次打开 App 期间生效。');
-      }
+    if (!key) return;
+    void persistProviders((state) => {
+      const credentials = state.credentials[provider];
+      return { ...state, credentials: { ...state.credentials, [provider]: {
+        ...credentials, keys: credentials.keys.map((entry) => entry.id === key.id ? { ...entry, searchPreference: enabled } : entry),
+      } } };
+    }).catch(() => {
+      setError('联网开关保存失败，请重试。');
     });
   }
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
-    exaEnabled, exaUsage, exaProgress,
+    exa, exaEnabled, exaUsage, exaProgress, keyId, keyLabel: key?.label,
+    selectedKeyMissing: Boolean(rememberedModel?.keyId && !key),
     searchPreference, changeSearchPreference,
     conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),

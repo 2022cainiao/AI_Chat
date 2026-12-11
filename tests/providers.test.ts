@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, removeProviderKey, renameProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
+import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
 import type { Conversation } from '../src/types';
 
@@ -135,6 +135,38 @@ test('keeps stored keys out of settings drafts and replaces only a supplied nonb
   const differentAddress = { ...view.profiles.openai, baseUrl: 'https://relay.example/v1' };
   assert.throws(() => withProviderKey(differentAddress, profile, ''), /API 地址已更改/);
   assert.equal(withProviderKey(differentAddress, profile, '  replacement  ').apiKey, 'replacement');
+});
+
+test('migrates per-provider networking settings to existing keys and restores independent settings after switching', () => {
+  const { profiles } = createProviderState();
+  const exa = { apiKey: 'saved-exa-secret', enabled: true, monthlyLimit: 800 };
+  const cloud = { id: 'cloud', label: '官方', apiKey: 'cloud-secret', baseUrl: profiles.openai.baseUrl, relayWebSearch: false };
+  const relay = { id: 'relay', label: '中转', apiKey: 'relay-secret', baseUrl: 'https://relay.example/v1', relayWebSearch: true };
+  const state = restoreProviderState({
+    version: 2, profiles, exaByProvider: { openai: exa },
+    credentials: { openai: { keys: [cloud, relay], activeId: cloud.id } },
+  }, { openai: true });
+  const [cloudKey, relayKey] = state.credentials.openai.keys;
+  assert.deepEqual(cloudKey.exa, exa);
+  assert.deepEqual(relayKey.exa, exa);
+  assert.notEqual(cloudKey.exa, relayKey.exa);
+  assert.equal(cloudKey.searchPreference, true);
+  assert.equal(relayKey.searchPreference, true);
+
+  relayKey.exa = { apiKey: '', enabled: false, monthlyLimit: 1200 };
+  relayKey.searchPreference = false;
+  const selected = selectProviderKey(state, 'openai', relay.id);
+  const restored = restoreProviderState(JSON.parse(JSON.stringify(selected)), { openai: true });
+  assert.deepEqual(restored, selected);
+  assert.equal(restored.profiles.openai.relayWebSearch, true);
+  assert.deepEqual(providerExaSettings(restored, 'openai'), relayKey.exa);
+  assert.equal(resolveProviderKey(restored, 'openai')?.searchPreference, false);
+  assert.equal(resolveProviderKey(restored, 'openai', cloud.id)?.searchPreference, true);
+  assert.deepEqual(providerExaSettings(selectProviderKey(restored, 'openai', cloud.id), 'openai'), exa);
+  const deleted = removeProviderKey(restored, 'openai', cloud.id);
+  assert.equal(resolveProviderKey(deleted, 'openai', cloud.id), undefined);
+  assert.doesNotMatch(JSON.stringify(getProviderConfigView(restored)), /-secret/);
+  assert.doesNotMatch(JSON.stringify(withoutApiKeys(restored)), /-secret/);
 });
 
 test('deleting a key preserves the endpoint, model, active provider and the other provider key', () => {

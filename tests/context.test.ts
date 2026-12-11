@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { prepareContext, referencedTurns } from '../src/lib/context';
 import { createProviderState } from '../src/lib/providers';
-import type { ChatMessage } from '../src/types';
+import type { ChatMessage, ConversationMemory } from '../src/types';
 
 function message(id: string, role: ChatMessage['role'], content: string): ChatMessage {
   return { id, role, content, status: 'complete' };
@@ -135,6 +135,87 @@ test('does not import a version correction across names that share only a word',
     assert.ok(!messages.includes(original));
     assert.ok(!messages.includes(correction));
   }
+});
+
+test('uses summaries to recall verbatim evidence outside the recent window', () => {
+  const original = message('decision', 'user', '大文件上传最多等 60 秒。');
+  const other = message('unrelated', 'user', '周末去杭州。');
+  const recent = Array.from({ length: 13 }, (_, index) => message(`recent-${index}`, 'user', '今天吃面。'));
+  const current = message('current', 'user', '传输超时时间是多久？');
+  const memory: ConversationMemory = {
+    summarizedThrough: other.id,
+    updatedAt: 1,
+    facts: [
+      { id: 'decision-fact', kind: 'decision', text: '传输超时时间', quote: original.content, sourceIds: [original.id] },
+      { id: 'false-fact', kind: 'decision', text: '传输超时时间', quote: '120 秒', sourceIds: [original.id] },
+      { id: 'other-fact', kind: 'fact', text: '旅行目的地', quote: other.content, sourceIds: [other.id] },
+    ],
+  };
+  const settings = { ...createProviderState().profiles.openai, autoMemory: true };
+  const context = prepareContext([original, other, ...recent, current], settings, memory);
+  assert.equal(context.summary.memoryFacts, 1);
+  assert.match(context.systemContext, /大文件上传最多等 60 秒/);
+  assert.doesNotMatch(context.systemContext, /传输超时时间|120 秒|杭州/);
+  assert.equal(prepareContext([original, current], settings, memory).summary.memoryFacts, 0);
+  assert.equal(prepareContext([original, other, ...recent, current], { ...settings, autoMemory: false }, memory).systemContext, '');
+});
+
+test('keeps the latest scoped correction when the question matches an old memory by its summary', () => {
+  const original = message('original', 'user', '上传接口最多等待 30 秒，其余接口也等 30 秒。');
+  const correction = message('correction', 'user', '更正：上传接口改成 60 秒。');
+  const unrelatedCorrection = message('other-correction', 'user', '更正：下载接口改成 90 秒。');
+  const recent = Array.from({ length: 13 }, (_, index) => message(`recent-${index}`, 'user', '今天吃面。'));
+  const current = message('current', 'user', '传输超时时间是多久？');
+  const memory: ConversationMemory = {
+    summarizedThrough: original.id,
+    updatedAt: 1,
+    facts: [
+      { id: 'original-fact', kind: 'decision', text: '传输超时时间', quote: original.content, sourceIds: [original.id] },
+    ],
+  };
+  const settings = { ...createProviderState().profiles.openai, autoMemory: true, inputBudgetTokens: 2000 };
+  const context = prepareContext([original, correction, unrelatedCorrection, ...recent, current], settings, memory);
+  assert.match(context.systemContext, /上传接口最多等待 30 秒/);
+  assert.match(context.systemContext, /更正：上传接口改成 60 秒/);
+  assert.doesNotMatch(context.systemContext, /下载接口|90 秒/);
+  assert.ok(context.systemContext.indexOf(original.content) < context.systemContext.indexOf(correction.content));
+  assert.ok(context.summary.estimatedTokens <= 1700);
+});
+
+test('makes room for relevant memory by dropping an unrelated turn and retaining the latest two', () => {
+  const original = message('decision', 'user', '大文件上传最多等 60 秒。');
+  const recent = Array.from({ length: 12 }, (_, index) => [
+    message(`recent-${index}`, 'user', '旅行路线'),
+    message(`reply-${index}`, 'assistant', ' route'.repeat(100)),
+  ]).flat();
+  const current = message('current', 'user', '传输超时时间是多久？');
+  const history = [original, ...recent, current];
+  const settings = { ...createProviderState().profiles.openai, autoMemory: true, inputBudgetTokens: 2000 };
+  const memory: ConversationMemory = {
+    summarizedThrough: original.id, updatedAt: 1,
+    facts: [{ id: 'decision-fact', kind: 'decision', text: '传输超时时间', quote: original.content, sourceIds: [original.id] }],
+  };
+  const baseline = prepareContext(history, settings);
+  const evidence = ' evidence'.repeat(1700 - baseline.summary.estimatedTokens);
+  const context = prepareContext(history, settings, memory, evidence);
+  assert.match(context.systemContext, /大文件上传最多等 60 秒/);
+  assert.ok(!context.messages.includes(recent[0]));
+  assert.ok(recent.slice(-4).every((entry) => context.messages.includes(entry)));
+  assert.ok(context.summary.estimatedTokens <= 1700);
+});
+
+test('drops an oversized excerpt and its correction without evicting any history', () => {
+  const original = message('decision', 'user', '上传接口最多等 30 秒。');
+  const correction = message('correction', 'user', `更正：上传接口改成 60 秒。附加条件${' detail'.repeat(650)}`);
+  const recent = Array.from({ length: 13 }, (_, index) => message(`recent-${index}`, 'user', '旅行路线'));
+  const current = message('current', 'user', '传输超时时间是多久？');
+  const history = [original, correction, ...recent, current];
+  const settings = { ...createProviderState().profiles.openai, autoMemory: true, inputBudgetTokens: 2000 };
+  const memory: ConversationMemory = {
+    summarizedThrough: original.id, updatedAt: 1,
+    facts: [{ id: 'decision-fact', kind: 'decision', text: '传输超时时间', quote: original.content, sourceIds: [original.id] }],
+  };
+  assert.deepEqual(prepareContext(history, settings, memory), prepareContext(history, settings));
 });
 
 function screenshot(id: string, content = ''): ChatMessage {
