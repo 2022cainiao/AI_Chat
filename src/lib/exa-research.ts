@@ -1,5 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage } from '../types';
+import { quotedTurn } from './chat-turns';
 import { bareVersionCorrection, isFollowUp, referencedTurns, usableInputBudget } from './context';
 import { buildExaEvidence, makeExaQuery, MAX_EXA_PAGES, mergeExaSources, requestExaPages, requestExaSearch } from './exa-search';
 import type { ExaSource } from './exa-search';
@@ -99,7 +100,8 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
   const history = messages.slice(0, -1);
   const userContext = (turns: ChatMessage[][]) => turns
     .map(([{ content }]) => redactSecrets(content, apiKeys).trim().slice(0, 400)).filter(Boolean);
-  const referenced = referencedTurns(history, plan.question);
+  const quote = quotedTurn(history, messages.at(-1));
+  const referenced = quote[0]?.role === 'user' ? [quote] : referencedTurns(history, plan.question);
   let context = userContext(referenced);
   let followUp = subjectMissing || isFollowUp(plan.question) || context.length > 0;
   const recentTurns: { user: ChatMessage; assistant?: ChatMessage }[] = [];

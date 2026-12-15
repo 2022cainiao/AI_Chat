@@ -2,6 +2,7 @@ import type { ChatHistory, Conversation, ConversationSummary } from '../types';
 import { isWebSearch } from './web-search';
 import { isQuestionMode } from './question-modes';
 import { isModelSelection } from './providers';
+import { validTurnDetails } from './chat-turns';
 
 export const HISTORY_INDEX_KEY = 'ai-chat.history.index.v2';
 const LEGACY_HISTORY_KEY = 'ai-chat.history.v1';
@@ -51,8 +52,12 @@ export function parseStoredConversation(value: unknown, expectedId?: string): Co
     throw new Error('这段聊天记录格式异常，已停止加载以保护本地数据。');
   }
   const messageIds = new Set<string>();
+  if (record.fork !== undefined && (!record.fork || !validId(record.fork.parentId) || record.fork.parentId === record.id ||
+    !record.messages.some((item) => item?.role === 'user' && item.id === record.fork?.questionId))) {
+    throw new Error('这段对话的分支记录无效。');
+  }
   for (const message of record.messages) {
-    if (!message || !validId(message.id) || messageIds.has(message.id) ||
+    if (!message || !validId(message.id) || messageIds.has(message.id) || !validTurnDetails(message, messageIds) ||
       (message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string' ||
       !['complete', 'streaming', 'error', 'cancelled'].includes(message.status) ||
       (message.error !== undefined && typeof message.error !== 'string') ||
@@ -84,7 +89,8 @@ export function normalizeInterruptedMessages(conversation: Conversation): Conver
 
 function validateSummary(item: ConversationSummary): boolean {
   return !!item && validId(item.id) && typeof item.title === 'string' && Number.isFinite(item.updatedAt) &&
-    Number.isSafeInteger(item.messageCount) && item.messageCount >= 0;
+    Number.isSafeInteger(item.messageCount) && item.messageCount >= 0 &&
+    (item.fork === undefined || Boolean(item.fork && validId(item.fork.parentId) && validId(item.fork.questionId) && item.id !== item.fork.parentId));
 }
 
 export async function writeReadableHistoryRecord(store: Pick<Store, 'getItem' | 'setItem'>, key: string, value: string): Promise<void> {

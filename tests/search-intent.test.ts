@@ -2,6 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { needsCurrentInformation, resolveReplySearch } from '../src/lib/search-intent';
 
+test('explicit forced mode requires search confirmation even for ordinary or DeepSeek prompts', () => {
+  for (const provider of ['openai', 'deepseek'] as const) {
+    for (const exa of [true, false]) {
+      assert.equal(resolveReplySearch(provider, exa, 'required', '什么是闭包？'), 'required');
+      assert.equal(resolveReplySearch(provider, exa, 'required', '请不要联网，直接回答'), 'off');
+      assert.equal(resolveReplySearch(provider, exa, false, '联网查今天的比分'), 'off');
+    }
+  }
+});
+
 test('recognizes explicit no-search instructions anywhere in a message', () => {
   const questions = [
     '请直接回答并且不要联网',
@@ -16,6 +26,7 @@ test('recognizes explicit no-search instructions anywhere in a message', () => {
     '不要搜索网页',
     '请不要联网直接回答什么是闭包？',
     '请不要联网帮我回答今天 NBA 战绩？',
+    '请不要联网帮我判断这段代码安全吗？',
     '不用联网回答今天谁赢了？',
     '只用下面的材料回答。不要联网',
     "Please answer directly and don't browse",
@@ -34,6 +45,7 @@ test('recognizes explicit no-search instructions anywhere in a message', () => {
     assert.equal(resolveReplySearch('openai', true, true, question), 'off', question);
     assert.equal(resolveReplySearch('deepseek', false, true, question), 'off', question);
     assert.equal(resolveReplySearch('deepseek', true, true, question), 'off', question);
+    assert.equal(resolveReplySearch('openai', false, 'required', question), 'off', question);
   }
 });
 

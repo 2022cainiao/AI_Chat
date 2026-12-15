@@ -35,6 +35,21 @@ function manifest(conversationFiles: string[] = []): Uint8Array {
   return strToU8(JSON.stringify({ format: 'ai-chat-backup', version: 1, createdAt: 100, conversationFiles }));
 }
 
+test('preserves quoted messages and measured reply durations across backup and restore', async () => {
+  const conversation = sampleConversation();
+  conversation.messages.push(
+    { id: 'answer', role: 'assistant', content: '说明', status: 'complete', elapsedMs: 1200, researchMs: 400 },
+    { id: 'question', role: 'user', content: '为什么', status: 'complete', replyToId: 'answer' },
+  );
+  const backup = await readArchive(await exportArchive([conversation]));
+  const { messages } = await backup.conversations[0].read();
+  assert.equal(messages[2].replyToId, 'answer');
+  assert.equal(messages[1].elapsedMs, 1200);
+  assert.equal(messages[1].researchMs, 400);
+  conversation.messages[2].replyToId = 'missing';
+  await assert.rejects(exportArchive([conversation]), /无效消息/);
+});
+
 test('round-trips the mobile export and excludes provider credentials', async () => {
   const conversation = {
     ...sampleConversation(), apiKey: 'settings-secret',
@@ -145,6 +160,20 @@ test('exports only selected conversations and does not read unselected attachmen
   assert.deepEqual(restored.conversations.map(({ id }) => id), [second.id]);
   assert.equal((await restored.conversations[0].read()).title, second.title);
   assert.equal(await restored.readImage('attachments/000000.jpg'), IMAGE_BASE64);
+});
+
+test('remaps a branch to its archived parent even when the parent is restored later under a new ID', async () => {
+  const original = sampleConversation();
+  const child = { ...original, id: 'branch', fork: { parentId: original.id, questionId: 'message-1' } };
+  const history: ChatHistory = { version: 2, activeId: original.id, conversations: [
+    { id: original.id, title: original.title, updatedAt: 1, messageCount: 1 },
+  ] };
+  const backup = await readArchive(await exportArchive([child, original]));
+  const plan = planBackupImport(history, backup.conversations, 'digest');
+  assert.notEqual(plan[1].id, original.id);
+  assert.equal((await plan[0].read()).fork?.parentId, plan[1].id);
+  const partial = planBackupImport(history, backup.conversations.slice(0, 1), 'different');
+  assert.equal((await partial[0].read()).fork, undefined);
 });
 
 test('assigns new IDs for conflicts and skips conversations already restored from the same file', async () => {

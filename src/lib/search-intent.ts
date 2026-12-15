@@ -1,4 +1,4 @@
-import type { ProviderId, WebSearch } from '../types';
+import type { ProviderId, SearchPreference, WebSearch } from '../types';
 
 export type ReplySearch = 'off' | 'auto' | 'required';
 
@@ -17,7 +17,7 @@ const NO_SEARCH_INSTRUCTION = new RegExp(
 );
 const NON_COMMAND_PREFIX = /(?:(?:不是|并非|不能|没有|没)(?:\s*(?:说|请|让|要求)(?:\s*[你我他她]们?)?)?|(?:是否|是不是|能否|能不能|可不可以)(?:\s*(?:可以|需要|应该))?|如果|假如|除非|为何|为什么|怎么|如何|(?:说|写|问|翻译|解释|提到)(?:一下|过|了)?|叫作?|短语|术语|\b(?:i|we|you|they|if|why|say|said|says|saying|mean|meant|mention|phrase|term|words?|what\s+(?:does|is)))(?:\s*[：:])?$/iu;
 const NON_COMMAND_SUFFIX = /^(?:的|是(?:什么意思|啥意思|什么|个(?:词|术语))|这(?:个(?:词|术语|短语|说法)|句话|条指令)|功能|选项|模式|设置|提示|开关|怎么|如何|为什么|行不行|好不好|(?:就|也)\s*(?:能|可以|会)|(?:means?|refers?\s+to|is\s+(?:an?|the)\s+(?:term|phrase))\b)/iu;
-const FOLLOWING_REQUEST = /^(?:(?:请|直接|只|就|帮我)\s*)*(?:回答|告诉我|解释|说明|分析|总结|翻译|给我)|^(?:and\s+)?(?:(?:please|just)\s+)*(?:answer|tell|explain|summari[sz]e|translate)\b/iu;
+const SEARCH_QUESTION_SUFFIX = /^(?:[吗么呢呀啊]?|可以吗|行吗|好吗|能行吗|能不能|可不可以|for\b.*)$/iu;
 const EXPLICIT_SEARCH = /(?:联网|上网)\s*(?:帮我\s*)?(?:查|搜|核实)|(?:^|请|帮我|给我)\s*(?:搜索|检索)\s*(?:网页|网上|网络|互联网)|\b(?:search|browse)\s+(?:(?:on|the)\s+)?(?:web|internet)\b/iu;
 const CURRENT_INFORMATION = /(?:今天|今日|昨晚|昨天|明天|本周|这周|今晚|现在|目前|最新|实时|正在进行).{0,32}(?:战况|比分|战绩|赛果|赛程|比赛|新闻|公告|政策|票价|余票|天气|股价|汇率|版本|补丁|营业|开放|打得怎么样|谁赢了)|(?:比赛实况|最新消息|现在还开门)|\b(?:live|current|latest|today(?:['’]s)?|yesterday(?:['’]s)?)\s+(?:nba\s+)?(?:scores?|news|results?|records?|weather|prices?|version)\b/iu;
 const LOCAL_EDIT = /^(?:(?:请|帮我|请帮我)?\s*(?:翻译|润色|改写|总结|提取)[：:这以下上前我给发附]|(?:translate|rewrite|summarize) (?:this|the following|my)\b)/iu;
@@ -43,7 +43,7 @@ function hasNoSearchInstruction(unquotedText: string): boolean {
       if (/[：:]$/u.test(before) && LOCAL_EDIT.test(before.trimStart())) continue;
       // Match standalone 别 without taking the last character of words such as 区别.
       if (parts[part].startsWith('别') && before && !/(?:\s|但(?:是)?|并(?:且)?|而且|也|同时|然后|这次|本次|回答(?:时)?)$/u.test(prefix)) continue;
-      if ((questionMark || /[吗么呢]$/u.test(after)) && !FOLLOWING_REQUEST.test(after)) continue;
+      if ((questionMark || /[吗么呢]$/u.test(after)) && SEARCH_QUESTION_SUFFIX.test(after)) continue;
       return true;
     }
   }
@@ -56,12 +56,13 @@ export function needsCurrentInformation(question: string): boolean {
   return CURRENT_INFORMATION.test(unquoted) && !hasNoSearchInstruction(unquoted);
 }
 
-export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enabled: boolean, text: string, retry = false): ReplySearch {
+export function resolveReplySearch(provider: ProviderId, usingExa: boolean, enabled: SearchPreference, text: string, retry = false): ReplySearch {
   if (!enabled) return 'off';
   if (retry) return provider === 'deepseek' && !usingExa ? 'auto' : 'required';
   const question = text.trim();
   const unquoted = withoutQuotedText(question);
   if (hasNoSearchInstruction(unquoted)) return 'off';
+  if (enabled === 'required') return 'required';
   if (provider === 'deepseek' && !usingExa) return 'auto';
   if (LOCAL_EDIT.test(question)) return usingExa ? 'auto' : 'off';
   if (EXPLICIT_SEARCH.test(unquoted)) return 'required';

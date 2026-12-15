@@ -1,10 +1,12 @@
-import type { ImageAttachment } from '../types';
+import type { ImageAttachment, ModelSelection, SearchOverride } from '../types';
 import type { QuestionMode } from './question-modes';
 
 export type ChatDraft = {
   text: string;
   image?: ImageAttachment;
   mode?: QuestionMode;
+  replyToId?: string;
+  search?: { owner: ModelSelection; override: SearchOverride };
 };
 
 type ChatDraftKey = string | null;
@@ -19,7 +21,7 @@ export function mergeChatDraft(draft: ChatDraft, update: Partial<ChatDraft>): Ch
 }
 
 export function saveChatDraft(store: ChatDraftStore, key: ChatDraftKey, draft: ChatDraft): void {
-  if (draft.text || draft.image || draft.mode) {
+  if (draft.text || draft.image || draft.mode || draft.replyToId || draft.search) {
     store.set(key, draft);
   } else {
     store.delete(key);

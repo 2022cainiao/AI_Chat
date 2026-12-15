@@ -42,8 +42,8 @@ export async function recoverPendingCreation(store: HistoryStore, history: ChatH
   if (!history.conversations.some((item) => item.id === id)) {
     const body = await store.getItem(conversationKey(id));
     if (body !== null) {
-      const { title, updatedAt, messages } = parseStoredConversation(JSON.parse(body), id);
-      const summary = { id, title, updatedAt, messageCount: messages.length };
+      const { title, updatedAt, messages, fork } = parseStoredConversation(JSON.parse(body), id);
+      const summary = { id, title, updatedAt, messageCount: messages.length, ...(fork ? { fork } : {}) };
       next = { ...history, activeId: id, conversations: [summary, ...history.conversations] };
       await writeReadableHistoryRecord(store, HISTORY_INDEX_KEY, JSON.stringify(next));
     }

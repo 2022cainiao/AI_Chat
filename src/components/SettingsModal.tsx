@@ -12,7 +12,8 @@ import { MAX_EXA_SEARCHES } from '../lib/exa-research';
 import { colors, fonts } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView, SearchConfigChange } from '../lib/providers';
-import { getRelayResponsesUrl, getWebSearchEndpoint } from '../lib/web-search';
+import { getRelayResponsesUrl } from '../lib/web-search';
+import { delegateOptions } from '../lib/chat-route';
 import type { ProviderId, SearchSource } from '../types';
 import { AppUpdateSettings } from './AppUpdateSettings';
 import { ProviderIcon } from './ProviderIcon';
@@ -73,20 +74,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     { source: 'exa', label: 'Exa', available: true },
   ];
   if (activeKey) {
-    for (const provider of PROVIDERS) {
-      for (const entry of providers.credentials[provider].keys) {
-        if (provider === selectedProvider && entry.id === activeKey.id) continue;
-        const savedModel = providers.profiles[provider].model;
-        const selectedModel = typeof searchSource === 'object' && searchSource.provider === provider &&
-          searchSource.keyId === entry.id ? searchSource.model : savedModel;
-        for (const model of new Set([selectedModel, savedModel])) {
-          const source = { provider, model, keyId: entry.id };
-          if (getWebSearchEndpoint({ ...source, baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch })) {
-            searchSources.push({ source, label: `${entry.label} · ${PROVIDER_NAMES[provider]} · ${model}`, available: true });
-          }
-        }
-      }
-    }
+    searchSources.push(...delegateOptions(providers, selectedProvider, activeKey.id, searchSource));
   }
   if (!searchSources.some(({ source }) => sameSearchSource(source, searchSource))) {
     searchSources.push({ source: searchSource, label: '原搜索来源 · 暂不可用', available: false });

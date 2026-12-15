@@ -6,6 +6,7 @@ import { redactSecrets } from './redact-secrets';
 import { isWebSearch, redactWebSearchSources } from './web-search';
 import { isQuestionMode } from './question-modes';
 import { isModelSelection } from './providers';
+import { validTurnDetails } from './chat-turns';
 
 const BACKUP_FORMAT = 'ai-chat-backup';
 const BACKUP_VERSION = 1;
@@ -123,15 +124,16 @@ export async function writeChatBackupArchive(
   }
 
   try {
-    for await (const { id, title, updatedAt, messages, memory, modelSelection } of conversations) {
+    for await (const { id, title, updatedAt, messages, memory, modelSelection, fork } of conversations) {
       if (conversationFiles.length >= MAX_CONVERSATIONS) throw new Error('备份包含的会话过多。');
       const archivedMessages: Conversation['messages'] = [];
       const conversationImages = new Set<string>();
-      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode } of messages) {
+      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode, replyToId, elapsedMs, researchMs } of messages) {
         // Provider errors can echo a credential. Preserve the conversation text as written.
         const safeError = error === undefined ? undefined : redactSecrets(error, apiKeys);
         const safeSearch = webSearch === undefined ? undefined : redactWebSearchSources(webSearch, apiKeys);
-        const archivedMessage = { id, role, content, status, error: safeError, provider, model, context, webSearch: safeSearch, questionMode };
+        const archivedMessage = { id, role, content, status, error: safeError, provider, model, context, webSearch: safeSearch,
+          questionMode, replyToId, elapsedMs, researchMs };
         if (!image) {
           archivedMessages.push(archivedMessage);
           continue;
@@ -155,7 +157,7 @@ export async function writeChatBackupArchive(
       }
       const path = backupConversationPath(conversationFiles.length);
       const safeSelection = modelSelection && redactSecrets(modelSelection.model, apiKeys) === modelSelection.model ? modelSelection : undefined;
-      const archivedConversation = parseConversation({ id, title, updatedAt, messages: archivedMessages, memory, modelSelection: safeSelection });
+      const archivedConversation = parseConversation({ id, title, updatedAt, messages: archivedMessages, memory, modelSelection: safeSelection, fork });
       addEntry(path, JSON.stringify(archivedConversation));
       conversationFiles.push(path);
     }
@@ -367,14 +369,14 @@ function parseMemory(memory: ConversationMemory, messages: ReadonlyMap<string, C
 
 function parseConversation(value: unknown): Conversation {
   if (!value || typeof value !== 'object') throw new Error('备份中包含无效会话。');
-  const { id, title, updatedAt, messages, memory, modelSelection } = value as Conversation;
+  const { id, title, updatedAt, messages, memory, modelSelection, fork } = value as Conversation;
   if (!validId(id) || typeof title !== 'string' || !validTimestamp(updatedAt) || !Array.isArray(messages) ||
       (modelSelection !== undefined && !isModelSelection(modelSelection))) {
     throw new Error('备份中包含不完整的会话记录。');
   }
   const byId = new Map<string, ChatMessage>();
   const checkedMessages = messages.map((message) => {
-    if (!message || !validId(message.id) || byId.has(message.id) ||
+    if (!message || !validId(message.id) || byId.has(message.id) || !validTurnDetails(message, byId) ||
       !['user', 'assistant'].includes(message.role ?? '') || typeof message.content !== 'string' ||
       !['complete', 'streaming', 'error', 'cancelled'].includes(message.status ?? '') ||
       (message.error !== undefined && typeof message.error !== 'string') ||
@@ -394,6 +396,9 @@ function parseConversation(value: unknown): Conversation {
       image: image ? { id: image.id, uri: image.uri, width: image.width, height: image.height, mimeType: image.mimeType } : undefined,
       context: context === undefined ? undefined : parseContext(context),
       ...(questionMode === undefined ? {} : { questionMode }),
+      ...(message.replyToId === undefined ? {} : { replyToId: message.replyToId }),
+      ...(message.elapsedMs === undefined ? {} : { elapsedMs: message.elapsedMs }),
+      ...(message.researchMs === undefined ? {} : { researchMs: message.researchMs }),
       webSearch: webSearch && {
         status: webSearch.status,
         ...(webSearch.channel === undefined ? {} : { channel: webSearch.channel }),
@@ -405,8 +410,11 @@ function parseConversation(value: unknown): Conversation {
     byId.set(id, checked);
     return checked;
   });
+  if (fork !== undefined && (!fork || !validId(fork.parentId) || fork.parentId === id ||
+    byId.get(fork.questionId)?.role !== 'user')) throw new Error('备份中的分支记录无效。');
   return {
     id, title, updatedAt, messages: checkedMessages, memory: memory === undefined ? undefined : parseMemory(memory, byId),
+    ...(fork ? { fork: { parentId: fork.parentId, questionId: fork.questionId } } : {}),
     ...(modelSelection ? { modelSelection: { provider: modelSelection.provider, model: modelSelection.model } } : {}),
   };
 }
@@ -500,25 +508,28 @@ export async function restoreConversationImages(
 export function planBackupImport(history: ChatHistory, imported: BackupConversation[], digest: string): BackupImportItem[] {
   const usedIds = new Set(history.conversations.map((item) => item.id));
   const reservedIds = new Set([...usedIds, ...imported.map((conversation) => conversation.id)]);
-  const restoredIndices = new Set(history.conversations.filter((item) => item.backupSource?.digest === digest)
-    .map((item) => item.backupSource!.index));
+  const restoredIds = new Map(history.conversations.filter((item) => item.backupSource?.digest === digest)
+    .map((item) => [item.backupSource!.index, item.id]));
+  // Resolve every ID before reading bodies. A newer branch can precede its parent in the archive.
+  const importedIds = new Map<string, string | undefined>();
   const planned: BackupImportItem[] = [];
   for (const [index, conversation] of imported.entries()) {
-    if (restoredIndices.has(index)) continue;
-    const source = { digest, index };
-    if (!usedIds.has(conversation.id)) {
-      usedIds.add(conversation.id);
-      planned.push({ ...conversation, source });
-      continue;
+    const existing = restoredIds.get(index);
+    let id = existing ?? conversation.id;
+    if (!existing && usedIds.has(id)) {
+      do { id = createId(); } while (reservedIds.has(id));
+      reservedIds.add(id);
     }
-    let id = createId();
-    while (reservedIds.has(id)) id = createId();
-    reservedIds.add(id);
+    importedIds.set(conversation.id, importedIds.has(conversation.id) ? undefined : id);
+    if (existing) continue;
+    usedIds.add(id);
     planned.push({
-      id, source,
+      id, source: { digest, index },
       async read() {
-        const original = await conversation.read();
-        return { ...original, id, title: `${original.title}（恢复副本）` };
+        const { fork, ...original } = await conversation.read();
+        const parentId = fork && importedIds.get(fork.parentId);
+        const title = original.id === id ? original.title : `${original.title}（恢复副本）`;
+        return { ...original, id, title, ...(fork && parentId ? { fork: { ...fork, parentId } } : {}) };
       },
     });
   }

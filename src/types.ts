@@ -3,6 +3,8 @@ import type { QuestionMode } from './lib/question-modes';
 export type ProviderId = 'openai' | 'deepseek';
 export type ModelSelection = { provider: ProviderId; model: string; keyId?: string };
 export type SearchSource = 'current' | 'exa' | { provider: ProviderId; keyId: string; model: string };
+export type SearchPreference = boolean | 'required';
+export type SearchOverride = { preference: SearchPreference; source: SearchSource };
 
 export type ProviderSettings = {
   provider: ProviderId;
@@ -24,7 +26,7 @@ export type ProviderKey = {
   baseUrl: string;
   relayWebSearch: boolean;
   exa: ExaSettings;
-  searchPreference?: boolean;
+  searchPreference?: SearchPreference;
   searchSource?: SearchSource;
 };
 
@@ -69,6 +71,9 @@ export type ChatMessage = {
   context?: ContextSummary;
   webSearch?: WebSearch;
   questionMode?: QuestionMode;
+  replyToId?: string;
+  elapsedMs?: number;
+  researchMs?: number;
 };
 
 export type ContextSummary = {
@@ -103,6 +108,7 @@ export type Conversation = {
   messages: ChatMessage[];
   memory?: ConversationMemory;
   modelSelection?: ModelSelection;
+  fork?: { parentId: string; questionId: string };
 };
 
 export type ConversationSummary = {
@@ -111,6 +117,7 @@ export type ConversationSummary = {
   updatedAt: number;
   messageCount: number;
   backupSource?: { digest: string; index: number };
+  fork?: Conversation['fork'];
 };
 
 export type ChatHistory = {

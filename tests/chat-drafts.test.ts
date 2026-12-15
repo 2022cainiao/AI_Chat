@@ -15,6 +15,14 @@ const image: ImageAttachment = {
 const importedId = 'new-conversation';
 const prefixedId = 'conversation:new-conversation';
 
+test('retains a quote-only draft when switching chats until the quote is removed', () => {
+  const store: ChatDraftStore = new Map();
+  saveChatDraft(store, 'chat', { text: '', replyToId: 'message' });
+  assert.equal(store.get('chat')?.replyToId, 'message');
+  saveChatDraft(store, 'chat', { text: '' });
+  assert.equal(store.size, 0);
+});
+
 test('uses stable and distinct screen keys for new and imported conversations', () => {
   const ids = [null, '', importedId, 'conversation:', prefixedId, `conversation:${prefixedId}`];
   const keys = ids.map(getChatScreenKey);

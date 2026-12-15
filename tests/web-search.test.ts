@@ -346,16 +346,20 @@ test('streams partial Chinese text and applies final citations using Unicode off
 
 test('recognizes a completed search event when the relay final output only carries the cited answer', async () => {
   const finals: ReturnType<typeof parseWebSearchResult>[] = [];
+  const progress: boolean[] = [];
   const options = {
     apiKey: '', signal: new AbortController().signal,
+    onSearchProgress: (active: boolean) => { progress.push(active); },
     onDelta: () => undefined, onResult: (final: ReturnType<typeof parseWebSearchResult>) => { finals.push(final); },
   };
   const final = { ...result, output: result.output.slice(1) };
   await readWebSearchResponse(streamedEvents([
     { type: 'response.output_text.delta', delta: '正在整理' },
+    { type: 'response.web_search_call.searching', item_id: 'search-1' },
     { type: 'response.web_search_call.completed', item_id: 'search-1' },
     { type: 'response.completed', response: final },
   ]), options);
+  assert.deepEqual(progress, [true, false]);
   assert.equal(finals[0].webSearch.status, 'searched');
   assert.equal(finals[0].webSearch.citations?.[0].url, 'https://example.org/source');
   await assert.rejects(readWebSearchResponse(streamedEvents([

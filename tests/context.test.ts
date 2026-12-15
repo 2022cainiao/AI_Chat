@@ -9,6 +9,21 @@ function message(id: string, role: ChatMessage['role'], content: string): ChatMe
   return { id, role, content, status: 'complete' };
 }
 
+test('pins an explicitly quoted old answer in its original role under budget pressure', () => {
+  const target = message('old', 'assistant', 'old reply');
+  const current = { ...message('new', 'user', '请解释第二句'), replyToId: target.id };
+  const settings = { inputBudgetTokens: 2000, autoMemory: false };
+  const messages = [message('topic', 'user', '原始主题'), target,
+    ...Array.from({ length: 20 }, (_, index) => message(`topic-${index}`, 'user', ' unrelated'.repeat(180))), current];
+  const context = prepareContext(messages, settings);
+  assert.deepEqual(context.messages.slice(0, 2).map(({ role }) => role), ['user', 'assistant']);
+  assert.match(context.messages[1].content, /本次追问引用的原消息.*\s+old reply/u);
+  assert.equal(target.content, 'old reply');
+  assert.equal(context.messages.at(-1)?.content, current.content);
+  assert.throws(() => prepareContext([current], settings), /引用/);
+  assert.throws(() => prepareContext([messages[0], { ...target, content: ' long'.repeat(4000) }, current], settings), /引用.*预算/);
+});
+
 test('keeps the current question intact and preserves complete recent turns', () => {
   const messages: ChatMessage[] = [];
   for (let turn = 0; turn < 20; turn += 1) {
@@ -245,6 +260,13 @@ test('drops an oversized excerpt and its correction without evicting any history
 function screenshot(id: string, content = ''): ChatMessage {
   return { ...message(id, 'user', content), image: { id, uri: `file:///${id}.jpg`, width: 640, height: 480, mimeType: 'image/jpeg' } };
 }
+
+test('resolves this image to the quoted screenshot when comparing two earlier pictures', () => {
+  const current = { ...message('compare', 'user', '对比这张图和第二张图'), replyToId: 'first' };
+  const context = prepareContext([screenshot('first'), screenshot('second'), screenshot('third'), current], createProviderState().profiles.openai);
+  assert.deepEqual(context.messages.filter(({ image }) => image).map(({ id }) => id), ['first', 'second']);
+  assert.match(context.systemContext, /第 1、2 张/);
+});
 
 test('reused text counts still charge for each message and its own image', () => {
   const text = '请继续分析';

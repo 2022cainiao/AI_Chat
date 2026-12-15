@@ -132,6 +132,7 @@ export async function requestCompletion(options: {
   delegatedEvidence?: string;
   unverifiedSearchChecks?: readonly string[];
   requireSearch?: boolean;
+  onSearchProgress?: (active: boolean) => void;
   onWebSearch?: (result: { content: string; webSearch: WebSearch }) => void;
 }): Promise<void> {
   const { messages, signal, onDelta, onWebSearch, exaEvidence, stream = true } = options;
@@ -245,6 +246,7 @@ export async function requestCompletion(options: {
       await readWebSearchResponse(response, {
         apiKey: settings.apiKey,
         requireSearch: options.requireSearch,
+        onSearchProgress: options.onSearchProgress,
         deferTextUntilFinal: search.relay,
         signal: controller.signal,
         onDelta,

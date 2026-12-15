@@ -15,11 +15,14 @@ import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
 import { assertImageCompatibility, createProviderState, getConversationModel, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, saveProviderKey, selectProviderKey, storedApiKeys, withProviderKey } from '../lib/providers';
 import type { ProviderConfig, SearchConfigChange } from '../lib/providers';
+import { chatRoute } from '../lib/chat-route';
+import type { ChatRoute } from '../lib/chat-route';
+import { forkLink, forkQuestion } from '../lib/chat-turns';
+import type { Reask } from '../lib/chat-turns';
+import type { ChatDraft } from '../lib/chat-drafts';
 import { prepareContext } from '../lib/context';
-import type { PreparedContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import { QUESTION_MODES } from '../lib/question-modes';
-import type { QuestionMode } from '../lib/question-modes';
 import { assertWebSearchAvailable, getWebSearchEndpoint, limitWebSearchInput } from '../lib/web-search';
 import { researchWithDelegate } from '../lib/delegated-research';
 import { resolveReplySearch, searchRetryFailure } from '../lib/search-intent';
@@ -31,7 +34,7 @@ import { assertExaBudget, exaUsageCount, EXA_MONTHLY_LIMIT, isExaMonthlyLimit } 
 import type { ExaUsage } from '../lib/exa-usage';
 import { createId } from '../types';
 import { redactSecrets } from '../lib/redact-secrets';
-import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ImageAttachment, ModelSelection, ProviderId, ProviderKey, ProviderState, ReplyRetryMode, WebSearch, WebSearchChannel } from '../types';
+import type { ChatHistory, ChatMessage, Conversation, ConversationMemory, ModelSelection, ProviderId, ProviderKey, ProviderState, ReplyRetryMode, SearchOverride, SearchPreference, SearchSource, WebSearch, WebSearchChannel } from '../types';
 
 const EMPTY_HISTORY: ChatHistory = { version: 2, activeId: null, conversations: [] };
 const STREAM_UPDATE_MS = 50;
@@ -41,9 +44,9 @@ type ExaEvidence = Extract<Awaited<ReturnType<typeof researchWithExa>>, { eviden
 type SearchEvidence = {
   result: Pick<ExaEvidence, 'evidence' | 'citations'> & Partial<Pick<ExaEvidence, 'unverifiedChecks' | 'pageRead'>> & Pick<WebSearch, 'coverage'>;
   channel: WebSearchChannel;
-  expiresAt: number;
 };
 type RetryEvidence = SearchEvidence & {
+  expiresAt: number;
   conversationId: string;
   replyId: string;
   profile: ProviderState['profiles'][ProviderId];
@@ -51,6 +54,7 @@ type RetryEvidence = SearchEvidence & {
   model: string;
   key?: ProviderKey;
   delegateKey?: ProviderKey;
+  source: SearchSource;
 };
 
 export function useChat() {
@@ -60,29 +64,8 @@ export function useChat() {
   const [conversation, setConversation] = useState<Conversation | undefined>();
   const [draftModel, setDraftModel] = useState<ModelSelection>();
   const rememberedModel = conversation ? getConversationModel(conversation) : draftModel;
-  const provider = rememberedModel?.provider ?? providers.activeProvider;
-  const profile = providers.profiles[provider];
-  const key = resolveProviderKey(providers, provider, rememberedModel?.keyId);
-  const keyId = rememberedModel?.keyId ?? key?.id;
-  const settings = {
-    ...profile, model: rememberedModel?.model ?? profile.model,
-    apiKey: key?.apiKey ?? '', baseUrl: key?.baseUrl ?? profile.baseUrl,
-    relayWebSearch: key?.relayWebSearch ?? false,
-  };
-  const exa = key?.exa ?? providers.exaByProvider[provider];
-  const searchSource = key?.searchSource ?? (exa.enabled ? 'exa' : 'current');
-  const exaEnabled = Boolean(key && searchSource === 'exa' && exa.apiKey);
-  const delegateKey = typeof searchSource === 'object' ? resolveProviderKey(providers, searchSource.provider, searchSource.keyId) : undefined;
-  const delegateSettings = delegateKey && typeof searchSource === 'object'
-    ? { ...providers.profiles[searchSource.provider], model: searchSource.model,
-      apiKey: delegateKey.apiKey, baseUrl: delegateKey.baseUrl, relayWebSearch: delegateKey.relayWebSearch }
-    : undefined;
-  const currentSearch = getWebSearchEndpoint(settings);
-  const nativeSearch = searchSource === 'current' ? currentSearch : undefined;
-  const delegatedSearch = delegateSettings && getWebSearchEndpoint(delegateSettings);
-  const searchProvider = delegatedSearch && delegateSettings ? delegateSettings.provider : provider;
-  const searchChannel: WebSearchChannel | undefined = exaEnabled ? 'exa' : delegatedSearch ? (delegatedSearch.relay ? 'relay' : searchProvider)
-    : nativeSearch ? (nativeSearch.relay ? 'relay' : provider) : undefined;
+  const route = chatRoute(providers, rememberedModel);
+  const { provider, profile, key, keyId, settings, exa, searchSource, searchChannel } = route;
   const [exaUsage, setExaUsage] = useState<ExaUsage | null>(null);
   const searchPreference = key?.searchPreference;
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
@@ -91,8 +74,14 @@ export function useChat() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [retryEvidence, setRetryEvidence] = useState<RetryEvidence>();
+  const [lastSearch, setLastSearch] = useState<{ conversationId: string; replyId: string; model: ModelSelection; source: SearchSource }>();
+  const retryRoute = lastSearch && lastSearch.conversationId === conversation?.id &&
+    lastSearch.replyId === conversation.messages.at(-1)?.id && lastSearch.model.keyId === keyId &&
+    lastSearch.model.model === settings.model && lastSearch.model.provider === provider
+    ? chatRoute(providers, rememberedModel, lastSearch.source) : route;
   const [exaProgress, setExaProgress] = useState<(ExaProgress & { replyId: string; conversationId: string })>();
   const [retainedReplyId, setRetainedReplyId] = useState<string>();
+  const [activeReply, setActiveReply] = useState<{ id: string; startedAt: number; channel?: WebSearchChannel; searching?: boolean }>();
   const request = useRef<AbortController | null>(null);
   const deferredRelay = useRef<DeferredRelayReply | undefined>(undefined);
   const flushStream = useRef<(() => void) | null>(null);
@@ -124,7 +113,7 @@ export function useChat() {
       ? previous.conversations.map((item) => item.id === next.id
         ? { ...item, title: next.title, updatedAt: next.updatedAt, messageCount: next.messages.length }
         : item)
-      : [{ id: next.id, title: next.title, updatedAt: next.updatedAt, messageCount: next.messages.length }, ...previous.conversations];
+      : [{ id: next.id, title: next.title, updatedAt: next.updatedAt, messageCount: next.messages.length, fork: next.fork }, ...previous.conversations];
     const updated = { ...previous, activeId: next.id, conversations: index };
     latestHistory.current = updated;
     setHistory(updated);
@@ -238,7 +227,8 @@ export function useChat() {
   function reusableEvidence(current: Conversation | undefined) {
     if (retryEvidence && current?.id === retryEvidence.conversationId && current.messages.at(-1)?.id === retryEvidence.replyId &&
         retryEvidence.profile === profile && retryEvidence.exa === exa && retryEvidence.model === settings.model && retryEvidence.key === key &&
-        retryEvidence.delegateKey === delegateKey &&
+        retryEvidence.delegateKey === (typeof retryEvidence.source === 'object'
+          ? resolveProviderKey(providers, retryEvidence.source.provider, retryEvidence.source.keyId) : undefined) &&
         retryEvidence.expiresAt > Date.now()) return retryEvidence;
     return undefined;
   }
@@ -262,6 +252,7 @@ export function useChat() {
     try {
       await saveSettings(next);
       latestProviders.current = next;
+      setLastSearch(undefined);
       setProviders(next);
     } finally {
       savingProvider.current = false;
@@ -334,6 +325,11 @@ export function useChat() {
     return fetchProviderModels(providerWithKey(config, ''), signal, configuredKeys());
   }
 
+  async function getChatModels(signal: AbortSignal) {
+    const models = await fetchProviderModels(settings, signal, configuredKeys());
+    return models.map(({ id }) => id);
+  }
+
   async function rememberModel(selection: ModelSelection) {
     const current = latestConversation.current;
     if (!current) {
@@ -376,13 +372,14 @@ export function useChat() {
     conversationId: string,
     messages: ChatMessage[],
     existingMemory: ConversationMemory | undefined,
-    preparedContext: PreparedContext,
-    webSearch: ReplySearch,
-    searchFallback: WebSearch | undefined,
-    exaPlan?: ReturnType<typeof makeExaQuery> & { tokenBudget: number },
-    reuse?: SearchEvidence,
+    prepared: ReturnType<typeof prepareReply>,
     previousReply?: ChatMessage,
   ) {
+    const { context: preparedContext, webSearch, searchFallback, exaPlan, reuse, attempt } = prepared;
+    const { settings, profile, exa, key, keyId, nativeSearch, delegatedSearch, delegateKey, delegateSettings, selection } = attempt;
+    const startedAt = Date.now();
+    const elapsed = () => Math.max(0, Date.now() - startedAt);
+    let researchMs: number | undefined;
     const previousEvidence = previousReply ? reusableEvidence(latestConversation.current) : undefined;
     const controller = new AbortController();
     request.current = controller;
@@ -396,6 +393,11 @@ export function useChat() {
       provider: settings.provider, model: settings.model,
     };
     const retainedReply = previousReply?.content.trim() ? previousReply : undefined;
+    if (webSearch !== 'off' || searchFallback || reuse) {
+      setLastSearch({ conversationId, replyId: reply.id, source: attempt.searchSource,
+        model: { provider: settings.provider, model: settings.model, keyId } });
+    } else if (!previousReply) setLastSearch(undefined);
+    setActiveReply({ id: reply.id, startedAt, channel: webSearch === 'off' ? undefined : attempt.searchChannel });
     setRetainedReplyId(retainedReply?.id);
     function updateReply(update: Partial<ChatMessage>) {
       updateConversation((current) => {
@@ -414,7 +416,7 @@ export function useChat() {
         ...current,
         updatedAt: Date.now(),
         messages: [...messages, { ...(retainedReply ?? { ...reply, webSearch: searchResult }), status: 'streaming', error: undefined }],
-        modelSelection: { provider: settings.provider, model: settings.model, ...(rememberedModel?.keyId ? { keyId } : {}) },
+        modelSelection: { provider: settings.provider, model: settings.model, ...(selection?.keyId ? { keyId } : {}) },
       }
       : current);
     let content = '';
@@ -422,6 +424,7 @@ export function useChat() {
     let replyContext: ChatMessage['context'];
     const generatedReply = () => ({
       content, provider: reply.provider, model: reply.model, context: replyContext, webSearch: searchResult,
+      researchMs, elapsedMs: Math.max(researchMs ?? 0, elapsed()),
     });
     let updateTimer: ReturnType<typeof setTimeout> | undefined;
     function flush() {
@@ -434,7 +437,13 @@ export function useChat() {
     flushStream.current = flush;
     const reportSaveFailure = () => setError('聊天记录保存失败，请检查手机存储空间。');
     const finishAutosave = startReplyAutosave(persistCurrentState, reportSaveFailure);
-    let evidence = reuse;
+    let evidence: SearchEvidence | undefined = reuse;
+    function rememberEvidence(value: SearchEvidence) {
+      const cached = value === previousEvidence ? previousEvidence : reuse;
+      setRetryEvidence({ ...value, conversationId, replyId: reply.id, profile, exa, model: settings.model,
+        expiresAt: cached?.expiresAt ?? Date.now() + EXA_EVIDENCE_TTL_MS,
+        key, delegateKey: cached ? cached.delegateKey : delegateKey, source: cached?.source ?? attempt.searchSource });
+    }
     try {
       if (exaPlan) {
         const result = await researchWithExa({
@@ -448,6 +457,7 @@ export function useChat() {
             setExaUsage(usage);
           },
         });
+        researchMs = elapsed();
         setExaProgress((progress) => progress && { ...progress, phase: undefined });
         if ('clarification' in result) {
           if (retainedReply) throw new Error(result.clarification);
@@ -458,9 +468,8 @@ export function useChat() {
         }
         if ('skippedSearch' in result) {
           searchResult = { status: result.skipReason === 'not-needed' ? 'skipped' : 'failed' };
-          if (!retainedReply) updateReply({ webSearch: searchResult });
         } else {
-          evidence = { result, channel: 'exa', expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+          evidence = { result, channel: 'exa' };
         }
       }
       if (webSearch !== 'off' && delegatedSearch && delegateSettings && !evidence) {
@@ -496,7 +505,7 @@ export function useChat() {
           });
           if (result.status === 'searched') {
             const { channel, citations, coverage, evidence: report } = result;
-            evidence = { result: { citations, coverage, evidence: report }, channel: channel ?? delegateSettings.provider, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS };
+            evidence = { result: { citations, coverage, evidence: report }, channel: channel ?? delegateSettings.provider };
           } else {
             searchResult = { status: result.status };
           }
@@ -507,13 +516,14 @@ export function useChat() {
           }
           searchResult = { status: 'failed' };
         }
+        researchMs = elapsed();
         if (webSearch === 'required' && !evidence) throw new Error('搜索服务未返回可用的联网资料。');
       }
       if (evidence) {
         const { citations, pageRead, coverage } = evidence.result;
         searchResult = { status: 'searched', channel: evidence.channel, citations, pageRead, coverage };
-        if (!retainedReply) updateReply({ webSearch: searchResult });
       }
+      if (searchResult && !retainedReply) updateReply({ webSearch: searchResult });
       let memory = existingMemory;
       if (settings.autoMemory) {
         try {
@@ -546,6 +556,9 @@ export function useChat() {
           ? '当前请求未附网页检索资料。对需要核实的新闻与实时事件，前文助手的说法仅用于理解指代，不能当作证据。缺乏依据时说明无法核实，勿补写姓名、日期、地点、事件细节或引用编号。可根据用户提供的材料说明已知内容。'
           : undefined,
         signal: controller.signal,
+        onSearchProgress: useNativeSearch ? (searching) => {
+          setActiveReply((active) => active?.id === reply.id ? { ...active, searching } : active);
+        } : undefined,
         onContext(context) {
           replyContext = context;
           if (!retainedReply) updateReply({ context });
@@ -579,12 +592,13 @@ export function useChat() {
         if (failure) throw new Error(failure);
       }
       if (!content.trim()) throw new Error('模型没有返回可显示的文字，可以重试。');
+      if (evidence) rememberEvidence(evidence);
       updateReply({ ...generatedReply(), status: 'complete' });
     } catch (cause) {
+      if (researchMs === undefined && (exaPlan || (webSearch !== 'off' && delegatedSearch))) researchMs = elapsed();
       const availableEvidence = evidence ?? (previousEvidence && previousEvidence.expiresAt > Date.now() ? previousEvidence : undefined);
       if (availableEvidence) {
-        setRetryEvidence({ ...availableEvidence, expiresAt: Date.now() + EXA_EVIDENCE_TTL_MS,
-          conversationId, replyId: reply.id, profile, exa, model: settings.model, key, delegateKey });
+        rememberEvidence(availableEvidence);
       }
       const stopped = controller.signal.aborted;
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
@@ -605,11 +619,14 @@ export function useChat() {
       request.current = null;
       setExaProgress((progress) => progress?.phase ? { ...progress, phase: undefined } : progress);
       setRetainedReplyId(undefined);
+      setActiveReply(undefined);
       setBusy(false);
     }
   }
 
-  function prepareReply(messages: ChatMessage[], memory: ConversationMemory | undefined, requestedSearch: ReplySearch, evidence?: SearchEvidence) {
+  function prepareReply(attempt: ChatRoute, messages: ChatMessage[], memory: ConversationMemory | undefined, requestedSearch: ReplySearch, reuse?: RetryEvidence) {
+    const { settings, exaEnabled, exa, searchChannel, searchSource, nativeSearch, delegatedSearch } = attempt;
+    validateSettings(settings);
     let webSearch = requestedSearch;
     let searchFallback: WebSearch | undefined;
     const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
@@ -621,7 +638,7 @@ export function useChat() {
       if (webSearch === 'required') assertWebSearchAvailable(settings, []);
       webSearch = 'off';
     }
-    let context = prepareContext(messages, limitWebSearchInput(settings, useNativeSearch), memory, evidence?.result.evidence);
+    let context = prepareContext(messages, limitWebSearchInput(settings, useNativeSearch), memory, reuse?.result.evidence);
     let exaPlan: (ReturnType<typeof makeExaQuery> & { tokenBudget: number }) | undefined;
     if (exaQuestion) {
       if (webSearch === 'required' && exaUsage) assertExaBudget(exaUsageCount(exaUsage), exa.monthlyLimit);
@@ -647,26 +664,30 @@ export function useChat() {
       }
     }
     assertImageCompatibility(settings, context.messages);
-    return { context, exaPlan, webSearch, searchFallback };
+    return { attempt, context, exaPlan, webSearch, searchFallback, reuse };
   }
 
-  function send(content: string, image?: ImageAttachment, questionMode?: QuestionMode): boolean {
+  function questionSearch(attempt: ChatRoute, message: ChatMessage, preference = attempt.key?.searchPreference) {
+    const enabled = preference ?? Boolean(message.questionMode && QUESTION_MODES[message.questionMode].useSearch);
+    return resolveReplySearch(attempt.searchProvider, attempt.exaEnabled, enabled, message.content);
+  }
+
+  function send({ text: content, image, mode: questionMode, replyToId }: ChatDraft, override?: SearchOverride): boolean {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，发送已暂停以保护旧记录。');
     }
     if (request.current || savingProvider.current || historyOperation.current || (!content.trim() && !image)) {
       return false;
     }
-    validateSettings(settings);
+    const attempt = override ? chatRoute(providers, rememberedModel, override.source) : route;
     const current = latestConversation.current;
     const conversationId = current?.id ?? createId();
     const message: ChatMessage = {
-      id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode,
+      id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode, replyToId,
     };
     const messages = [...(current?.messages ?? []), message];
-    const enabled = searchPreference ?? Boolean(questionMode && QUESTION_MODES[questionMode].useSearch);
-    const search = resolveReplySearch(searchProvider, exaEnabled, enabled, message.content);
-    const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current?.memory, search);
+    const search = questionSearch(attempt, message, override?.preference);
+    const prepared = prepareReply(attempt, messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
       unpublishedId.current = conversationId;
@@ -675,29 +696,59 @@ export function useChat() {
       }));
       setDraftModel(undefined);
     }
-    void generateReply(conversationId, messages, current?.memory, context, webSearch, searchFallback, exaPlan);
+    void generateReply(conversationId, messages, current?.memory, prepared);
     return true;
+  }
+
+  async function reask(options: Reask, selection?: ModelSelection) {
+    if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current) {
+      throw new Error('暂时无法创建分支，请等待当前操作完成后重试。');
+    }
+    const current = latestConversation.current;
+    const summary = latestHistory.current.conversations.find(({ id }) => id === current?.id);
+    if (!current || !summary) throw new Error('请先打开原对话。');
+    const branch = forkQuestion(current, options);
+    const question = branch.messages.at(-1)!;
+    const reuse = options.search === 'evidence' ? reusableEvidence(current) : undefined;
+    if (options.search === 'evidence' && (!reuse || options.text !== undefined || selection || current.messages.at(-2)?.id !== question.id)) {
+      throw new Error('已有网页资料已过期或问题、配置已变更，请重新搜索。');
+    }
+    const attempt = options.search === 'required' && !selection && current.messages.at(-2)?.id === question.id
+      ? retryRoute : chatRoute(providers, selection ?? rememberedModel, reuse?.source);
+    const search = reuse ? 'off' : questionSearch(attempt, question, options.search === 'required' ? 'required' : undefined);
+    if (options.search === 'required' && search === 'off') throw new Error('原问题要求关闭联网，请先编辑问题。');
+    const prepared = prepareReply(attempt, branch.messages, undefined, search, reuse);
+    historyOperation.current = true;
+    try {
+      await persistCurrentState().catch((cause: unknown) => {
+        throw new Error('原对话保存失败，请检查手机存储后重试。', { cause });
+      });
+      unpublishedId.current = branch.id;
+      branch.fork = forkLink(latestHistory.current.conversations, summary.id, question.id);
+      updateConversation(() => branch);
+      void generateReply(branch.id, branch.messages, undefined, prepared);
+    } finally {
+      finishHistoryOperation();
+    }
   }
 
   function retry(mode: ReplyRetryMode = 'ordinary') {
     if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current) {
       return;
     }
-    validateSettings(settings);
     const current = latestConversation.current;
     const lastMessage = current?.messages.at(-1);
-    if (current && lastMessage?.role === 'assistant' && (
-      ['error', 'cancelled'].includes(lastMessage.status) ||
-      (mode === 'search' && lastMessage.status === 'complete' &&
-        (lastMessage.webSearch?.status === 'skipped' || lastMessage.webSearch?.status === 'failed'))
-    )) {
+    if (current && lastMessage?.role === 'assistant' && ['error', 'cancelled'].includes(lastMessage.status)) {
       const messages = current.messages.slice(0, -1);
-      if (messages.at(-1)?.role !== 'user') throw new Error('找不到这条回复对应的原问题，请重新发送。');
+      const question = messages.at(-1);
+      if (question?.role !== 'user') throw new Error('找不到这条回复对应的原问题，请重新发送。');
       const reuse = mode === 'evidence' ? reusableEvidence(current) : undefined;
       if (mode === 'evidence' && !reuse) throw new Error('已有网页资料已过期或配置已更改，请选择重新搜索。');
-      const search = resolveReplySearch(searchProvider, exaEnabled, mode === 'search', '', true);
-      const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current.memory, search, reuse);
-      void generateReply(current.id, messages, current.memory, context, webSearch, searchFallback, exaPlan, reuse, lastMessage);
+      const attempt = reuse ? chatRoute(providers, rememberedModel, reuse.source) : retryRoute;
+      const search = mode === 'search' ? questionSearch(attempt, question, 'required') : 'off';
+      if (mode === 'search' && search === 'off') throw new Error('原问题要求关闭联网，请先编辑问题。');
+      const prepared = prepareReply(attempt, messages, current.memory, search, reuse);
+      void generateReply(current.id, messages, current.memory, prepared, lastMessage);
     }
   }
 
@@ -843,25 +894,25 @@ export function useChat() {
     }));
   }
 
-  function changeSearchPreference(enabled: boolean) {
-    if (!key) return;
-    void persistProviders((state) => {
+  async function changeSearchPreference(enabled: SearchPreference) {
+    if (!key) throw new Error('请先配置聊天 Key。');
+    await persistProviders((state) => {
       const credentials = state.credentials[provider];
       return { ...state, credentials: { ...state.credentials, [provider]: {
         ...credentials, keys: credentials.keys.map((entry) => entry.id === key.id ? { ...entry, searchPreference: enabled } : entry),
       } } };
-    }).catch(() => setError('联网开关保存失败，请重试。'));
+    });
   }
 
   return {
     ready, busy, error, settings, providers, history, secureStorageReady,
-    exa, exaEnabled, exaUsage, exaProgress, keyId, keyLabel: key?.label,
+    exa, exaUsage, exaProgress, keyId, keyLabel: key?.label, activeReply,
     selectedKeyMissing: Boolean(rememberedModel?.keyId && !key),
-    searchPreference, changeSearchPreference, searchChannel, searchProvider, nativeSearchAvailable: Boolean(nativeSearch),
+    searchPreference, changeSearchPreference, searchChannel, searchSource, retryChannel: retryRoute.searchChannel,
     conversation, retainedReplyId, canReuseSearchEvidence: Boolean(reusableEvidence(conversation)),
     configured: Boolean(settings.apiKey && settings.model),
-    saveProvider, storeProviderKey, changeProviderKeyLabel, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, activateModel,
-    send, retry, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
+    saveProvider, storeProviderKey, changeProviderKeyLabel, activateProviderKey, deleteProviderKey, testProviderConnection, getProviderModels, getChatModels, activateModel,
+    send, retry, reask, selectConversation, deleteConversations, searchHistory, renameConversation, exportBackup, importBackup,
     stop: () => {
       request.current?.abort();
       flushStream.current?.();

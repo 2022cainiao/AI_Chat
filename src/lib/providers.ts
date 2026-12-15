@@ -238,7 +238,7 @@ export function restoreProviderState(value: unknown, legacyPreferences: Partial<
         key && typeof key.id === 'string' && typeof key.label === 'string' &&
         typeof key.apiKey === 'string' && Boolean(key.apiKey) && typeof key.baseUrl === 'string')
         .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference, searchSource }) => {
-          const preference = typeof searchPreference === 'boolean' ? searchPreference
+          const preference = typeof searchPreference === 'boolean' || searchPreference === 'required' ? searchPreference
             : exa === undefined ? legacyPreferences[provider] : undefined;
           const source = restoreSearchSource(searchSource);
           return {
@@ -279,7 +279,7 @@ export function restoreProviderState(value: unknown, legacyPreferences: Partial<
   return state;
 }
 
-export function importLegacyProviderKey(state: ProviderState, provider: ProviderId, searchPreference?: boolean): void {
+export function importLegacyProviderKey(state: ProviderState, provider: ProviderId, searchPreference?: ProviderKey['searchPreference']): void {
   const { apiKey, baseUrl, relayWebSearch } = state.profiles[provider];
   if (typeof apiKey === 'string' && apiKey.trim()) {
     state.credentials[provider] = { activeId: 'legacy', keys: [{

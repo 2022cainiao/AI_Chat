@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
@@ -14,20 +14,47 @@ type Props = {
   providers: ProviderConfigView;
   activeModel: ModelSelection;
   busy: boolean;
+  reanswer?: boolean;
+  onGetChatModels: (signal: AbortSignal) => Promise<string[]>;
   onActivate: (selection: ModelSelection) => Promise<void>;
   onSettings: () => void;
   onClose: () => void;
 };
 
-export function ProviderPicker({ visible, providers, activeModel, busy, onActivate, onSettings, onClose }: Props) {
+export function ProviderPicker({ visible, providers, activeModel, busy, reanswer, onGetChatModels, onActivate, onSettings, onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [available, setAvailable] = useState<string[]>();
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const request = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (visible) {
       setError('');
+      setQuery('');
+      setAvailable(undefined);
+      setLoading(false);
     }
+    return () => request.current?.abort();
   }, [visible]);
+
+  async function loadModels() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError('');
+    try {
+      const ids = await onGetChatModels(controller.signal);
+      if (!controller.signal.aborted) setAvailable(ids);
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法获取模型列表。');
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
 
   const models = PROVIDERS.flatMap<ModelSelection & { label: string }>((provider) => {
     const model = providers.profiles[provider].model;
@@ -55,17 +82,37 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={() => { if (!saving) onClose(); }}>
-      <View style={styles.overlay}>
+      <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
         <Pressable accessibilityLabel="关闭模型切换" style={StyleSheet.absoluteFill} onPress={onClose} disabled={saving} />
         <SafeAreaView edges={['bottom']} style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>切换模型和 Key</Text>
+            <Text style={styles.title}>{reanswer ? '换模型回答' : '切换模型和 Key'}</Text>
             <Pressable style={styles.close} accessibilityLabel="关闭模型选择" onPress={onClose} disabled={saving}>
               <Ionicons name="close" size={22} color={colors.text} />
             </Pressable>
           </View>
           {busy ? <Text style={styles.hint}>正在生成回复，请先停止生成再切换。</Text> : null}
-          <ScrollView style={styles.choices}>
+          {reanswer ? <Text style={styles.hint}>点选后将把原问题和此前的上下文发给所选模型，按该 Key 的联网设置在新分支中回答。</Text> : null}
+          {reanswer && activeModel.keyId ? (
+            <Pressable style={styles.settings} disabled={busy || saving || loading} onPress={available ? () => setAvailable(undefined) : loadModels}>
+              {loading ? <ActivityIndicator color={colors.primary} /> : <Ionicons name={available ? 'arrow-back' : 'list'} size={18} color={colors.primary} />}
+              <Text style={styles.settingsText}>{available ? '返回已保存的模型和 Key' : '获取当前 Key 的其他模型'}</Text>
+            </Pressable>
+          ) : null}
+          {reanswer && available ? <>
+            <TextInput accessibilityLabel="搜索模型" style={styles.input} value={query} onChangeText={setQuery}
+              autoCapitalize="none" autoCorrect={false} placeholder="搜索模型 ID" placeholderTextColor={colors.muted} />
+            <FlatList style={styles.choices} keyboardShouldPersistTaps="handled" keyExtractor={(id) => id}
+              data={available.filter((id) => id.toLowerCase().includes(query.trim().toLowerCase()))}
+              ListEmptyComponent={<Text style={styles.hint}>没有匹配的模型。</Text>}
+              renderItem={({ item }) => (
+                <Pressable accessibilityRole="button" style={[styles.row, item === activeModel.model && styles.selected]}
+                  onPress={() => activate({ ...activeModel, model: item })} disabled={busy || saving}>
+                  <Text style={styles.name}>{item}</Text>
+                </Pressable>
+              )}
+            />
+          </> : <ScrollView style={styles.choices}>
           {models.map(({ provider, model, keyId, label }) => {
             const configured = Boolean(keyId && model);
             const selected = configured && activeModel.provider === provider && activeModel.model === model && activeModel.keyId === keyId;
@@ -73,7 +120,7 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
               <Pressable
                 key={JSON.stringify([provider, model, keyId])} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${label} ${model}`}
                 accessibilityRole="radio" aria-checked={selected}
-                disabled={busy || saving || !configured}
+                disabled={busy || saving || loading || !configured}
                 style={[styles.row, selected && styles.selected, !configured && styles.unconfigured]}
                 onPress={() => activate({ provider, model, keyId })}
               >
@@ -86,7 +133,7 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
               </Pressable>
             );
           })}
-          </ScrollView>
+          </ScrollView>}
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
           {saving ? <ActivityIndicator style={styles.loader} color={colors.primary} /> : null}
           <Pressable style={styles.settings} accessibilityLabel="管理服务商和模型" onPress={onSettings} disabled={saving}>
@@ -94,7 +141,7 @@ export function ProviderPicker({ visible, providers, activeModel, busy, onActiva
             <Text style={styles.settingsText}>管理服务商和模型</Text>
           </Pressable>
         </SafeAreaView>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -103,6 +150,7 @@ const styles = StyleSheet.create({
   overlay: { flex: 1, backgroundColor: '#1B26225C', justifyContent: 'flex-end' },
   sheet: { maxHeight: '85%', paddingHorizontal: 22, paddingTop: 16, backgroundColor: colors.background, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
   choices: { flexGrow: 0, flexShrink: 1, marginTop: 8 },
+  input: { minHeight: 44, paddingHorizontal: 12, backgroundColor: colors.surface, borderRadius: 12, fontSize: 15, color: colors.text },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   title: { fontFamily: fonts.semibold, color: colors.text, fontSize: 20 },
   close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },

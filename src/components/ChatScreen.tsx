@@ -10,8 +10,11 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { pickImage, removeImage } from '../services/images';
 import { colors, fonts } from '../theme';
-import { PROVIDER_NAMES } from '../lib/providers';
-import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings, ReplyRetryMode, WebSearchChannel } from '../types';
+import { PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
+import type { ChatMessage, Conversation, ProviderId, ProviderSettings, ReplyRetryMode, SearchOverride, SearchPreference, SearchSource, WebSearchChannel } from '../types';
+import type { Reask } from '../lib/chat-turns';
+import type { SearchOption } from '../lib/chat-route';
+import { ReaskSheet, SearchPicker } from './ChatActions';
 import { mergeChatDraft } from '../lib/chat-drafts';
 import type { ChatDraft } from '../lib/chat-drafts';
 import { ProviderIcon } from './ProviderIcon';
@@ -19,7 +22,7 @@ import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
 import { FEATURED_QUESTION_MODES, QUESTION_MODE_GROUPS, QUESTION_MODES } from '../lib/question-modes';
 import type { QuestionMode } from '../lib/question-modes';
-import { limitWebSearchInput, WEB_SEARCH_CHANNEL_NAMES } from '../lib/web-search';
+import { getWebSearchEndpoint, limitWebSearchInput, WEB_SEARCH_CHANNEL_NAMES } from '../lib/web-search';
 import type { SearchSettings } from '../lib/web-search';
 import { resolveReplySearch } from '../lib/search-intent';
 import type { ExaProgress } from '../lib/exa-research';
@@ -36,21 +39,28 @@ type Props = {
   settings: SearchSettings & Pick<ProviderSettings, 'inputBudgetTokens' | 'autoMemory'>;
   exa?: { used: number | null; limit: number };
   exaProgress?: ExaProgress & { replyId: string };
-  searchPreference?: boolean;
+  searchPreference?: SearchPreference;
   searchChannel?: WebSearchChannel;
-  searchProvider: ProviderId;
-  nativeSearchAvailable: boolean;
+  retryChannel?: WebSearchChannel;
+  searchSource: SearchSource;
+  keyId?: string;
+  delegates: SearchOption[];
+  activeReply?: { id: string; startedAt: number; channel?: WebSearchChannel; searching?: boolean };
+  versions: Map<string, string[]>;
+  initialQuestionId?: string;
+  onVersion: (id: string, questionId: string) => void;
+  onReask: (options: Reask) => Promise<void>;
   reopenChat: number;
   busy: boolean;
   retainedReplyId?: string;
   canReuseSearchEvidence: boolean;
   error: string;
   onSettings: () => void;
-  onModels: () => void;
+  onModels: (questionId?: string) => void;
   onHistory: () => void;
   onDismissError: () => void;
-  onSearchPreferenceChange: (enabled: boolean) => void;
-  onSend: (text: string, image?: ImageAttachment, mode?: QuestionMode) => boolean;
+  onSearchPreferenceChange: (enabled: SearchPreference) => Promise<void>;
+  onSend: (draft: ChatDraft, override?: SearchOverride) => boolean;
   onStop: () => void;
   onRetry: (mode?: ReplyRetryMode) => void;
 };
@@ -65,6 +75,51 @@ const INPUT_LINE_HEIGHT = 26;
 const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0 };
 const FOLLOW_LATEST_MESSAGE = { ...KEEP_VISIBLE_MESSAGE, autoscrollToTopThreshold: LATEST_MESSAGE_DISTANCE };
 const EMPTY_DRAFT: ChatDraft = { text: '' };
+
+function duration(ms: number) {
+  return `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+function ReplyTimer({ startedAt, channel, searching }: NonNullable<Props['activeReply']>) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const phase = searching === undefined ? '' : searching ? '正在搜索网页 · ' : '正在整理回复 · ';
+  return <Text style={styles.messageModel}>{channel ? `${WEB_SEARCH_CHANNEL_NAMES[channel]} · ` : ''}{phase}已用 {Math.max(0, Math.floor((now - startedAt) / 1000))} 秒</Text>;
+}
+
+function QuotePreview({ message, onRemove }: { message: ChatMessage; onRemove?: () => void }) {
+  return (
+    <View style={styles.quote}>
+      <Text style={[styles.messageModel, styles.flex]} numberOfLines={2}>
+        {message.role === 'user' ? '我' : message.model || '助手'} · {message.image ? '[图片] ' : ''}{message.content}
+      </Text>
+      {onRemove ? (
+        <Pressable accessibilityLabel="取消引用" hitSlop={10} onPress={onRemove}>
+          <Ionicons name="close-circle" size={21} color={colors.muted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function Versions({ ids, activeId, onVersion }: { ids: string[]; activeId: string; onVersion: (id: string) => void }) {
+  const index = ids.indexOf(activeId);
+  if (ids.length < 2 || index < 0) return null;
+  return (
+    <View style={styles.versionRow}>
+      <Pressable style={styles.versionButton} accessibilityLabel="上一个分支" disabled={!index} onPress={() => onVersion(ids[index - 1])}>
+        <Ionicons name="chevron-back" size={16} color={index ? colors.primary : colors.border} />
+      </Pressable>
+      <Text style={styles.messageModel}>分支 {index + 1}/{ids.length}</Text>
+      <Pressable style={styles.versionButton} accessibilityLabel="下一个分支" disabled={!ids[index + 1]} onPress={() => onVersion(ids[index + 1])}>
+        <Ionicons name="chevron-forward" size={16} color={ids[index + 1] ? colors.primary : colors.border} />
+      </Pressable>
+    </View>
+  );
+}
 
 function QuestionModeOptions({ modes, selected, onSelect }: {
   modes: readonly QuestionMode[];
@@ -178,23 +233,35 @@ export function ChatScreen(props: Props) {
   const [contentHeight, setContentHeight] = useState(0);
   const [contextPreview, setContextPreview] = useState('');
   const [modePickerOpen, setModePickerOpen] = useState(false);
-  const [searchHelp, setSearchHelp] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [action, setAction] = useState<{ question: ChatMessage; editing: boolean }>();
   const [actionError, setActionError] = useState('');
   const [showLatest, setShowLatest] = useState(false);
   const mounted = useRef(true);
-  const { text, image, mode } = draft;
+  const { text, image, mode, replyToId } = draft;
+  const owner = draft.search?.owner;
+  const temporary = owner && owner.keyId === props.keyId && owner.provider === props.provider && owner.model === model
+    ? draft.search?.override : undefined;
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
-  const usingExa = exa !== undefined;
-  const { searchChannel, searchProvider, nativeSearchAvailable } = props;
-  const searchAvailable = configured && Boolean(searchChannel);
-  const searchLabel = searchChannel ? `${WEB_SEARCH_CHANNEL_NAMES[searchChannel]} 按需联网` : '联网搜索';
-  const searchEnabled = searchPreference ?? selectedMode?.useSearch ?? false;
+  const source = temporary?.source ?? props.searchSource;
+  const usingExa = source === 'exa';
+  const searchProvider = typeof source === 'object' ? source.provider : props.provider;
+  const nativeSearchAvailable = source === 'current' && Boolean(getWebSearchEndpoint(settings));
+  const delegate = typeof source === 'object' ? props.delegates.find((item) => sameSearchSource(item.source, source)) : undefined;
+  const searchAvailable = configured && (usingExa ? Boolean(exa) : nativeSearchAvailable || Boolean(delegate));
+  const defaultPreference = searchPreference ?? selectedMode?.useSearch ?? false;
+  const searchEnabled = temporary?.preference ?? defaultPreference;
+  const sourceLabel = delegate?.label.split(' · ')[0] ?? (usingExa ? 'Exa'
+    : getWebSearchEndpoint(settings)?.relay ? WEB_SEARCH_CHANNEL_NAMES.relay : PROVIDER_NAMES[props.provider]);
+  const searchLabel = searchEnabled ? `${sourceLabel} · ${searchEnabled === 'required' ? '强制' : '智能'}` : '联网关闭';
   const replySearch = resolveReplySearch(searchProvider, usingExa, searchEnabled, text);
-  const exaRemaining = exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
+  const exaRemaining = !usingExa || exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
   const hasMessages = Boolean(conversation?.messages.length);
   // The latest message is at offset zero, even before older rows are measured.
   const messages = useMemo(() => conversation?.messages.slice().reverse() ?? [], [conversation?.messages]);
+  const byId = useMemo(() => new Map(messages.map((item) => [item.id, item])), [messages]);
+  const quote = replyToId ? byId.get(replyToId) : undefined;
 
   const { width, fontScale } = useWindowDimensions();
   const minInputHeight = INPUT_VERTICAL_PADDING + Math.ceil(INPUT_LINE_HEIGHT * Math.max(1, fontScale));
@@ -203,6 +270,9 @@ export function ChatScreen(props: Props) {
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
   const awayFromLatest = useRef(false);
+  const initialQuestion = useRef(props.initialQuestionId);
+  const scrollRetry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scrollAttempts = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -212,15 +282,21 @@ export function ChatScreen(props: Props) {
   }, []);
 
   useEffect(() => {
-    list.current?.scrollToOffset({ offset: 0, animated: false });
-    awayFromLatest.current = false;
-    setShowLatest(false);
+    const questionId = initialQuestion.current;
+    const index = questionId ? messages.findIndex((message) => message.id === questionId) : -1;
+    if (index > 1) {
+      list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.8 });
+    } else {
+      jumpToLatest(false);
+    }
+    initialQuestion.current = undefined;
+    return () => clearTimeout(scrollRetry.current);
   }, [props.reopenChat]);
 
   useEffect(() => {
-    setSearchHelp(false);
+    setSearchOpen(false);
     setActionError('');
-  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, searchChannel]);
+  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, props.keyId, props.searchSource, props.delegates]);
 
   useEffect(() => {
     if (busy || (!text.trim() && !image)) {
@@ -230,7 +306,7 @@ export function ChatScreen(props: Props) {
     const timer = setTimeout(() => {
       try {
         const nextMessage: ChatMessage = {
-          id: 'draft', role: 'user', content: text.trim(), image, status: 'complete',
+          id: 'draft', role: 'user', content: text.trim(), image, status: 'complete', replyToId,
         };
         setContextPreview(contextNotice(
           prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, nativeSearchAvailable && replySearch !== 'off'), conversation?.memory).summary,
@@ -241,7 +317,7 @@ export function ChatScreen(props: Props) {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, nativeSearchAvailable, replySearch]);
+  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, nativeSearchAvailable, replySearch, replyToId]);
 
   function updateDraft(update: Partial<ChatDraft> | null) {
     const next = update === null ? EMPTY_DRAFT : mergeChatDraft(currentDraft.current, update);
@@ -294,12 +370,9 @@ export function ChatScreen(props: Props) {
 
   function toggleSearch() {
     setActionError('');
-    if (searchAvailable || searchEnabled) {
-      props.onSearchPreferenceChange(!searchEnabled);
-      setSearchHelp(false);
-    } else {
-      setSearchHelp((visible) => !visible);
-    }
+    Keyboard.dismiss();
+    if (configured) setSearchOpen(true);
+    else props.onSettings();
   }
 
   function send() {
@@ -309,7 +382,7 @@ export function ChatScreen(props: Props) {
       return;
     }
     try {
-      if (props.onSend(text, image, mode)) {
+      if (props.onSend(draft, temporary)) {
         updateDraft(null);
         setContentHeight(0);
         setModePickerOpen(false);
@@ -321,6 +394,7 @@ export function ChatScreen(props: Props) {
   }
 
   function jumpToLatest(animated: boolean) {
+    clearTimeout(scrollRetry.current);
     list.current?.scrollToOffset({ offset: 0, animated });
     if (!animated) {
       awayFromLatest.current = false;
@@ -349,7 +423,7 @@ export function ChatScreen(props: Props) {
           </Pressable>
           <View style={styles.headerTitle}>
             <Text style={styles.brand}>AI Chat</Text>
-            <Pressable style={styles.modelButton} onPress={props.onModels}
+            <Pressable style={styles.modelButton} onPress={() => props.onModels()}
               accessibilityLabel={`切换模型或 API Key${configured && props.keyLabel ? `，当前使用 ${props.keyLabel}` : ''}`}>
               <ProviderIcon provider={props.provider} size={14} />
               <View style={styles.modelDetails}>
@@ -380,6 +454,12 @@ export function ChatScreen(props: Props) {
         <View style={styles.flex}>
           <FlatList
             ref={list} data={messages} keyExtractor={(item) => item.id}
+            onScrollToIndexFailed={({ index, averageItemLength }) => {
+              if (scrollAttempts.current++ >= 4) return;
+              list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
+              scrollRetry.current = setTimeout(() => list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.8 }), 120);
+            }}
+            onScrollBeginDrag={() => clearTimeout(scrollRetry.current)}
             inverted={hasMessages}
             maintainVisibleContentPosition={hasMessages && Platform.OS !== 'web'
               ? (showLatest ? KEEP_VISIBLE_MESSAGE : FOLLOW_LATEST_MESSAGE) : undefined}
@@ -415,7 +495,12 @@ export function ChatScreen(props: Props) {
                 ) : null}
               </View>
             }
-            renderItem={({ item, index }) => (
+            renderItem={({ item, index }) => {
+              const reference = item.replyToId ? byId.get(item.replyToId) : undefined;
+              const question = item.role === 'user' ? item : messages[index + 1];
+              const canReask = !busy && !picking && question?.role === 'user' && question.status === 'complete';
+              const versions = item.role === 'assistant' && question ? props.versions.get(question.id) : undefined;
+              return (
               <View style={[styles.messageRow, item.role === 'user' && styles.userRow]}>
                 {item.role === 'assistant' ? (
                   <View style={styles.avatar}>
@@ -426,9 +511,16 @@ export function ChatScreen(props: Props) {
                   {item.role === 'assistant' && item.provider && item.model ? (
                     <Text style={styles.messageModel}>{PROVIDER_NAMES[item.provider]} · {item.model}</Text>
                   ) : null}
+                  {props.activeReply?.id === item.id ? <ReplyTimer {...props.activeReply} />
+                    : item.elapsedMs !== undefined ? <Text style={styles.messageModel}>
+                      {item.researchMs !== undefined ? `检索 ${duration(item.researchMs)} · ` : ''}总计 {duration(item.elapsedMs)}
+                    </Text> : null}
+                  {reference ? <QuotePreview message={reference} /> : null}
                   {item.questionMode ? <Text style={styles.messageModel}>{QUESTION_MODES[item.questionMode].label}</Text> : null}
                   {props.exaProgress?.replyId === item.id ? <ExaSearchActivity progress={props.exaProgress} /> : null}
-                  {item.webSearch && !(props.exaProgress?.replyId === item.id && props.exaProgress.phase && item.webSearch.status === 'pending')
+                  {item.webSearch && !(item.webSearch.status === 'pending' && (item.content ||
+                    (props.exaProgress?.replyId === item.id && props.exaProgress.phase) ||
+                    (props.activeReply?.id === item.id && props.activeReply.searching !== undefined)))
                     ? <Text style={styles.messageModel}>{webSearchLabel(item)}</Text> : null}
                   {props.retainedReplyId === item.id && !props.exaProgress?.phase ? (
                     <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText} accessibilityLiveRegion="polite">正在重试此回复…</Text></View>
@@ -456,14 +548,33 @@ export function ChatScreen(props: Props) {
                     <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText}>正在思考…</Text></View>
                   ) : null}
                   {item.error ? <Text selectable style={styles.messageError}>{item.error}</Text> : null}
-                  {item.role === 'assistant' && item.status !== 'streaming' && item.content.trim() ? (
-                    <CopyReplyButton content={item.content} onError={setActionError} />
-                  ) : null}
-                  {!busy && index === 0 && item.role === 'assistant' && item.status === 'complete' &&
-                    (item.webSearch?.status === 'skipped' || item.webSearch?.status === 'failed') && searchAvailable ? (
-                    <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
-                      <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>联网重试</Text>
-                    </Pressable>
+                  {item.status !== 'streaming' ? (
+                    <View style={styles.retryActions}>
+                      {item.role === 'assistant' && item.content.trim() ? (
+                        <CopyReplyButton content={item.content} onError={setActionError} />
+                      ) : null}
+                      {item.status === 'complete' ? (
+                        <Pressable accessibilityRole="button" accessibilityLabel="引用这条消息" style={styles.copyReply} onPress={() => {
+                          updateDraft({ replyToId: item.id });
+                          input.current?.focus();
+                        }}>
+                          <Ionicons name="return-down-forward-outline" size={16} color={colors.primary} />
+                          <Text style={styles.retryText}>引用</Text>
+                        </Pressable>
+                      ) : null}
+                      {canReask ? (
+                        <Pressable accessibilityRole="button" style={styles.copyReply} onPress={() => {
+                          Keyboard.dismiss();
+                          setAction({ question, editing: item.role === 'user' });
+                        }}>
+                          <Ionicons name={item.role === 'user' ? 'create-outline' : 'refresh'} size={16} color={colors.primary} />
+                          <Text style={styles.retryText}>{item.role === 'user' ? '编辑' : '重新回答'}</Text>
+                        </Pressable>
+                      ) : null}
+                      {versions && conversation && !busy && !picking ? (
+                        <Versions ids={versions} activeId={conversation.id} onVersion={(id) => props.onVersion(id, question.id)} />
+                      ) : null}
+                    </View>
                   ) : null}
                   {!busy && index === 0 && ['error', 'cancelled'].includes(item.status) ? (
                     <View style={styles.retryActions}>
@@ -475,16 +586,17 @@ export function ChatScreen(props: Props) {
                       <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
                         <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>{item.webSearch ? '普通重试' : '重试'}</Text>
                       </Pressable>
-                      {item.webSearch && searchAvailable ? (
+                      {item.webSearch && props.retryChannel ? (
                         <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
-                          <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>{props.canReuseSearchEvidence ? '重新搜索' : '联网重试'}</Text>
+                          <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>{props.canReuseSearchEvidence ? '重新搜索' : '联网重试'} · {WEB_SEARCH_CHANNEL_NAMES[props.retryChannel]}</Text>
                         </Pressable>
                       ) : null}
                     </View>
                   ) : null}
                 </View>
               </View>
-            )}
+              );
+            }}
           />
           {hasMessages && showLatest ? (
             <Pressable accessibilityRole="button" accessibilityLabel="回到最新消息" style={styles.latestButton} onPress={() => jumpToLatest(!busy)}>
@@ -497,6 +609,7 @@ export function ChatScreen(props: Props) {
           {contextPreview ? <Text accessibilityRole="alert" style={styles.contextPreview}>{contextPreview}</Text> : null}
           {selectedMode && !text && !image ? <Text style={styles.promptExample}>{selectedMode.example}</Text> : null}
           <View style={[styles.composer, inputFocused && styles.composerFocused]}>
+            {quote ? <QuotePreview message={quote} onRemove={() => updateDraft({ replyToId: undefined })} /> : null}
             {image ? (
               <View style={styles.attachment}>
                 <Pressable onPress={() => setPreview(image.uri)}><Image source={{ uri: image.uri }} style={styles.attachmentImage} /></Pressable>
@@ -505,8 +618,8 @@ export function ChatScreen(props: Props) {
               </View>
             ) : null}
             <View style={styles.inputRow}>
-              <Pressable style={styles.imageButton} accessibilityLabel="从相册选择图片" onPress={chooseImage} disabled={busy || picking}>
-                {picking ? <ActivityIndicator size="small" color={colors.muted} /> : <Ionicons name="image-outline" size={22} color={busy ? colors.border : colors.muted} />}
+              <Pressable style={styles.imageButton} accessibilityLabel="从相册选择图片" onPress={chooseImage} disabled={picking}>
+                {picking ? <ActivityIndicator size="small" color={colors.muted} /> : <Ionicons name="image-outline" size={22} color={colors.muted} />}
               </Pressable>
               <TextInput
                 ref={input}
@@ -521,8 +634,8 @@ export function ChatScreen(props: Props) {
                 onContentSizeChange={({ nativeEvent }) => {
                   setContentHeight(Math.min(150, nativeEvent.contentSize.height));
                 }}
-                placeholder="输入问题" placeholderTextColor={colors.muted}
-                editable={!busy} accessibilityLabel="聊天消息" maxLength={32000}
+                placeholder={busy ? '可先输入下一条问题' : '输入问题'} placeholderTextColor={colors.muted}
+                accessibilityLabel="聊天消息" maxLength={32000}
                 onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
                 selectionColor={colors.primary}
               />
@@ -538,24 +651,27 @@ export function ChatScreen(props: Props) {
           <View style={styles.composerFooter}>
             {hasMessages || mode ? (
               <Pressable accessibilityRole="button" accessibilityLabel={selectedMode ? `提问场景，当前为${selectedMode.label}` : '选择提问场景'}
-                style={[styles.searchToggle, mode && styles.searchActive]} disabled={busy} onPress={openModePicker}>
+                style={[styles.searchToggle, mode && styles.searchActive]} onPress={openModePicker}>
                 <Ionicons name="options-outline" size={17} color={colors.primary} />
                 <Text style={styles.searchText}>{selectedMode?.label ?? '提问场景'}</Text>
               </Pressable>
             ) : null}
             <Pressable
-              accessibilityRole="switch" accessibilityLabel={searchEnabled && searchAvailable ? searchLabel : '联网搜索'} accessibilityState={{ checked: searchEnabled, disabled: busy }}
+              accessibilityRole="button" accessibilityLabel={`选择联网模式，当前${searchLabel}`} accessibilityState={{ disabled: busy }}
               style={[styles.searchToggle, searchEnabled && searchAvailable && styles.searchActive]} disabled={busy}
               onPress={toggleSearch}
             >
               <Ionicons name="globe-outline" size={17} color={searchAvailable ? colors.primary : colors.muted} />
-              <Text style={[styles.searchText, !searchAvailable && styles.footer]}>
-                {searchEnabled && !searchAvailable ? '联网暂不可用' : searchEnabled ? searchLabel : '联网搜索'}
+              <Text numberOfLines={1} style={[styles.searchText, !searchAvailable && styles.footer]}>
+                {temporary ? '本次 · ' : ''}{searchEnabled && !searchAvailable ? '联网暂不可用' : searchLabel}
               </Text>
+              <Ionicons name="chevron-down" size={12} color={colors.muted} />
             </Pressable>
             <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
-              {searchHelp && !searchAvailable
-                ? (configured ? '请在 API 配置中选择可用的联网搜索来源。' : '请先配置聊天模型和 API Key。')
+              {quote?.role === 'assistant' && delegate && replySearch !== 'off'
+                ? '委托搜索会附上脱敏的引用摘录。'
+                : searchEnabled && replySearch === 'off'
+                ? '本次将直接回答。'
                 : replySearch !== 'off' && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。'
                   : replySearch !== 'off' && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
                     : 'AI 可能会出错，请核实重要信息。'}
@@ -563,6 +679,31 @@ export function ChatScreen(props: Props) {
           </View>
         </View>
       </KeyboardAvoidingView>
+
+      {searchOpen ? (
+        <SearchPicker selected={temporary} defaults={{ preference: defaultPreference, source: props.searchSource }}
+          choices={[
+            { source: 'current', label: '当前聊天模型', available: Boolean(getWebSearchEndpoint(settings)) },
+            { source: 'exa', label: 'Exa', available: Boolean(exa) },
+            ...props.delegates,
+          ]}
+          onApply={(override) => {
+            updateDraft({ search: override ? { override, owner: { provider: props.provider, keyId: props.keyId, model } } : undefined });
+            setSearchOpen(false);
+          }}
+          onClose={() => setSearchOpen(false)}
+          onSave={props.onSearchPreferenceChange}
+          onSettings={() => { setSearchOpen(false); props.onSettings(); }}
+        />
+      ) : null}
+      {action ? (
+        <ReaskSheet {...action} model={model} searchChannel={messages[1]?.id === action.question.id ? props.retryChannel : props.searchChannel}
+          canReuse={props.canReuseSearchEvidence && messages[1]?.id === action.question.id}
+          onReask={props.onReask}
+          onModels={() => { setAction(undefined); props.onModels(action.question.id); }}
+          onClose={() => setAction(undefined)}
+        />
+      ) : null}
 
       <Modal visible={modePickerOpen} animationType="slide" onRequestClose={() => setModePickerOpen(false)}>
         <SafeAreaView style={styles.page}>
@@ -641,6 +782,9 @@ const styles = StyleSheet.create({
   assistantBubble: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 6, flexShrink: 1 },
   messageText: { fontFamily: fonts.regular, fontSize: 16, lineHeight: 28, color: colors.text },
   messageModel: { fontFamily: fonts.medium, fontSize: 11, lineHeight: 17, color: colors.muted },
+  quote: { flexDirection: 'row', alignItems: 'center', gap: 8, borderLeftWidth: 3, borderLeftColor: colors.primary, padding: 8, minWidth: 130, backgroundColor: colors.inset, borderRadius: 6 },
+  versionRow: { flexDirection: 'row', alignItems: 'center' },
+  versionButton: { width: 36, height: 44, alignItems: 'center', justifyContent: 'center' },
   searchActivity: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start', minHeight: 36 },
   contextNotice: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, backgroundColor: colors.background, borderRadius: 8, padding: 8 },
   contextPreview: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, paddingHorizontal: 8, paddingBottom: 8 },
@@ -668,9 +812,9 @@ const styles = StyleSheet.create({
   attachmentHint: { fontFamily: fonts.regular, color: colors.muted, fontSize: 11, marginTop: 5 },
   composerFooter: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 },
   footer: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted },
-  searchToggle: { minHeight: 44, paddingHorizontal: 8, flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 12 },
+  searchToggle: { minHeight: 44, maxWidth: '100%', paddingHorizontal: 8, flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 12 },
   searchActive: { backgroundColor: colors.primarySoft },
-  searchText: { fontFamily: fonts.medium, fontSize: 12, color: colors.primary },
+  searchText: { flexShrink: 1, fontFamily: fonts.medium, fontSize: 12, color: colors.primary },
   searchHelp: { flexGrow: 1, flexBasis: 120, fontFamily: fonts.regular, fontSize: 11, color: colors.muted, paddingHorizontal: 4, paddingVertical: 4 },
   preview: { flex: 1, backgroundColor: colors.overlay },
   previewClose: { alignSelf: 'flex-end', padding: 20 },

@@ -1,6 +1,7 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage, ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
 import { isFollowUp, referencedTurns } from './context';
+import { quotedTurn } from './chat-turns';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
 import { SEARCH_COVERAGE_GUIDANCE } from './search-intent';
@@ -215,14 +216,18 @@ export function buildDelegatedSearchQuery(messages: ChatMessage[], apiKeys: read
   if (question.length > 2000) throw new Error('联网搜索问题过长，请缩短至 2,000 字符以内。');
 
   const history = messages.slice(0, -1);
-  const referenced = referencedTurns(history, question).map(([user]) => user);
+  const quote = quotedTurn(history, messages.at(-1));
+  const referenced = quote.length ? quote.filter(({ role }) => role === 'user') : referencedTurns(history, question).map(([user]) => user);
   const shortSubject = /^[\p{L}\p{N}· -]{1,12}呢[？?。！!]*$/u.test(question) &&
     !/什么|多少|哪|怎么|几场|几时|今天|明天|昨天|最新/u.test(question);
   const followUp = isFollowUp(question) || shortSubject || COVERAGE_FOLLOW_UP.test(question);
-  const related = followUp && !referenced.length ? history.filter(({ role }) => role === 'user') : referenced;
+  const related = followUp && !quote.length && !referenced.length ? history.filter(({ role }) => role === 'user') : referenced;
   const recentUserQuestions = [...new Set(related.slice(-3).map(({ content }) =>
     redactSecrets(content, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '')))].filter(Boolean);
-  return { question, ...(recentUserQuestions.length ? { recentUserQuestions } : {}) };
+  const target = quote.at(-1);
+  const quotedAssistant = target?.role === 'assistant'
+    ? redactSecrets(target.content, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '') : '';
+  return { question, ...(recentUserQuestions.length ? { recentUserQuestions } : {}), ...(quotedAssistant ? { quotedAssistant } : {}) };
 }
 
 export function packDelegatedSearch(
@@ -390,6 +395,7 @@ export async function readWebSearchResponse(
     deferTextUntilFinal?: boolean;
     signal: AbortSignal;
     onDelta: (text: string) => void;
+    onSearchProgress?: (active: boolean) => void;
     onDeferredText?: (content: string) => void;
     onResult: (result: ReturnType<typeof parseWebSearchResult>) => void;
   },
@@ -425,6 +431,7 @@ export async function readWebSearchResponse(
               : typeof event.output_index === 'number' ? event.output_index : '';
             const completed = event.type === 'response.web_search_call.completed';
             searchCalls.set(key, completed || searchCalls.get(key) === true);
+            options.onSearchProgress?.([...searchCalls.values()].includes(false));
             break;
           }
           case 'response.completed':

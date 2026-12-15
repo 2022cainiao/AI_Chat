@@ -80,7 +80,8 @@ export async function writeRestoredBackup(
       await prepareConversation(conversation, batchId);
       const { id, title, updatedAt, messages } = conversation;
       await writeReadableRecord(store, conversationKey(id), JSON.stringify(conversation));
-      restored.push({ id, title, updatedAt, messageCount: messages.length, backupSource: item.source });
+      restored.push({ id, title, updatedAt, messageCount: messages.length, backupSource: item.source,
+        ...(conversation.fork ? { fork: conversation.fork } : {}) });
     }
     next = { ...history, conversations: [...restored, ...history.conversations] };
     publishing = true;

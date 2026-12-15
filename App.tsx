@@ -17,6 +17,8 @@ import { useChat } from './src/hooks/useChat';
 import { getChatScreenKey, removeChatDrafts, saveChatDraft } from './src/lib/chat-drafts';
 import type { ChatDraftStore } from './src/lib/chat-drafts';
 import { getProviderConfigView } from './src/lib/providers';
+import { answerVersions } from './src/lib/chat-turns';
+import { delegateOptions } from './src/lib/chat-route';
 import { exaUsageCount } from './src/lib/exa-usage';
 import { removeImage } from './src/services/images';
 import { colors } from './src/theme';
@@ -36,6 +38,8 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reopenChat, setReopenChat] = useState(0);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [reaskId, setReaskId] = useState<string>();
+  const [versionTarget, setVersionTarget] = useState<{ id: string; questionId: string }>();
   const drafts = useRef<ChatDraftStore>(new Map());
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
@@ -43,6 +47,11 @@ export default function App() {
 
   const ready = chat.ready && (fontsLoaded || Boolean(fontError));
   const draftKey = chat.history.activeId;
+  const versions = useMemo(() => draftKey ? answerVersions(chat.history.conversations, draftKey) : new Map<string, string[]>(),
+    [chat.history.conversations, draftKey]);
+  const delegates = useMemo(() => chat.keyId
+    ? delegateOptions(providerConfigs, chat.settings.provider, chat.keyId, chat.searchSource) : [],
+  [providerConfigs, chat.settings.provider, chat.keyId, chat.searchSource]);
 
   async function deleteConversations(ids: readonly string[]) {
     const result = await chat.deleteConversations(ids);
@@ -73,19 +82,29 @@ export default function App() {
           selectedKeyMissing={chat.selectedKeyMissing}
           provider={chat.settings.provider}
           settings={chatConfig}
-          exa={chat.exaEnabled ? { used: exaUsed, limit: chat.exa.monthlyLimit } : undefined}
+          exa={chat.exa.apiKey ? { used: exaUsed, limit: chat.exa.monthlyLimit } : undefined}
           exaProgress={chat.exaProgress?.conversationId === chat.conversation?.id ? chat.exaProgress : undefined}
           reopenChat={reopenChat}
           searchPreference={chat.searchPreference}
           searchChannel={chat.searchChannel}
-          searchProvider={chat.searchProvider}
-          nativeSearchAvailable={chat.nativeSearchAvailable}
+          retryChannel={chat.retryChannel}
+          searchSource={chat.searchSource}
+          delegates={delegates}
+          keyId={chat.keyId}
+          activeReply={chat.activeReply}
+          versions={versions}
+          initialQuestionId={versionTarget?.id === draftKey ? versionTarget.questionId : undefined}
+          onVersion={(id, questionId) => {
+            setVersionTarget({ id, questionId });
+            void chat.selectConversation(id);
+          }}
+          onReask={chat.reask}
           busy={chat.busy}
           retainedReplyId={chat.retainedReplyId}
           canReuseSearchEvidence={chat.canReuseSearchEvidence}
           error={chat.error}
           onSettings={() => setSettingsOpen(true)}
-          onModels={() => setModelsOpen(true)}
+          onModels={(questionId) => { setReaskId(questionId); setModelsOpen(true); }}
           onHistory={() => setHistoryOpen(true)}
           onDismissError={chat.dismissError}
           onSearchPreferenceChange={chat.changeSearchPreference}
@@ -114,7 +133,9 @@ export default function App() {
           providers={providerConfigs}
           activeModel={{ provider: chat.settings.provider, model: chat.settings.model, keyId: chat.keyId }}
           busy={chat.busy}
-          onActivate={chat.activateModel}
+          reanswer={Boolean(reaskId)}
+          onGetChatModels={chat.getChatModels}
+          onActivate={reaskId ? (selection) => chat.reask({ questionId: reaskId }, selection) : chat.activateModel}
           onClose={() => setModelsOpen(false)}
           onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}
         />
@@ -123,6 +144,7 @@ export default function App() {
           busy={chat.busy}
           history={chat.history}
           onSelect={(id) => {
+            setVersionTarget(undefined);
             if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
             else void chat.selectConversation(id);
           }}
