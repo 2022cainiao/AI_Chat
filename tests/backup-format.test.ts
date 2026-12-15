@@ -65,21 +65,26 @@ test('preserves question mode and web citations in backup and removes credential
   const content = '搜索结果。';
   const apiKey = 'private-test-key';
   conversation.messages.push({ id: 'message-2', role: 'assistant', content, status: 'complete', webSearch: {
-    status: 'searched', channel: 'exa', pageRead: 'limited', citations: [
+    status: 'searched', channel: 'exa', coverage: 'partial', pageRead: 'limited', citations: [
       { url: 'https://example.org/results', title: `网页 ${apiKey}`, end: content.length },
       { url: `https://example.org/?key=${apiKey}`, title: '有凭证的链接' },
     ],
   } });
   conversation.messages.push({ id: 'message-3', role: 'user', content: '这个数组怎么排序？', status: 'complete', questionMode: 'code' });
+  conversation.messages.push({ id: 'message-4', role: 'assistant', content: '旧格式搜索结果。', status: 'complete', webSearch: {
+    status: 'searched', channel: 'exa', citations: [],
+  } });
   const archive = await exportArchive([conversation], [apiKey]);
   const restored = await readArchive(archive);
-  const { messages } = await restored.conversations[0].read();
+  const messages = (await restored.conversations[0].read()).messages;
   assert.equal(messages[0].questionMode, 'game');
   assert.equal(messages[0].content, conversation.messages[0].content);
   assert.deepEqual(messages[1].webSearch, {
-    status: 'searched', channel: 'exa', pageRead: 'limited', citations: [{ url: 'https://example.org/results', title: '网页 [已隐藏]', end: content.length }],
+    status: 'searched', channel: 'exa', coverage: 'partial', pageRead: 'limited',
+    citations: [{ url: 'https://example.org/results', title: '网页 [已隐藏]', end: content.length }],
   });
   assert.equal(messages[2].questionMode, 'code');
+  assert.deepEqual(messages[3].webSearch, { status: 'searched', channel: 'exa', citations: [] });
   assert.doesNotMatch(strFromU8(unzipSync(archive)[CONVERSATION_PATH]), /private-test-key/);
 });
 
@@ -234,12 +239,18 @@ test('rejects missing conversations or images and duplicate ZIP entries', async 
 });
 
 test('rejects unsafe message, memory and image data', async () => {
-  const exported = unzipSync(await exportArchive([sampleConversation()]));
+  const conversation = sampleConversation();
+  conversation.messages.push({ id: 'search-message', role: 'assistant', content: '搜索结果。', status: 'complete',
+    webSearch: { status: 'searched', citations: [] } });
+  const exported = unzipSync(await exportArchive([conversation]));
   const original: Conversation = JSON.parse(strFromU8(exported[CONVERSATION_PATH]));
-  const withConversation = (conversation: Conversation) => readArchive(zipSync({
+  const withConversation = (conversation: unknown) => readArchive(zipSync({
     ...exported, [CONVERSATION_PATH]: strToU8(JSON.stringify(conversation)),
   }));
   await assert.rejects(withConversation({ ...original, messages: [original.messages[0], original.messages[0]] }), /无效消息/);
+  await assert.rejects(withConversation({ ...original, messages: [...original.messages.slice(0, 1), {
+    ...original.messages[1], webSearch: { status: 'searched', coverage: 'complete' },
+  }] }), /无效消息/);
   await assert.rejects(withConversation({ ...original, memory: { updatedAt: 1, summarizedThrough: 'message-1', facts: [
     { id: 'fact', kind: 'fact', text: '这是未经引用的记忆', quote: '不存在', sourceIds: ['message-1'] },
   ] } }), /记忆或原文引用无效/);

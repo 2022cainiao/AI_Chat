@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { countTokens } from 'gpt-tokenizer';
 import { assertWebSearchAvailable, buildDelegatedSearchQuery, buildWebSearchBody, getRelayResponsesUrl, getWebSearchEndpoint, packDelegatedSearch, parseWebSearchResult, readWebSearchResponse, rejectsRequiredToolChoice, summarizeWebSources } from '../src/lib/web-search';
-import type { ChatMessage } from '../src/types';
+import type { ChatMessage, WebCitation } from '../src/types';
 
 test('sends prior user questions only when delegated search needs follow-up context', () => {
   const history: ChatMessage[] = [
@@ -31,6 +31,65 @@ test('keeps sources beyond five with their associated claims in delegated eviden
   assert.equal(packed.citations.length, 13);
   assert.match(packed.evidence, /第 13 场赛果。 〔来源 13〕/u);
   assert.throws(() => packDelegatedSearch(content, { status: 'searched', citations: [] }, [], 2400), /没有返回带网页来源/);
+});
+
+test('prioritizes positioned sources and marks claims when every source at a position is omitted', () => {
+  const lines = Array.from({ length: 20 }, (_, index) => `第 ${index + 1} 场赛果。`);
+  let end = 0;
+  const citations: WebCitation[] = Array.from({ length: 16 }, (_, index) => ({
+    url: `https://example.org/unpositioned/${index + 1}`,
+    title: `未定位来源 ${index + 1}`,
+  }));
+  for (const [index, line] of lines.entries()) {
+    const url = `https://example.org/game/${index + 1}`;
+    citations.push({ url, title: `第 ${index + 1} 场`, end: end + line.length });
+    if (index === 0) citations.push({ url: 'https://example.org/game/1-alternate', title: '第一场备用来源', end: end + line.length });
+    end += line.length + 1;
+  }
+
+  const packed = packDelegatedSearch(lines.join('\n'), { status: 'searched', citations }, [], 2400, {
+    complete: true, expected: 20, listed: 20,
+  });
+  assert.equal(packed.citations.length, 16);
+  assert.ok(packed.citations.every(({ url }) => !url.includes('/unpositioned/')));
+  assert.ok(packed.citations.some(({ url }) => url.endsWith('/game/1')));
+  assert.match(packed.evidence, /第 1 场赛果。 〔来源 \d+〕/u);
+  assert.match(packed.evidence, /第 16 场赛果。 〔来源 \d+〕/u);
+  assert.match(packed.evidence, /第 17 场赛果。 〔来源未附〕/u);
+  assert.match(packed.evidence, /第 20 场赛果。 〔来源未附〕/u);
+  assert.match(packed.evidence, /"truncated":true/u);
+  assert.equal(packed.coverage, 'partial');
+  assert.ok(countTokens(packed.evidence) <= 2400);
+});
+
+test('keeps a positioned source when a tight evidence budget removes unpositioned sources', () => {
+  const unpositionedUrl = `https://example.org/unpositioned/${'source-0000/'.repeat(100)}`;
+  const positionedUrl = `https://example.org/positioned/${'source-0001/'.repeat(100)}`;
+  const budget = countTokens(positionedUrl) + 300;
+  const content = '摘要。' + '资料'.repeat(1000);
+  const packed = packDelegatedSearch(content, { status: 'searched', citations: [
+    { url: unpositionedUrl, title: '未定位来源' },
+    { url: positionedUrl, title: '正文来源', end: 3 },
+  ] }, [], budget, { complete: true, expected: 1, listed: 1 });
+
+  assert.deepEqual(packed.citations.map(({ url }) => url), [positionedUrl]);
+  assert.match(packed.evidence, /摘要。 〔来源 1〕/u);
+  assert.match(packed.evidence, /"truncated":true/u);
+  assert.equal(packed.coverage, 'partial');
+  assert.ok(countTokens(packed.evidence) <= budget);
+});
+
+test('marks a position truncated when safety filtering removes all its sources', () => {
+  const content = '第一项。\n第二项。';
+  const packed = packDelegatedSearch(content, { status: 'searched', citations: [
+    { url: 'https://example.org/first', title: '第一项', end: '第一项。'.length },
+    { url: 'https://example.org/private?token=search-secret', title: '私有来源', end: content.length },
+  ] }, ['search-secret'], 1000, { complete: true, expected: 2, listed: 2 });
+
+  assert.match(packed.evidence, /第二项。 〔来源未附〕/u);
+  assert.match(packed.evidence, /"truncated":true/u);
+  assert.equal(packed.coverage, 'partial');
+  assert.doesNotMatch(packed.evidence, /search-secret|私有来源/u);
 });
 
 test('packs delegated search with safe, numbered citations and an input limit', () => {

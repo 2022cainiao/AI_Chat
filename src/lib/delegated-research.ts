@@ -5,6 +5,12 @@ import { buildDelegatedSearchQuery, COVERAGE_FOLLOW_UP, packDelegatedSearch, red
 const SEARCH_TIMEOUT_MS = 45_000;
 const MIN_FOLLOW_UP_MS = 8_000;
 const LIST_SCOPE = /(?:完整|全部|所有)(?:的|各)?(?:.{0,18})(?:清单|列表|名单|赛程|赛果|结果|场次|活动|航班|车次|公告)|(?:赛程|赛果|比分|战绩|赛绩|场次).{0,12}(?:汇总|一览|全部|所有|完整)|(?:今天|今日|昨天|昨日|明天|今晚|本周|全日|全天|当日).{0,24}(?:赛程|赛果|战绩|(?:有|哪些|几场).{0,6}比赛)|\b(?:full|complete|all)\b.{0,32}\b(?:list|schedule|results|games)\b|\b(?:today|yesterday|tomorrow)(?:'s)?\b.{0,20}\b(?:schedule|results|games)\b/iu;
+const ALL_RESULTS_SCOPE = /(?:全部|所有)(?:的|各)?(?:.{0,18})(?:比赛|比分)/iu;
+const PER_GAME_RESULTS_SCOPE = /(?:每(?:一)?场|各场)(?:比赛)?(?:.{0,12})(?:比分|赛果|结果|战绩|赛程)/iu;
+
+function isListScope(question: string) {
+  return LIST_SCOPE.test(question) || ALL_RESULTS_SCOPE.test(question) || PER_GAME_RESULTS_SCOPE.test(question);
+}
 
 const SEARCH_INSTRUCTIONS = [
   '为另一个模型检索资料。输入 JSON 的 question 是当前问题。只有追问需要补全对象或范围时参考 recentUserQuestions。避免脱离当前话题检索。',
@@ -47,8 +53,8 @@ export async function researchWithDelegate(options: {
 }) {
   const { apiKeys, signal, search, now = Date.now } = options;
   const input = buildDelegatedSearchQuery(options.messages, apiKeys);
-  const checkList = LIST_SCOPE.test(input.question) ||
-    (COVERAGE_FOLLOW_UP.test(input.question) && Boolean(input.recentUserQuestions?.some((question) => LIST_SCOPE.test(question))));
+  const checkList = isListScope(input.question) ||
+    (COVERAGE_FOLLOW_UP.test(input.question) && Boolean(input.recentUserQuestions?.some(isListScope)));
   const deadline = now() + SEARCH_TIMEOUT_MS;
   const instructions = checkList ? `${SEARCH_INSTRUCTIONS}\n${LIST_INSTRUCTIONS}` : SEARCH_INSTRUCTIONS;
   signal.throwIfAborted();

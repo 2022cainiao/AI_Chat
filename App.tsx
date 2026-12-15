@@ -5,7 +5,7 @@ import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { useFonts } from 'expo-font';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
 import { initialWindowMetrics, SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -14,8 +14,11 @@ import { HistoryModal } from './src/components/HistoryModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import { ProviderPicker } from './src/components/ProviderPicker';
 import { useChat } from './src/hooks/useChat';
+import { removeChatDrafts, saveChatDraft } from './src/lib/chat-drafts';
+import type { ChatDraftStore } from './src/lib/chat-drafts';
 import { getProviderConfigView } from './src/lib/providers';
 import { exaUsageCount } from './src/lib/exa-usage';
+import { removeImage } from './src/services/images';
 import { colors } from './src/theme';
 
 if (Platform.OS !== 'web') {
@@ -33,11 +36,27 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reopenChat, setReopenChat] = useState(0);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const drafts = useRef<ChatDraftStore>(new Map());
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
   });
 
   const ready = chat.ready && (fontsLoaded || Boolean(fontError));
+  const draftKey = chat.history.activeId;
+
+  async function deleteConversations(ids: readonly string[]) {
+    const result = await chat.deleteConversations(ids);
+    const draftImages = removeChatDrafts(drafts.current, ids);
+    let cleanupPending = result.cleanupPending;
+    for (const image of draftImages) {
+      try {
+        await removeImage(image);
+      } catch {
+        cleanupPending = true;
+      }
+    }
+    return { cleanupPending };
+  }
 
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics} style={styles.root}>
@@ -45,6 +64,8 @@ export default function App() {
       {ready ? <View style={styles.root} onLayout={hideSplashScreen}>
         <ChatScreen
           key={chat.history.activeId ?? 'new-conversation'}
+          draft={drafts.current.get(draftKey)}
+          onDraftChange={(draft) => saveChatDraft(drafts.current, draftKey, draft)}
           conversation={chat.conversation}
           configured={chat.configured}
           model={chat.settings.model}
@@ -105,7 +126,7 @@ export default function App() {
             if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
             else void chat.selectConversation(id);
           }}
-          onDelete={chat.deleteConversations}
+          onDelete={deleteConversations}
           onSearchMessages={chat.searchHistory}
           onRename={chat.renameConversation}
           onExport={chat.exportBackup}

@@ -12,6 +12,8 @@ import { pickImage, removeImage } from '../services/images';
 import { colors, fonts } from '../theme';
 import { PROVIDER_NAMES } from '../lib/providers';
 import type { ChatMessage, Conversation, ImageAttachment, ProviderId, ProviderSettings, ReplyRetryMode, WebSearchChannel } from '../types';
+import { mergeChatDraft } from '../lib/chat-drafts';
+import type { ChatDraft } from '../lib/chat-drafts';
 import { ProviderIcon } from './ProviderIcon';
 import { MessageMarkdown } from './MessageMarkdown';
 import { contextNotice, prepareContext } from '../lib/context';
@@ -24,6 +26,8 @@ import type { ExaProgress } from '../lib/exa-research';
 
 type Props = {
   conversation?: Conversation;
+  draft?: ChatDraft;
+  onDraftChange: (draft: ChatDraft) => void;
   configured: boolean;
   model: string;
   keyLabel?: string;
@@ -60,6 +64,7 @@ const INPUT_VERTICAL_PADDING = 20;
 const INPUT_LINE_HEIGHT = 26;
 const KEEP_VISIBLE_MESSAGE = { minIndexForVisible: 0 };
 const FOLLOW_LATEST_MESSAGE = { ...KEEP_VISIBLE_MESSAGE, autoscrollToTopThreshold: LATEST_MESSAGE_DISTANCE };
+const EMPTY_DRAFT: ChatDraft = { text: '' };
 
 function QuestionModeOptions({ modes, selected, onSelect }: {
   modes: readonly QuestionMode[];
@@ -165,18 +170,19 @@ function CopyReplyButton({ content, onError }: { content: string; onError: (mess
 
 export function ChatScreen(props: Props) {
   const { conversation, configured, model, busy, error, settings, exa, searchPreference } = props;
-  const [text, setText] = useState('');
-  const [image, setImage] = useState<ImageAttachment>();
+  const [draft, setDraft] = useState<ChatDraft>(() => props.draft ?? EMPTY_DRAFT);
+  const currentDraft = useRef(draft);
   const [picking, setPicking] = useState(false);
   const [preview, setPreview] = useState<string>();
   const [inputFocused, setInputFocused] = useState(false);
   const [contentHeight, setContentHeight] = useState(0);
   const [contextPreview, setContextPreview] = useState('');
-  const [mode, setMode] = useState<QuestionMode>();
   const [modePickerOpen, setModePickerOpen] = useState(false);
   const [searchHelp, setSearchHelp] = useState(false);
   const [actionError, setActionError] = useState('');
   const [showLatest, setShowLatest] = useState(false);
+  const mounted = useRef(true);
+  const { text, image, mode } = draft;
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const usingExa = exa !== undefined;
   const { searchChannel, searchProvider, nativeSearchAvailable } = props;
@@ -189,6 +195,7 @@ export function ChatScreen(props: Props) {
   const hasMessages = Boolean(conversation?.messages.length);
   // The latest message is at offset zero, even before older rows are measured.
   const messages = useMemo(() => conversation?.messages.slice().reverse() ?? [], [conversation?.messages]);
+
   const { width, fontScale } = useWindowDimensions();
   const minInputHeight = INPUT_VERTICAL_PADDING + Math.ceil(INPUT_LINE_HEIGHT * Math.max(1, fontScale));
   const inputHeight = text ? Math.max(minInputHeight, contentHeight) : minInputHeight;
@@ -196,8 +203,13 @@ export function ChatScreen(props: Props) {
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
   const awayFromLatest = useRef(false);
-  const draftImage = useRef(image);
-  draftImage.current = image;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     list.current?.scrollToOffset({ offset: 0, animated: false });
@@ -231,38 +243,47 @@ export function ChatScreen(props: Props) {
     return () => clearTimeout(timer);
   }, [busy, conversation?.messages, conversation?.memory, image, settings, text, nativeSearchAvailable, replySearch]);
 
-  useEffect(() => () => {
-    if (draftImage.current) {
-      void removeImage(draftImage.current).catch(() => undefined);
-    }
-  }, []);
+  function updateDraft(update: Partial<ChatDraft> | null) {
+    const next = update === null ? EMPTY_DRAFT : mergeChatDraft(currentDraft.current, update);
+    currentDraft.current = next;
+    setDraft(next);
+    props.onDraftChange(next);
+  }
 
   async function chooseImage() {
     setPicking(true);
     try {
       const selected = await pickImage();
       if (selected) {
-        if (image) {
-          await removeImage(image);
+        if (!mounted.current) {
+          await removeImage(selected).catch(() => undefined);
+          return;
         }
-        setImage(selected);
+        const previousImage = currentDraft.current.image;
+        updateDraft({ image: selected });
+        if (previousImage) {
+          void removeImage(previousImage).catch(() => {
+            Alert.alert('图片清理失败', '原附图未能清理，请检查手机存储空间。');
+          });
+        }
       }
     } catch (cause) {
       Alert.alert('图片读取失败', cause instanceof Error ? cause.message : '请检查相册权限后重试。');
     } finally {
-      setPicking(false);
+      if (mounted.current) setPicking(false);
     }
   }
 
   function clearImage() {
-    if (image) {
-      void removeImage(image).catch(() => undefined);
+    const previous = currentDraft.current.image;
+    updateDraft({ image: undefined });
+    if (previous) {
+      void removeImage(previous).catch(() => undefined);
     }
-    setImage(undefined);
   }
 
   function selectMode(next: QuestionMode | undefined) {
-    setMode(next);
+    updateDraft({ mode: next });
     setModePickerOpen(false);
   }
 
@@ -289,11 +310,9 @@ export function ChatScreen(props: Props) {
     }
     try {
       if (props.onSend(text, image, mode)) {
-        draftImage.current = undefined;
-        setText('');
+        updateDraft(null);
         setContentHeight(0);
-        setImage(undefined);
-        selectMode(undefined);
+        setModePickerOpen(false);
         jumpToLatest(false);
       }
     } catch (cause) {
@@ -493,7 +512,7 @@ export function ChatScreen(props: Props) {
                 ref={input}
                 style={[styles.textInput, { height: inputHeight }]} value={text} multiline disableFullscreenUI
                 onChangeText={(value) => {
-                  setText(value);
+                  updateDraft({ text: value });
                   setActionError('');
                   if (!value) {
                     setContentHeight(0);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { prepareContext, referencedTurns } from '../src/lib/context';
+import { estimateMessageTokens, prepareContext, referencedTurns } from '../src/lib/context';
 import { createProviderState } from '../src/lib/providers';
 import type { ChatMessage, ConversationMemory } from '../src/types';
 
@@ -60,6 +60,30 @@ test('recalls complete archived turns by identifiers introduced by the assistant
     assert.ok(result.summary.estimatedTokens <= 3400);
     assert.equal(result.summary.retrievedMessages, 2);
   }
+});
+
+test('recalls an identifier from the middle of a long completed answer within the input budget', () => {
+  const original = message('long-question', 'user', '请解释服务端日志中的重试行为。');
+  const repeatedText = 'The server log describes a retry after the connection reset. ';
+  const identifier = 'ECONNRESET';
+  const answerText = `${repeatedText.repeat(150)} ${identifier} ${repeatedText.repeat(150)}`;
+  const identifierOffset = answerText.indexOf(identifier);
+  assert.ok(identifierOffset > 8192);
+  assert.ok(answerText.length - identifierOffset - identifier.length > 8192);
+
+  const answer = message('long-answer', 'assistant', answerText);
+  const recent = Array.from({ length: 13 }, (_, index) => [
+    message(`unrelated-${index}`, 'user', `无关话题 ${index}`),
+    message(`unrelated-answer-${index}`, 'assistant', '简短回答。'),
+  ]).flat();
+  const question = message('current', 'user', identifier);
+  const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 12000 };
+  const context = prepareContext([original, answer, ...recent, question], settings);
+
+  assert.ok(context.messages.includes(original));
+  assert.ok(context.messages.includes(answer));
+  assert.equal(context.summary.retrievedMessages, 2);
+  assert.ok(context.summary.estimatedTokens <= 10200);
 });
 
 test('prefers the newest archived exact match when candidates are otherwise equal', () => {
@@ -222,6 +246,14 @@ function screenshot(id: string, content = ''): ChatMessage {
   return { ...message(id, 'user', content), image: { id, uri: `file:///${id}.jpg`, width: 640, height: 480, mimeType: 'image/jpeg' } };
 }
 
+test('reused text counts still charge for each message and its own image', () => {
+  const text = '请继续分析';
+  const messages = [screenshot('image', text), message('reply', 'assistant', '好的'), message('latest', 'user', text)];
+  const context = prepareContext(messages, createProviderState().profiles.openai);
+  assert.equal(context.summary.sentImages, 1);
+  assert.equal(context.summary.estimatedTokens, messages.reduce((total, item) => total + estimateMessageTokens(item), 12));
+});
+
 test('recalls explicitly numbered images after the recent-turn window and keeps their original numbering', () => {
   const first = screenshot('first');
   const second = screenshot('second');
@@ -252,7 +284,12 @@ test('rejects a new image compared with two historical images before either can 
 test('leaves numbered text comparisons alone in a chat containing screenshots', () => {
   const settings = { ...createProviderState().profiles.openai, inputBudgetTokens: 2000 };
   const image = screenshot('old-image');
-  for (const content of ['比较第一张和第三张显卡的功耗', '比较第二张和第三张演唱会门票的价格']) {
+  for (const content of [
+    '比较第一张和第三张显卡的功耗',
+    '比较第1张和第3张显卡的功耗',
+    '比较第二张和第三张演唱会门票的价格',
+    '比较第1张和第3张中国地图的气候',
+  ]) {
     const question = message('compare', 'user', content);
     const context = prepareContext([image, question], settings);
     assert.equal(context.messages.at(-1), question);
@@ -274,6 +311,33 @@ test('counts explicitly numbered images and additional images before sending', (
   assert.deepEqual(prepareContext([...history, pair], settings).messages.filter(({ image }) => image), [first, third]);
   const shorthand = message('compare', 'user', '对比这张和上张');
   assert.deepEqual(prepareContext([...history, shorthand], settings).messages.filter(({ image }) => image), [second, third]);
+});
+
+test('recalls numbered images followed by common position qualifiers', () => {
+  const first = screenshot('first');
+  const second = screenshot('second');
+  const third = screenshot('third');
+  const history = [first, second, third];
+  const settings = createProviderState().profiles.openai;
+
+  for (const qualifier of ['里的商品', '中的商品', '上的商品']) {
+    const question = message('compare', 'user', `对比第 1 张和第 3 张${qualifier}`);
+    const context = prepareContext([...history, question], settings);
+    assert.deepEqual(context.messages.filter(({ image }) => image), [first, third]);
+    assert.match(context.systemContext, /第 1、3 张/);
+  }
+
+  const missingImage = message('missing', 'user', '对比第 1 张和第 3 张里的商品');
+  assert.throws(
+    () => prepareContext([first, second, missingImage], settings),
+    /找不到提问中引用的图片/,
+  );
+
+  const tooManyImages = message('too-many', 'user', '对比第 1 张、第 2 张和第 3 张中的商品');
+  assert.throws(
+    () => prepareContext([...history, tooManyImages], settings),
+    /一次最多发送 2 张图片/,
+  );
 });
 
 test('rejects a current message that exceeds its input allowance instead of trimming it', () => {

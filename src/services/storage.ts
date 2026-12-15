@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
 
 import { recoverPendingBackup, writeRestoredBackup } from '../lib/backup-recovery';
 import type { BackupImportItem } from '../lib/backup-format';
+import { PENDING_CREATION_KEY, recoverPendingCreation, writeActiveConversation } from '../lib/history-autosave';
 import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDeletion } from '../lib/history-delete';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
@@ -113,8 +114,11 @@ export function loadHistory(): Promise<ChatHistory> {
     const history = await readOrMigrateHistory(AsyncStorage);
     await recoverPendingBackup(AsyncStorage, history, removeBackupImages);
     await recoverPendingRename(AsyncStorage, history);
-    await recoverPendingDeletion(AsyncStorage, history).catch(() => undefined);
-    return history;
+    await recoverPendingDeletion(AsyncStorage, history).catch(async (error) => {
+      // A deleted, unpublished conversation must never be restored from its old body.
+      if (await AsyncStorage.getItem(PENDING_CREATION_KEY) !== null) throw error;
+    });
+    return recoverPendingCreation(AsyncStorage, history);
   });
 }
 
@@ -135,13 +139,16 @@ export function saveConversation(conversation: Conversation): Promise<void> {
   return enqueueWrite(() => AsyncStorage.setItem(key, serialized));
 }
 
-function writeHistoryIndex(history: ChatHistory): Promise<void> {
-  const serialized = JSON.stringify(history);
-  return enqueueWrite(() => AsyncStorage.setItem(HISTORY_INDEX_KEY, serialized));
+export function saveActiveConversation(conversation: Conversation, history: ChatHistory, isNew: boolean): Promise<void> {
+  // Android's multiSet commits all entries in one SQLite transaction.
+  return enqueueWrite(() => writeActiveConversation(AsyncStorage, conversation, history, {
+    atomicBatch: Platform.OS === 'android', isNew,
+  }));
 }
 
 export function saveHistory(history: ChatHistory): Promise<void> {
-  return writeHistoryIndex(history);
+  const serialized = JSON.stringify(history);
+  return enqueueWrite(() => AsyncStorage.setItem(HISTORY_INDEX_KEY, serialized));
 }
 
 export function renameStoredConversation(history: ChatHistory, id: string, title: string): Promise<ChatHistory> {

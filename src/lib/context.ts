@@ -8,7 +8,6 @@ export const USER_CORRECTION_GUIDANCE = '沿用当前问题指向的对话原文
 const MAX_RECENT_TURNS = 12;
 const MAX_RETRIEVED_TURNS = 2;
 const MAX_MEMORY_SOURCES = 8;
-const MAX_IDENTIFIER_SCAN = 8192;
 const MAX_IMAGES = 2;
 const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
 const CORRECTION = /更正|纠正|改成|改用|应为|应该是|(?:是|用).{1,35}[，,\s]*不是|不是.{1,35}(?:而是|是)|\b(?:correction|actually|I meant|instead of)\b/iu;
@@ -16,16 +15,12 @@ const FOLLOW_UP_FILLERS = /^那么?|这个|那个|这些|那些|刚才|之前|�
 const TOPIC_FILLERS = new Set(['的', '了', '和', '是', '吗', '用', '版', '改', '改成', '改用', '更正', '纠正', '版本', 'actually', 'correction', 'use', 'version']);
 const NAME_BOUNDARIES = /\b(?:a|an|and|or|for|to|in|on|of|is|are|do|you|i|one|please|which|why|where|will|would|could|actually|correction|use|using|used|instead|meant|version|v\d+(?:\.\d+)*|api|apis|setup|configure|configuration|config|example|examples|works?|docs|guide|patch|support|latest)\b/giu;
 
-function textTokens(text: string): number {
-  return countTokens(text);
+function messageCost(message: ChatMessage, contentTokens: number): number {
+  return 4 + contentTokens + (message.image ? IMAGE_TOKEN_ESTIMATE : 0);
 }
 
 export function estimateMessageTokens(message: ChatMessage): number {
-  return 4 + textTokens(message.content) + (message.image ? IMAGE_TOKEN_ESTIMATE : 0);
-}
-
-function estimateAll(messages: ChatMessage[], memoryText: string): number {
-  return 12 + textTokens(memoryText) + messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
+  return messageCost(message, countTokens(message.content));
 }
 
 export function searchTerms(value: string): string[] {
@@ -151,11 +146,8 @@ function retrieveTurns(query: string, candidates: ChatMessage[][]) {
   const exactScores = compatible.map(([user, ...replies]) => {
     if (!matchers.length) return 0;
     const userText = user.content.normalize('NFKC').toLowerCase();
-    const replyTexts = replies.filter(({ status }) => status === 'complete').flatMap(({ content }) => {
-      const start = content.slice(0, MAX_IDENTIFIER_SCAN).normalize('NFKC').toLowerCase();
-      if (content.length <= MAX_IDENTIFIER_SCAN) return [start];
-      return [start, content.slice(-MAX_IDENTIFIER_SCAN).normalize('NFKC').toLowerCase()];
-    });
+    const replyTexts = replies.filter(({ status }) => status === 'complete')
+      .map(({ content }) => content.normalize('NFKC').toLowerCase());
     return matchers.reduce((score, matcher) => {
       if (matcher.test(userText)) return score + 2;
       return score + (replyTexts.some((reply) => matcher.test(reply)) ? 1 : 0);
@@ -284,7 +276,7 @@ function relatedMemoryCorrections(excerpt: MemoryExcerpt, history: ChatMessage[]
 }
 
 const IMAGE_NOUN = '(?:图片|截图|照片|图(?!表|纸|书))';
-const IMAGE_REFERENCE_TAIL = /^(?:$|[?？!！、：:]|和|与|跟|及|相比|比较|对比|的|分别|有|哪|又|更)/u;
+const IMAGE_REFERENCE_TAIL = /^(?:$|[?？!！、：:]|和|与|跟|及|相比|比较|对比|的|分别|有|哪|又|更|里(?:的|面|边|有)|中(?:的|间|部|有)|上(?:的|面|方|有)|内(?:的|部|含)|当中|之中)/u;
 const IMAGE_REFERENCE = new RegExp(
   `(?:(?<ordinal>第)|(?<relative>最近(?:的)?|最后(?:的)?|前面(?:的)?|上面(?:的)?|之前(?:的)?|前|上)|(?<additional>另外|另|其余|剩下(?:的)?))?` +
   `\\s*(?<number>\\d+|[一二两三四五六七八九十]+)\\s*张\\s*(?<noun>${IMAGE_NOUN})?`, 'gu',
@@ -381,6 +373,21 @@ export function prepareContext(
   memory?: ConversationMemory,
   additionalInput = '',
 ): PreparedContext {
+  // Budget trimming and memory selection revisit the same text many times.
+  // Cache text alone so adding or removing an image always changes the cost.
+  const tokenCounts = new Map<string, number>();
+  function textTokens(text: string): number {
+    const cached = tokenCounts.get(text);
+    if (cached !== undefined) return cached;
+    const count = countTokens(text);
+    tokenCounts.set(text, count);
+    return count;
+  }
+
+  function estimateAll(messages: ChatMessage[], memoryText: string): number {
+    return 12 + textTokens(memoryText) + messages.reduce((total, message) => total + messageCost(message, textTokens(message.content)), 0);
+  }
+
   const budget = usableInputBudget(settings.inputBudgetTokens);
   const additionalTokens = additionalInput ? textTokens(additionalInput) : 0;
   const current = source.at(-1);
@@ -428,8 +435,9 @@ export function prepareContext(
   const systemContext = () => [memoryText, imageContext].filter(Boolean).join('\n\n');
   const cost = () => estimateAll(all(), systemContext()) + additionalTokens;
 
-  if (current && estimateMessageTokens(current) + 12 > budget) {
-    throw new Error(`当前消息约需 ${estimateMessageTokens(current)} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
+  const currentTokens = current ? messageCost(current, textTokens(current.content)) : 0;
+  if (currentTokens + 12 > budget) {
+    throw new Error(`当前消息约需 ${currentTokens} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
   }
   while (cost() > budget && selected.length > 0) {
     const selectedTurns = turns(retainedHistory);

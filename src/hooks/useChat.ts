@@ -5,10 +5,11 @@ import { fetch } from 'expo/fetch';
 import { cleanupOrphanImages, saveBackupImage } from '../services/images';
 import { exportChatBackup, importChatBackup } from '../services/backup';
 import { fetchProviderModels, requestCompletion, requestSearchDecision, validateSettings } from '../services/openai';
-import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
+import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveActiveConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
+import { startReplyAutosave } from '../lib/history-autosave';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
 import { assertImageCompatibility, createProviderState, getConversationModel, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, saveProviderKey, selectProviderKey, storedApiKeys, withProviderKey } from '../lib/providers';
@@ -98,7 +99,7 @@ export function useChat() {
   const saveAfterHistoryOperation = useRef(false);
   const historyWritable = useRef(true);
   const dirty = useRef(false);
-  const conversationDirty = useRef(false);
+  const unpublishedId = useRef<string | null>(null);
   const historyRevision = useRef(0);
   const pendingSave = useRef<Promise<void>>(Promise.resolve());
   const latestHistory = useRef(history);
@@ -106,11 +107,16 @@ export function useChat() {
 
   const updateConversation = useCallback((update: (value: Conversation | undefined) => Conversation | undefined) => {
     if (!historyWritable.current) return;
-    const next = update(latestConversation.current);
+    const current = latestConversation.current;
+    const next = update(current);
+    if (next === current) return;
     latestConversation.current = next;
     setConversation(next);
     if (!next) return;
-    conversationDirty.current = true;
+    historyRevision.current += 1;
+    dirty.current = true;
+    // The first and last updates publish the summary. Token deltas only change the body.
+    if (current?.messages.at(-1)?.status === 'streaming' && next.messages.at(-1)?.status === 'streaming') return;
     const previous = latestHistory.current;
     const index = previous.conversations.some((item) => item.id === next.id)
       ? previous.conversations.map((item) => item.id === next.id
@@ -119,8 +125,6 @@ export function useChat() {
       : [{ id: next.id, title: next.title, updatedAt: next.updatedAt, messageCount: next.messages.length }, ...previous.conversations];
     const updated = { ...previous, activeId: next.id, conversations: index };
     latestHistory.current = updated;
-    historyRevision.current += 1;
-    dirty.current = true;
     setHistory(updated);
   }, []);
 
@@ -187,32 +191,18 @@ export function useChat() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!ready || !dirty.current) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (!dirty.current) return;
-      if (historyOperation.current) {
-        saveAfterHistoryOperation.current = true;
-        return;
-      }
-      void persistCurrentState().catch(() => setError('聊天记录保存失败，请检查手机存储空间。'));
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [history, conversation, ready]);
-
   function persistCurrentState() {
     const save = pendingSave.current.catch(() => undefined).then(async () => {
       if (!historyWritable.current || !dirty.current) return;
       const snapshot = latestHistory.current;
       const revision = historyRevision.current;
       const current = latestConversation.current;
-      if (current && conversationDirty.current) {
-        await saveConversation(current);
-        if (latestConversation.current === current) conversationDirty.current = false;
+      if (current) {
+        await saveActiveConversation(current, snapshot, unpublishedId.current === current.id);
+        if (unpublishedId.current === current.id) unpublishedId.current = null;
+      } else {
+        await saveHistory(snapshot);
       }
-      await saveHistory(snapshot);
       if (historyRevision.current === revision) dirty.current = false;
     });
     pendingSave.current = save;
@@ -406,14 +396,21 @@ export function useChat() {
     const retainedReply = previousReply?.content.trim() ? previousReply : undefined;
     setRetainedReplyId(retainedReply?.id);
     function updateReply(update: Partial<ChatMessage>) {
-      updateConversation((current) => current?.id === conversationId
-        ? { ...current, updatedAt: Date.now(), messages: current.messages.map((message) => message.id === reply.id ? { ...message, ...update } : message) }
-        : current);
+      updateConversation((current) => {
+        const last = current?.messages.at(-1);
+        if (current?.id !== conversationId || last?.id !== reply.id) return current;
+        return {
+          ...current,
+          updatedAt: update.status ? Date.now() : current.updatedAt,
+          messages: [...messages, { ...last, ...update }],
+        };
+      });
     }
 
     updateConversation((current) => current?.id === conversationId
       ? {
         ...current,
+        updatedAt: Date.now(),
         messages: [...messages, { ...(retainedReply ?? { ...reply, webSearch: searchResult }), status: 'streaming', error: undefined }],
         modelSelection: { provider: settings.provider, model: settings.model, ...(rememberedModel?.keyId ? { keyId } : {}) },
       }
@@ -433,6 +430,9 @@ export function useChat() {
       updateReply(generatedReply());
     }
     flushStream.current = flush;
+    const finishAutosave = startReplyAutosave(persistCurrentState, () => {
+      setError('聊天记录保存失败，请检查手机存储空间。');
+    });
     let evidence = reuse;
     try {
       if (exaPlan) {
@@ -586,6 +586,7 @@ export function useChat() {
       });
     } finally {
       clearTimeout(updateTimer);
+      finishAutosave();
       flushStream.current = null;
       request.current = null;
       setExaProgress((progress) => progress?.phase ? { ...progress, phase: undefined } : progress);
@@ -654,6 +655,7 @@ export function useChat() {
     const { context, exaPlan, webSearch, searchFallback } = prepareReply(messages, current?.memory, search);
     if (current) updateConversation(() => ({ ...current, updatedAt: Date.now(), messages }));
     else {
+      unpublishedId.current = conversationId;
       updateConversation(() => ({
         id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages,
       }));
@@ -696,8 +698,6 @@ export function useChat() {
       await saveHistory(next);
       latestConversation.current = selected ?? undefined;
       setConversation(latestConversation.current);
-      setDraftModel(undefined);
-      conversationDirty.current = false;
       latestHistory.current = next;
       historyRevision.current += 1;
       dirty.current = false;
@@ -732,9 +732,9 @@ export function useChat() {
       dirty.current = false;
       setHistory(next);
       if (deletesActive) {
+        unpublishedId.current = null;
         latestConversation.current = undefined;
         setConversation(undefined);
-        conversationDirty.current = false;
       }
       return { cleanupPending };
     } catch (error) {

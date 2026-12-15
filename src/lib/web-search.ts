@@ -234,33 +234,55 @@ export function packDelegatedSearch(
   if (!text.trim() || !safe.citations?.length) throw new Error('搜索服务没有返回带网页来源的可用资料。');
 
   const positioned = text === content;
-  const sourceKey = (url: string) => {
+  // Keep the original positions even if redaction filtered out every URL at one of them.
+  const positions = new Map<number, Set<string>>();
+  if (positioned) {
+    for (const { end } of search.citations ?? []) {
+      if (end && Number.isInteger(end) && end > 0 && end <= text.length) positions.set(end, new Set());
+    }
+  }
+  const identities = new Map<string, string>();
+  for (const { url, end } of safe.citations) {
     const parsed = sourceUrl(url);
-    return parsed ? sourceIdentity(parsed) : '';
-  };
+    if (!parsed) continue;
+    const key = sourceIdentity(parsed);
+    identities.set(url, key);
+    if (end) positions.get(end)?.add(key);
+  }
+  const anchors = [...positions].sort(([left], [right]) => left - right)
+    .map(([end, keys]) => ({ end, keys: [...keys] }));
   let excerpt = text.slice(0, 8000).replace(/[\uD800-\uDBFF]$/u, '');
   let sourceLimit = MAX_DELEGATED_SOURCES;
   while (excerpt.trim()) {
     const relevant = safe.citations.filter(({ end }) => !positioned || end === undefined || end <= excerpt.length);
-    const uniqueSources = summarizeWebSources(relevant);
-    const sources = uniqueSources.slice(0, sourceLimit).map(({ title, url }, index) =>
+    const uniqueSources = summarizeWebSources(relevant).map(({ url, title }) => ({ url, title, key: identities.get(url)! }));
+    const selectedSourceKeys = new Set<string>();
+    // Give each claim a source before spending the remaining slots on alternatives.
+    for (const { end, keys } of anchors) {
+      if (end > excerpt.length || selectedSourceKeys.size >= sourceLimit) break;
+      if (keys.length && !keys.some((key) => selectedSourceKeys.has(key))) selectedSourceKeys.add(keys[0]);
+    }
+    for (const { key } of uniqueSources) {
+      if (selectedSourceKeys.size >= sourceLimit) break;
+      selectedSourceKeys.add(key);
+    }
+    const chosen = uniqueSources.filter(({ key }) => selectedSourceKeys.has(key));
+    const sources = chosen.map(({ title, url }, index) =>
       ({ number: index + 1, title: title.slice(0, 100), url }));
-    const numbers = new Map(sources.map(({ url, number }) => [sourceKey(url), number]));
-    const markers = new Map<number, Set<number>>();
-    if (positioned) {
-      for (const { url, end } of relevant) {
-        const number = numbers.get(sourceKey(url));
-        if (!number || !end || end < 1) continue;
-        const at = markers.get(end) ?? new Set<number>();
-        at.add(number);
-        markers.set(end, at);
-      }
+    const numbers = new Map(chosen.map(({ key }, index) => [key, index + 1]));
+    let report = '';
+    let offset = 0;
+    let missingCitationPosition = false;
+    for (const { end, keys } of anchors) {
+      if (end > excerpt.length) break;
+      const markers = keys.filter((key) => numbers.has(key)).map((key) => `〔来源 ${numbers.get(key)}〕`);
+      if (!markers.length) missingCitationPosition = true;
+      report += `${excerpt.slice(offset, end)} ${markers.join('') || '〔来源未附〕'}`;
+      offset = end;
     }
-    let report = excerpt;
-    for (const [end, at] of [...markers].sort(([left], [right]) => right - left)) {
-      report = `${report.slice(0, end)} ${[...at].map((number) => `〔来源 ${number}〕`).join('')}${report.slice(end)}`;
-    }
-    const truncated = excerpt.length < text.length || sources.length < uniqueSources.length || !positioned;
+    report += excerpt.slice(offset);
+    const truncated = excerpt.length < text.length || sources.length < uniqueSources.length ||
+      !positioned || missingCitationPosition;
     const partial = coverage !== undefined && (!coverage.complete || truncated);
     const evidence = '\n\n以下为独立搜索服务返回的资料（JSON）\n' + JSON.stringify({
       sources, report, truncated, ...(coverage ? { coverage: { ...coverage, complete: !partial } } : {}),

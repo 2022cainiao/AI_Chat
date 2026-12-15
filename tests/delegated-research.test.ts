@@ -28,6 +28,28 @@ test('stops after one search for a single lookup or a structurally complete list
   }
 });
 
+test('checks full-list game-result phrasing and leaves a single-game lookup as one search', async () => {
+  for (const question of ['NBA今日全部比赛比分', '所有场次', '每场比赛比分']) {
+    let calls = 0;
+    const result = await researchWithDelegate({ ...base, messages: [message(question)], async search({ followUp }) {
+      calls++;
+      return followUp ? undefined : report(['尼克斯 114:103 黄蜂'], '缺少其他场次');
+    } });
+    assert.equal(calls, 2);
+    assert.equal(result.status, 'searched');
+    assert.equal(result.coverage, 'partial');
+  }
+
+  let singleGameCalls = 0;
+  const singleGame = await researchWithDelegate({ ...base, messages: [message('开拓者上一场比分')], async search() {
+    singleGameCalls++;
+    return report(['独行侠 129:95 开拓者']);
+  } });
+  assert.equal(singleGameCalls, 1);
+  assert.equal(singleGame.status, 'searched');
+  assert.equal(singleGame.coverage, undefined);
+});
+
 test('checks the missing game once and carries the scope into a short follow-up', async () => {
   let time = 0;
   const calls: { missing?: string; timeoutMs: number }[] = [];
