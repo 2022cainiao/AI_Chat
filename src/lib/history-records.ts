@@ -70,9 +70,15 @@ export function normalizeInterruptedMessages(conversation: Conversation): Conver
   if (!conversation.messages.some((message) => message.status === 'streaming')) return conversation;
   return {
     ...conversation,
-    messages: conversation.messages.map((message) => message.status === 'streaming'
-      ? { ...message, status: 'cancelled', error: '上次回复已中断，可以重试。' }
-      : message),
+    messages: conversation.messages.map((message) => {
+      if (message.status !== 'streaming') return message;
+      const interruptedRelay = message.webSearch?.channel === 'relay' &&
+        message.webSearch.status === 'pending' && message.content.trim().length > 0;
+      return {
+        ...message, status: 'cancelled',
+        error: interruptedRelay ? '上次联网回复已中断，已保存的片段未经核实，可以重试。' : '上次回复已中断，可以重试。',
+      };
+    }),
   };
 }
 

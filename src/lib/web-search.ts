@@ -390,6 +390,7 @@ export async function readWebSearchResponse(
     deferTextUntilFinal?: boolean;
     signal: AbortSignal;
     onDelta: (text: string) => void;
+    onDeferredText?: (content: string) => void;
     onResult: (result: ReturnType<typeof parseWebSearchResult>) => void;
   },
 ): Promise<void> {
@@ -408,8 +409,12 @@ export async function readWebSearchResponse(
           case 'response.output_text.delta':
           case 'response.refusal.delta':
             if (typeof event.delta === 'string' && event.delta) {
-              if (options.deferTextUntilFinal) bufferedText += event.delta;
-              else onDelta(event.delta);
+              if (options.deferTextUntilFinal) {
+                bufferedText += event.delta;
+                options.onDeferredText?.(bufferedText);
+              } else {
+                onDelta(event.delta);
+              }
             }
             break;
           case 'response.web_search_call.in_progress':

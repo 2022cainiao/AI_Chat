@@ -10,6 +10,10 @@ export type ChatDraft = {
 type ChatDraftKey = string | null;
 export type ChatDraftStore = Map<ChatDraftKey, ChatDraft>;
 
+export function getChatScreenKey(conversationId: ChatDraftKey): string {
+  return conversationId === null ? 'new-conversation' : `conversation:${conversationId}`;
+}
+
 export function mergeChatDraft(draft: ChatDraft, update: Partial<ChatDraft>): ChatDraft {
   return { ...draft, ...update };
 }

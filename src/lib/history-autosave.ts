@@ -1,8 +1,32 @@
-import type { ChatHistory, Conversation } from '../types';
+import type { ChatHistory, ChatMessage, Conversation } from '../types';
 import { conversationKey, HISTORY_INDEX_KEY, parseStoredConversation, writeReadableHistoryRecord } from './history-records';
 
 const CHECKPOINT_MS = 5_000;
 export const PENDING_CREATION_KEY = 'ai-chat.history.create.v1';
+
+export type DeferredRelayReply = { conversationId: string; reply: ChatMessage };
+
+export function isProvisionalRelayReply(message: ChatMessage): boolean {
+  return message.webSearch?.status === 'pending' && message.webSearch.channel === 'relay' &&
+    !message.webSearch.citations?.length;
+}
+
+// Only the stored snapshot gets provisional relay text. The live chat waits for the final result.
+export function snapshotForSave(conversation: Conversation, deferred?: DeferredRelayReply): Conversation {
+  if (!deferred || deferred.conversationId !== conversation.id) return conversation;
+  const last = conversation.messages.at(-1);
+  const { reply } = deferred;
+  if (last?.id !== reply.id || last.role !== 'assistant' || last.status !== 'streaming' ||
+      last.webSearch?.status !== 'pending' || !reply.content.trim()) return conversation;
+  // A second interrupted attempt may replace a provisional fragment, never a cited answer.
+  if (last.content.trim() && !isProvisionalRelayReply(last)) return conversation;
+  return {
+    ...conversation,
+    messages: [...conversation.messages.slice(0, -1), {
+      ...reply, webSearch: { status: 'pending', channel: 'relay' },
+    }],
+  };
+}
 
 type HistoryStore = {
   getItem(key: string): Promise<string | null>;

@@ -334,7 +334,9 @@ test('streams partial Chinese text and applies final citations using Unicode off
     { type: 'response.completed', response: result },
   ]), {
     apiKey: '', signal: new AbortController().signal,
-    onDelta: (delta) => { text += delta; }, onResult: (final) => { finals.push(final); },
+    onDelta: (delta) => { text += delta; },
+    onDeferredText: () => assert.fail('Ordinary streams must not report deferred text'),
+    onResult: (final) => { finals.push(final); },
   });
   assert.equal(text, '🔎 已查阅');
   assert.deepEqual(finals, [{ content: answer, webSearch: { status: 'searched', citations: [
@@ -363,19 +365,43 @@ test('recognizes a completed search event when the relay final output only carri
   assert.equal(finals[1].webSearch.status, 'failed');
 });
 
-test('publishes one final relay answer even when text arrives before search events', async () => {
+test('reports cumulative relay snapshots before receiving the final answer', async () => {
+  const snapshots: string[] = [];
+  const expectedSnapshots = ['暂时无法核实。', '暂时无法核实。正在整理。'];
   const finals: ReturnType<typeof parseWebSearchResult>[] = [];
-  await readWebSearchResponse(streamedEvents([
+  const encoder = new TextEncoder();
+  const events = [
     { type: 'response.output_text.delta', delta: '暂时无法核实。' },
     { type: 'response.web_search_call.searching', item_id: 'search-1' },
-    { type: 'response.output_text.delta', delta: '正在整理。' },
+    { type: 'response.reasoning_text.delta', delta: 'internal' },
+    { type: 'response.output_text.delta', delta: '' },
+    { type: 'response.output_text.delta', delta: 123 },
+    { type: 'response.refusal.delta', delta: '正在整理。' },
     { type: 'response.web_search_call.completed', item_id: 'search-1' },
     { type: 'response.completed', response: { ...result, output: result.output.slice(1) } },
-  ]), {
+  ].values();
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const { done, value: event } = events.next();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (event.type === 'response.completed') {
+        assert.deepEqual(snapshots, expectedSnapshots);
+        assert.equal(finals.length, 0);
+      }
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\r\n\r\n`));
+    },
+  }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } });
+
+  await readWebSearchResponse(response, {
     apiKey: '', deferTextUntilFinal: true, signal: new AbortController().signal,
     onDelta: () => assert.fail('The relay answer must wait for the final response'),
+    onDeferredText: (content) => { snapshots.push(content); },
     onResult: (final) => { finals.push(final); },
   });
+  assert.deepEqual(snapshots, expectedSnapshots);
   assert.equal(finals.length, 1);
   assert.equal(finals[0].content, answer);
   assert.equal(finals[0].webSearch.status, 'searched');
@@ -405,15 +431,19 @@ test('does not mark a second unfinished search complete because the first search
 });
 
 test('preserves buffered relay text when the stream ends without a final response', async () => {
+  const snapshots: string[] = [];
   const finals: ReturnType<typeof parseWebSearchResult>[] = [];
   await assert.rejects(readWebSearchResponse(streamedEvents([
     { type: 'response.web_search_call.searching', item_id: 'search-1' },
-    { type: 'response.output_text.delta', delta: '部分文字' },
+    { type: 'response.output_text.delta', delta: '部分' },
+    { type: 'response.output_text.delta', delta: '文字' },
   ]), {
     apiKey: '', deferTextUntilFinal: true, signal: new AbortController().signal,
     onDelta: () => assert.fail('Partial text must only be published after closure'),
+    onDeferredText: (content) => { snapshots.push(content); },
     onResult: (final) => { finals.push(final); },
   }), /提前中断/);
+  assert.deepEqual(snapshots, ['部分', '部分文字']);
   assert.deepEqual(finals, [{ content: '部分文字', webSearch: { status: 'failed' } }]);
 });
 

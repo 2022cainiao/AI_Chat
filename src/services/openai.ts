@@ -121,6 +121,7 @@ export async function requestCompletion(options: {
   messages: ChatMessage[];
   signal: AbortSignal;
   onDelta: (text: string) => void;
+  onDeferredText?: (content: string) => void;
   onContext?: (summary: ContextSummary) => void;
   memory?: ConversationMemory;
   preparedContext?: PreparedContext;
@@ -247,6 +248,7 @@ export async function requestCompletion(options: {
         deferTextUntilFinal: search.relay,
         signal: controller.signal,
         onDelta,
+        onDeferredText: options.onDeferredText,
         onResult: ({ content, webSearch }) => onWebSearch({
           content, webSearch: { ...webSearch, channel: search.relay ? 'relay' : settings.provider },
         }),

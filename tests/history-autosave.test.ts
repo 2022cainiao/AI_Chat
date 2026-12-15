@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
-import { PENDING_CREATION_KEY, recoverPendingCreation, startReplyAutosave, writeActiveConversation } from '../src/lib/history-autosave';
+import { PENDING_CREATION_KEY, recoverPendingCreation, snapshotForSave, startReplyAutosave, writeActiveConversation } from '../src/lib/history-autosave';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../src/lib/history-records';
 import { deleteConversationRecords } from '../src/lib/history-delete';
+import { prepareContext } from '../src/lib/context';
+import { readWebSearchResponse } from '../src/lib/web-search';
 import type { ChatHistory, Conversation } from '../src/types';
+import { DEFAULT_SETTINGS } from '../src/types';
 
 const summary = { id: 'chat-1', title: '问题', updatedAt: 1, messageCount: 2 };
 const history: ChatHistory = { version: 2, activeId: summary.id, conversations: [summary] };
@@ -30,6 +33,82 @@ function memoryStore() {
     },
   };
 }
+
+test('recovers deferred relay text from a checkpoint before the final event without publishing it live', async () => {
+  const live: Conversation = {
+    ...conversation,
+    messages: [conversation.messages[0], {
+      id: 'a', role: 'assistant', status: 'streaming', content: '', webSearch: { status: 'pending' },
+    }],
+  };
+  const store = memoryStore();
+  const chunks = ['已收到', '部分回复'];
+  const body = chunks.map((delta) => `data: ${JSON.stringify({ type: 'response.output_text.delta', delta })}\n\n`).join('');
+  const response = new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  const enqueue = createHistoryWriteQueue();
+  const saves: Promise<void>[] = [];
+  await assert.rejects(readWebSearchResponse(response, {
+    apiKey: '', signal: new AbortController().signal, deferTextUntilFinal: true,
+    onDelta: () => assert.fail('relay text must stay hidden'),
+    onDeferredText(content) {
+      const snapshot = snapshotForSave(live, { conversationId: live.id, reply: { ...live.messages[1], content } });
+      saves.push(enqueue(() => writeActiveConversation(store, snapshot, history, { atomicBatch: true, isNew: false })));
+    },
+    onResult() {
+      assert.equal(saves.length, chunks.length);
+    },
+  }), /提前中断/);
+  await Promise.all(saves);
+  assert.equal(live.messages[1].content, '');
+  const saved = JSON.parse(store.data.get(conversationKey(live.id))!);
+  const recovered = normalizeInterruptedMessages(parseStoredConversation(saved, live.id));
+  assert.equal(recovered.messages.length, 2);
+  const partial = recovered.messages[1];
+  assert.equal(partial.content, chunks.join(''));
+  assert.equal(partial.status, 'cancelled');
+  assert.match(partial.error!, /未经核实.*重试/);
+  assert.deepEqual(partial.webSearch, { status: 'pending', channel: 'relay' });
+
+  const followUp = { id: 'q2', role: 'user', content: '还有吗？', status: 'complete' } as const;
+  const context = prepareContext([...recovered.messages, followUp], DEFAULT_SETTINGS);
+  assert.deepEqual(context.messages.map(({ id }) => id), ['q', 'q2']);
+  assert.equal(context.summary.omittedMessages, 1);
+
+  const retry: Conversation = { ...recovered, messages: [live.messages[0], { ...partial, status: 'streaming', error: undefined }] };
+  const next = snapshotForSave(retry, {
+    conversationId: retry.id,
+    reply: { ...live.messages[1], content: '本次重试的片段', model: 'new-model' },
+  });
+  const secondRecovery = normalizeInterruptedMessages(parseStoredConversation(next, live.id));
+  assert.equal(secondRecovery.messages[1].content, '本次重试的片段');
+  assert.equal(secondRecovery.messages[1].model, 'new-model');
+  assert.equal(secondRecovery.messages[1].status, 'cancelled');
+  assert.equal(retry.messages[1].content, chunks.join(''));
+});
+
+test('relay checkpoints cannot overwrite another conversation, a different reply, a retry or a final answer', () => {
+  const deferred = { conversationId: conversation.id, reply: { ...conversation.messages[1], content: '暂存片段' } };
+  const pending: Conversation = {
+    ...conversation,
+    messages: [conversation.messages[0], {
+      id: 'a', role: 'assistant', status: 'streaming', content: '', webSearch: { status: 'pending' },
+    }],
+  };
+  assert.equal(snapshotForSave(pending, { ...deferred, conversationId: 'other' }), pending);
+  assert.equal(snapshotForSave(pending, { ...deferred, reply: { ...deferred.reply, id: 'other' } }), pending);
+  assert.equal(snapshotForSave(pending, { ...deferred, reply: { ...deferred.reply, content: '  ' } }), pending);
+  for (const status of ['streaming', 'complete'] as const) {
+    const retained: Conversation = {
+      ...conversation,
+      messages: [conversation.messages[0], {
+        ...conversation.messages[1], status, webSearch: {
+          status: 'searched', citations: [{ title: '原来源', url: 'https://example.org/' }],
+        },
+      }],
+    };
+    assert.equal(snapshotForSave(retained, deferred), retained);
+  }
+});
 
 test('saves the question immediately, checkpoints continuous output and flushes completion', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

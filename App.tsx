@@ -14,7 +14,7 @@ import { HistoryModal } from './src/components/HistoryModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import { ProviderPicker } from './src/components/ProviderPicker';
 import { useChat } from './src/hooks/useChat';
-import { removeChatDrafts, saveChatDraft } from './src/lib/chat-drafts';
+import { getChatScreenKey, removeChatDrafts, saveChatDraft } from './src/lib/chat-drafts';
 import type { ChatDraftStore } from './src/lib/chat-drafts';
 import { getProviderConfigView } from './src/lib/providers';
 import { exaUsageCount } from './src/lib/exa-usage';
@@ -63,7 +63,7 @@ export default function App() {
       <StatusBar style="dark" />
       {ready ? <View style={styles.root} onLayout={hideSplashScreen}>
         <ChatScreen
-          key={chat.history.activeId ?? 'new-conversation'}
+          key={getChatScreenKey(draftKey)}
           draft={drafts.current.get(draftKey)}
           onDraftChange={(draft) => saveChatDraft(drafts.current, draftKey, draft)}
           conversation={chat.conversation}

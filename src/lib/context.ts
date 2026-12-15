@@ -391,7 +391,8 @@ export function prepareContext(
   const budget = usableInputBudget(settings.inputBudgetTokens);
   const additionalTokens = additionalInput ? textTokens(additionalInput) : 0;
   const current = source.at(-1);
-  const older = source.slice(0, -1);
+  const older = source.slice(0, -1).filter(({ role, webSearch }) =>
+    role !== 'assistant' || webSearch?.channel !== 'relay' || webSearch.status !== 'pending');
   const recentUsers = older.filter((message) => message.role === 'user').slice(-MAX_RECENT_TURNS);
   const recentStart = recentUsers[0] ? older.findIndex((message) => message.id === recentUsers[0].id) : older.length;
   const recent = older.slice(Math.max(0, recentStart));

@@ -9,7 +9,8 @@ import { deleteStoredConversations, findReferencedHistoryImages, loadConversatio
 import { MAX_BACKUP_BYTES, planBackupImport, restoreConversationImages, selectBackupConversations } from '../lib/backup-format';
 import { BackupRecoveryError } from '../lib/backup-recovery';
 import { HistoryDeletionRecoveryError } from '../lib/history-delete';
-import { startReplyAutosave } from '../lib/history-autosave';
+import { isProvisionalRelayReply, snapshotForSave, startReplyAutosave } from '../lib/history-autosave';
+import type { DeferredRelayReply } from '../lib/history-autosave';
 import { HistoryRenameRecoveryError } from '../lib/history-rename';
 import { searchHistoryMessages } from '../lib/history-search';
 import { assertImageCompatibility, createProviderState, getConversationModel, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, saveProviderKey, selectProviderKey, storedApiKeys, withProviderKey } from '../lib/providers';
@@ -93,6 +94,7 @@ export function useChat() {
   const [exaProgress, setExaProgress] = useState<(ExaProgress & { replyId: string; conversationId: string })>();
   const [retainedReplyId, setRetainedReplyId] = useState<string>();
   const request = useRef<AbortController | null>(null);
+  const deferredRelay = useRef<DeferredRelayReply | undefined>(undefined);
   const flushStream = useRef<(() => void) | null>(null);
   const savingProvider = useRef(false);
   const historyOperation = useRef(false);
@@ -198,7 +200,7 @@ export function useChat() {
       const revision = historyRevision.current;
       const current = latestConversation.current;
       if (current) {
-        await saveActiveConversation(current, snapshot, unpublishedId.current === current.id);
+        await saveActiveConversation(snapshotForSave(current, deferredRelay.current), snapshot, unpublishedId.current === current.id);
         if (unpublishedId.current === current.id) unpublishedId.current = null;
       } else {
         await saveHistory(snapshot);
@@ -430,9 +432,8 @@ export function useChat() {
       updateReply(generatedReply());
     }
     flushStream.current = flush;
-    const finishAutosave = startReplyAutosave(persistCurrentState, () => {
-      setError('聊天记录保存失败，请检查手机存储空间。');
-    });
+    const reportSaveFailure = () => setError('聊天记录保存失败，请检查手机存储空间。');
+    const finishAutosave = startReplyAutosave(persistCurrentState, reportSaveFailure);
     let evidence = reuse;
     try {
       if (exaPlan) {
@@ -530,6 +531,7 @@ export function useChat() {
       }
       controller.signal.throwIfAborted();
       const useNativeSearch = webSearch !== 'off' && Boolean(nativeSearch) && !evidence;
+      const saveRelayText = useNativeSearch && nativeSearch?.relay && (!retainedReply || isProvisionalRelayReply(retainedReply));
       await requestCompletion({
         settings,
         messages,
@@ -555,6 +557,15 @@ export function useChat() {
           if (!displayedContent) flush();
           else if (updateTimer === undefined) updateTimer = setTimeout(flush, STREAM_UPDATE_MS);
         },
+        onDeferredText: saveRelayText ? (text) => {
+          if (request.current !== controller || controller.signal.aborted) return;
+          const first = !deferredRelay.current;
+          if (first && !text.trim()) return;
+          deferredRelay.current = { conversationId, reply: { ...reply, content: text, context: replyContext } };
+          historyRevision.current += 1;
+          dirty.current = true;
+          if (first) void persistCurrentState().catch(reportSaveFailure);
+        } : undefined,
         onWebSearch: useNativeSearch ? (result) => {
           clearTimeout(updateTimer);
           updateTimer = undefined;
@@ -579,13 +590,16 @@ export function useChat() {
       if (!stopped && searchResult?.status === 'pending') searchResult = { status: 'failed' };
       const failure = stopped ? '已停止生成，可以重试。'
         : cause instanceof Error ? cause.message : '连接失败，请检查网络和 API 配置。';
+      // A failed retry can still have a newer relay fragment than the one recovered at startup.
+      const keepPrevious = retainedReply && !(deferredRelay.current && content.trim());
       updateReply({
-        ...(retainedReply ?? generatedReply()),
+        ...(keepPrevious ? retainedReply : generatedReply()),
         status: stopped ? 'cancelled' : 'error',
-        error: `${evidence && !stopped ? '已取得网页资料，生成回复失败。' : ''}${failure}${retainedReply ? '已保留上次回复。' : ''}`,
+        error: `${evidence && !stopped ? '已取得网页资料，生成回复失败。' : ''}${failure}${keepPrevious ? '已保留上次回复。' : ''}`,
       });
     } finally {
       clearTimeout(updateTimer);
+      deferredRelay.current = undefined;
       finishAutosave();
       flushStream.current = null;
       request.current = null;
