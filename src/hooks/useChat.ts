@@ -3,6 +3,8 @@ import { AppState } from 'react-native';
 import { fetch } from 'expo/fetch';
 
 import { cleanupOrphanImages, saveBackupImage } from '../services/images';
+import { loadDrafts, persistDraft } from '../services/storage';
+import { messageImages } from '../lib/attachments';
 import { exportChatBackup, importChatBackup } from '../services/backup';
 import { fetchProviderModels, requestCompletion, requestSearchDecision, validateSettings } from '../services/openai';
 import { deleteStoredConversations, findReferencedHistoryImages, loadConversation, loadExaUsage, loadHistory, loadSettings, recordExaSearch, renameStoredConversation, saveActiveConversation, saveConversation, saveHistory, saveRestoredConversations, saveSettings, secureStorageAvailable } from '../services/storage';
@@ -19,7 +21,8 @@ import { chatRoute } from '../lib/chat-route';
 import type { ChatRoute } from '../lib/chat-route';
 import { forkLink, forkQuestion, VERIFICATION_GUIDANCE } from '../lib/chat-turns';
 import type { Reask } from '../lib/chat-turns';
-import type { ChatDraft } from '../lib/chat-drafts';
+import { removeChatDrafts, saveChatDraft } from '../lib/chat-drafts';
+import type { ChatDraft, ChatDraftStore } from '../lib/chat-drafts';
 import { prepareContext } from '../lib/context';
 import { refreshConversationMemory } from '../lib/memory';
 import { QUESTION_MODES } from '../lib/question-modes';
@@ -97,6 +100,43 @@ export function useChat() {
   const pendingSave = useRef<Promise<void>>(Promise.resolve());
   const latestHistory = useRef(history);
   const latestConversation = useRef<Conversation | undefined>(undefined);
+  const drafts = useRef<ChatDraftStore>(new Map());
+  const blockedDrafts = useRef<Set<string | null> | undefined>(undefined);
+  const draftTimers = useRef(new Map<string | null, ReturnType<typeof setTimeout>>());
+  const submittedDrafts = useRef(new Map<string | null, string>());
+  const unsavedDrafts = useRef(new Set<string | null>());
+
+  function flushDraft(id: string | null) {
+    clearTimeout(draftTimers.current.get(id));
+    draftTimers.current.delete(id);
+    if (!blockedDrafts.current || blockedDrafts.current.has(id)) return;
+    const snapshot = drafts.current.get(id);
+    unsavedDrafts.current.delete(id);
+    return persistDraft(id, snapshot).catch(() => {
+      if (drafts.current.get(id) !== snapshot || submittedDrafts.current.has(id)) return;
+      if (id !== null && !latestHistory.current.conversations.some((item) => item.id === id)) return;
+      unsavedDrafts.current.add(id);
+      setError('草稿保存失败，请检查本机存储。');
+    });
+  }
+
+  function flushDrafts() {
+    for (const id of new Set([...draftTimers.current.keys(), ...unsavedDrafts.current])) void flushDraft(id);
+  }
+
+  function changeDraft(id: string | null, draft: ChatDraft) {
+    if (id !== null && !latestHistory.current.conversations.some((item) => item.id === id)) return;
+    submittedDrafts.current.delete(id);
+    const previous = drafts.current.get(id);
+    saveChatDraft(drafts.current, id, id === null ? { ...draft, modelSelection: draftModel } : draft);
+    clearTimeout(draftTimers.current.get(id));
+    if (!drafts.current.has(id) || previous?.image !== draft.image || previous?.file !== draft.file ||
+        previous?.additionalImages !== draft.additionalImages) {
+      void flushDraft(id);
+    } else {
+      draftTimers.current.set(id, setTimeout(() => flushDraft(id), 300));
+    }
+  }
 
   const updateConversation = useCallback((update: (value: Conversation | undefined) => Conversation | undefined) => {
     if (!historyWritable.current) return;
@@ -142,6 +182,16 @@ export function useChat() {
         historyWritable.current = true;
         latestHistory.current = saved.value;
         setHistory(saved.value);
+        try {
+          const result = await loadDrafts(saved.value);
+          if (!mounted) return;
+          drafts.current = result.drafts;
+          setDraftModel(result.drafts.get(null)?.modelSelection);
+          blockedDrafts.current = result.failed;
+          if (result.failed.size) setError('部分草稿无法读取，已暂停保存对应草稿。');
+        } catch {
+          setError('草稿读取失败，本次仅在内存中保留草稿。');
+        }
         if (saved.value.activeId) {
           try {
             const active = await loadConversation(saved.value.activeId);
@@ -162,12 +212,15 @@ export function useChat() {
       }
       if (!mounted) return;
       setReady(true);
-      if (saved.status === 'fulfilled' && historyWritable.current) {
+      if (saved.status === 'fulfilled' && historyWritable.current && blockedDrafts.current?.size === 0) {
         cleanupTimer = setTimeout(() => {
           void cleanupOrphanImages(async (candidates) => {
             if (!mounted || !historyWritable.current || historyOperation.current) return candidates;
             const revision = historyRevision.current;
-            const activeImages = new Set(latestConversation.current?.messages.flatMap(({ image }) => image ? [image.uri] : []));
+            const activeImages = new Set(latestConversation.current?.messages.flatMap(messageImages).map(({ uri }) => uri));
+            for (const draft of drafts.current.values()) {
+              for (const image of messageImages(draft)) activeImages.add(image.uri);
+            }
             const retained = await findReferencedHistoryImages(latestHistory.current, candidates, activeImages);
             if (!mounted || !historyWritable.current || historyOperation.current || historyRevision.current !== revision) {
               return candidates;
@@ -179,6 +232,7 @@ export function useChat() {
     });
     return () => {
       mounted = false;
+      flushDrafts();
       clearTimeout(cleanupTimer);
       request.current?.abort();
     };
@@ -193,6 +247,12 @@ export function useChat() {
       if (current) {
         await saveActiveConversation(snapshotForSave(current, deferredRelay.current), snapshot, unpublishedId.current === current.id);
         if (unpublishedId.current === current.id) unpublishedId.current = null;
+        // A later checkpoint can still finish the handoff after an initial write failure.
+        for (const [id, messageId] of submittedDrafts.current) {
+          if (!current.messages.some((message) => message.id === messageId)) continue;
+          submittedDrafts.current.delete(id);
+          void flushDraft(id);
+        }
       } else {
         await saveHistory(snapshot);
       }
@@ -204,7 +264,10 @@ export function useChat() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'active') flushStream.current?.();
+      if (state !== 'active') {
+        flushStream.current?.();
+        flushDrafts();
+      }
       if (state !== 'active' && dirty.current) {
         if (historyOperation.current) {
           saveAfterHistoryOperation.current = true;
@@ -349,6 +412,11 @@ export function useChat() {
     const current = latestConversation.current;
     if (!current) {
       setDraftModel(selection);
+      const draft = drafts.current.get(null);
+      if (draft) {
+        drafts.current.set(null, { ...draft, modelSelection: selection });
+        void flushDraft(null);
+      }
       return;
     }
     if (!historyWritable.current) throw new Error('当前对话无法保存模型，请先恢复聊天记录。');
@@ -653,6 +721,11 @@ export function useChat() {
       throw new Error('继续核查需要联网，请调整核查重点中的联网限制。');
     }
     let webSearch = requestedSearch;
+    const current = messages.at(-1);
+    if (current?.file && !current.content.trim() && (exaEnabled || delegatedSearch)) {
+      if (webSearch === 'required') throw new Error('请补充要联网查询的内容，或关闭联网后概括文件。');
+      webSearch = 'off';
+    }
     let searchFallback: WebSearch | undefined;
     const exaQuestion = webSearch !== 'off' && exaEnabled ? messages.at(-1) : undefined;
     const useNativeSearch = webSearch !== 'off' && Boolean(nativeSearch);
@@ -706,18 +779,18 @@ export function useChat() {
     return send({ text, mode: question.questionMode, replyToId: replyId }, { preference: 'required', source }, true);
   }
 
-  function send({ text: content, image, mode: questionMode, replyToId }: ChatDraft, override?: SearchOverride, verification?: true): boolean {
+  function send({ text: content, image, additionalImages, file, mode: questionMode, replyToId }: ChatDraft, override?: SearchOverride, verification?: true): boolean {
     if (!historyWritable.current) {
       throw new Error('聊天记录无法安全读取，发送已暂停以保护旧记录。');
     }
-    if (request.current || savingProvider.current || historyOperation.current || (!content.trim() && !image)) {
+    if (request.current || savingProvider.current || historyOperation.current || (!content.trim() && !image && !file)) {
       return false;
     }
     const attempt = override ? chatRoute(providers, rememberedModel, override.source) : route;
     const current = latestConversation.current;
     const conversationId = current?.id ?? createId();
     const message: ChatMessage = {
-      id: createId(), role: 'user', content: content.trim(), image, status: 'complete', questionMode, replyToId, verification,
+      id: createId(), role: 'user', content: content.trim(), image, additionalImages, file, status: 'complete', questionMode, replyToId, verification,
     };
     const messages = [...(current?.messages ?? []), message];
     const search = questionSearch(attempt, message, override?.preference);
@@ -726,9 +799,17 @@ export function useChat() {
     else {
       unpublishedId.current = conversationId;
       updateConversation(() => ({
-        id: conversationId, title: (content.trim() || '图片问答').slice(0, 24), updatedAt: Date.now(), messages,
+        id: conversationId, title: (content.trim() || file?.name || '图片问答').slice(0, 24), updatedAt: Date.now(), messages,
       }));
       setDraftModel(undefined);
+    }
+    if (!verification) {
+      const id = current?.id ?? null;
+      submittedDrafts.current.set(id, message.id);
+      unsavedDrafts.current.delete(id);
+      drafts.current.delete(id);
+      clearTimeout(draftTimers.current.get(id));
+      draftTimers.current.delete(id);
     }
     void generateReply(conversationId, messages, current?.memory, prepared);
     return true;
@@ -787,8 +868,9 @@ export function useChat() {
   }
 
   async function selectConversation(id: string | null) {
-    if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current || id === latestHistory.current.activeId) return;
+    if (!historyWritable.current || request.current || savingProvider.current || historyOperation.current || id === latestHistory.current.activeId) return false;
     historyOperation.current = true;
+    flushDrafts();
     try {
       await persistCurrentState();
       const selected = id ? await loadConversation(id) : null;
@@ -801,9 +883,10 @@ export function useChat() {
       historyRevision.current += 1;
       dirty.current = false;
       setHistory(next);
+      return true;
     } catch {
       setError('切换对话失败，当前对话仍保留在屏幕上。请检查本地存储空间。');
-      return;
+      return false;
     } finally {
       finishHistoryOperation();
     }
@@ -819,13 +902,14 @@ export function useChat() {
     historyOperation.current = true;
     try {
       const selected = new Set(ids);
+      flushDrafts();
       const active = latestConversation.current;
       const deletesActive = active !== undefined && selected.has(active.id);
       if (deletesActive) await pendingSave.current.catch(() => undefined);
       else await persistCurrentState().catch((cause: unknown) => {
         throw new Error('当前对话保存失败，请检查手机存储后重试。', { cause });
       });
-      const { history: next, cleanupPending } = await deleteStoredConversations(latestHistory.current, selected, active);
+      const { history: next, cleanupPending } = await deleteStoredConversations(latestHistory.current, selected, drafts.current, active);
       latestHistory.current = next;
       historyRevision.current += 1;
       dirty.current = false;
@@ -834,6 +918,12 @@ export function useChat() {
         unpublishedId.current = null;
         latestConversation.current = undefined;
         setConversation(undefined);
+      }
+      removeChatDrafts(drafts.current, ids);
+      for (const id of ids) {
+        blockedDrafts.current?.delete(id);
+        unsavedDrafts.current.delete(id);
+        submittedDrafts.current.delete(id);
       }
       return { cleanupPending };
     } catch (error) {
@@ -939,6 +1029,7 @@ export function useChat() {
   }
 
   return {
+    drafts: drafts.current, changeDraft,
     ready, busy, error, settings, providers, history, secureStorageReady,
     exa, exaUsage, exaProgress, keyId, keyLabel: key?.label, activeReply,
     selectedKeyMissing: Boolean(rememberedModel?.keyId && !key),

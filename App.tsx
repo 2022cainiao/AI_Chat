@@ -5,7 +5,7 @@ import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { useFonts } from 'expo-font';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
 import { initialWindowMetrics, SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -14,20 +14,20 @@ import { HistoryModal } from './src/components/HistoryModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import { ProviderPicker } from './src/components/ProviderPicker';
 import { useChat } from './src/hooks/useChat';
-import { getChatScreenKey, removeChatDrafts, saveChatDraft } from './src/lib/chat-drafts';
-import type { ChatDraftStore } from './src/lib/chat-drafts';
+import { getChatScreenKey } from './src/lib/chat-drafts';
 import { getProviderConfigView } from './src/lib/providers';
 import { answerVersions } from './src/lib/chat-turns';
-import { delegateOptions } from './src/lib/chat-route';
 import { exaUsageCount } from './src/lib/exa-usage';
-import { removeImage } from './src/services/images';
-import { colors } from './src/theme';
+import { ThemeContext, useAppAppearance } from './src/theme';
+import { palettes } from './src/lib/appearance';
 
 if (Platform.OS !== 'web') {
   void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 }
 
 export default function App() {
+  const appearance = useAppAppearance();
+  const colors = palettes[appearance.scheme];
   const chat = useChat();
   const exaUsed = chat.exaUsage ? exaUsageCount(chat.exaUsage) : null;
   const providerConfigs = useMemo(() => getProviderConfigView(chat.providers), [chat.providers]);
@@ -39,42 +39,31 @@ export default function App() {
   const [reopenChat, setReopenChat] = useState(0);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [reaskId, setReaskId] = useState<string>();
-  const [versionTarget, setVersionTarget] = useState<{ id: string; questionId: string }>();
-  const drafts = useRef<ChatDraftStore>(new Map());
+  const [target, setTarget] = useState<{ id: string; questionId?: string; messageIds?: string[] }>();
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold,
   });
 
-  const ready = chat.ready && (fontsLoaded || Boolean(fontError));
+  const ready = chat.ready && appearance.preference !== undefined && (fontsLoaded || Boolean(fontError));
   const draftKey = chat.history.activeId;
   const versions = useMemo(() => draftKey ? answerVersions(chat.history.conversations, draftKey) : new Map<string, string[]>(),
     [chat.history.conversations, draftKey]);
-  const delegates = useMemo(() => chat.keyId
-    ? delegateOptions(providerConfigs, chat.settings.provider, chat.keyId, chat.searchSource) : [],
-  [providerConfigs, chat.settings.provider, chat.keyId, chat.searchSource]);
 
-  async function deleteConversations(ids: readonly string[]) {
-    const result = await chat.deleteConversations(ids);
-    const draftImages = removeChatDrafts(drafts.current, ids);
-    let cleanupPending = result.cleanupPending;
-    for (const image of draftImages) {
-      try {
-        await removeImage(image);
-      } catch {
-        cleanupPending = true;
-      }
-    }
-    return { cleanupPending };
+  async function openConversation(id: string | null, messageIds?: string[], questionId?: string) {
+    if (id !== draftKey && !await chat.selectConversation(id)) return;
+    setTarget(id && (messageIds || questionId) ? { id, messageIds, questionId } : undefined);
+    if (id !== null) setReopenChat((previous) => previous + 1);
   }
 
   return (
-    <SafeAreaProvider initialMetrics={initialWindowMetrics} style={styles.root}>
-      <StatusBar style="dark" />
+    <SafeAreaProvider initialMetrics={initialWindowMetrics} style={[styles.root, { backgroundColor: colors.background }]}>
+      <StatusBar style={appearance.scheme === 'dark' ? 'light' : 'dark'} />
+      <ThemeContext.Provider value={appearance.scheme}>
       {ready ? <View style={styles.root} onLayout={hideSplashScreen}>
         <ChatScreen
           key={getChatScreenKey(draftKey)}
-          draft={drafts.current.get(draftKey)}
-          onDraftChange={(draft) => saveChatDraft(drafts.current, draftKey, draft)}
+          draft={chat.drafts.get(draftKey)}
+          onDraftChange={(draft) => chat.changeDraft(draftKey, draft)}
           conversation={chat.conversation}
           configured={chat.configured}
           model={chat.settings.model}
@@ -89,15 +78,14 @@ export default function App() {
           searchChannel={chat.searchChannel}
           retryChannel={chat.retryChannel}
           searchSource={chat.searchSource}
-          delegates={delegates}
+          providers={providerConfigs}
           keyId={chat.keyId}
           activeReply={chat.activeReply}
           versions={versions}
-          initialQuestionId={versionTarget?.id === draftKey ? versionTarget.questionId : undefined}
-          onVersion={(id, questionId) => {
-            setVersionTarget({ id, questionId });
-            void chat.selectConversation(id);
-          }}
+          initialQuestionId={target?.id === draftKey ? target.questionId : undefined}
+          matches={target?.id === draftKey ? target.messageIds : undefined}
+          onCloseMatches={() => setTarget(undefined)}
+          onVersion={(id, questionId) => openConversation(id, undefined, questionId)}
           onReask={chat.reask}
           onVerify={chat.verify}
           busy={chat.busy}
@@ -107,6 +95,8 @@ export default function App() {
           onSettings={() => setSettingsOpen(true)}
           onModels={(questionId) => { setReaskId(questionId); setModelsOpen(true); }}
           onHistory={() => setHistoryOpen(true)}
+          onNewChat={() => openConversation(null)}
+          hasNewDraft={chat.drafts.has(null)}
           onDismissError={chat.dismissError}
           onSearchPreferenceChange={chat.changeSearchPreference}
           onSend={chat.send}
@@ -115,6 +105,7 @@ export default function App() {
         />
         <SettingsModal
           visible={settingsOpen}
+          appearance={appearance}
           providers={providerConfigs}
           conversationProvider={chat.settings.provider}
           busy={chat.busy}
@@ -145,12 +136,9 @@ export default function App() {
           visible={historyOpen}
           busy={chat.busy}
           history={chat.history}
-          onSelect={(id) => {
-            setVersionTarget(undefined);
-            if (id !== null && id === chat.history.activeId) setReopenChat((previous) => previous + 1);
-            else void chat.selectConversation(id);
-          }}
-          onDelete={deleteConversations}
+          drafts={chat.drafts}
+          onSelect={openConversation}
+          onDelete={chat.deleteConversations}
           onSearchMessages={chat.searchHistory}
           onRename={chat.renameConversation}
           onExport={chat.exportBackup}
@@ -160,6 +148,7 @@ export default function App() {
       </View> : Platform.OS === 'web' ? (
         <View style={styles.loading}><ActivityIndicator size="large" color={colors.primary} /></View>
       ) : null}
+      </ThemeContext.Provider>
     </SafeAreaProvider>
   );
 }
@@ -169,6 +158,6 @@ function hideSplashScreen() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.background },
+  root: { flex: 1 },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
 });

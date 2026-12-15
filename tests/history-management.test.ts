@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { deleteConversationRecords, recoverPendingDeletion } from '../src/lib/history-delete';
+import { draftStorageKey } from '../src/lib/chat-drafts';
+import type { ChatDraftStore } from '../src/lib/chat-drafts';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, readOrMigrateHistory } from '../src/lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../src/lib/history-rename';
 import { normalizeHistoryQuery, searchHistoryMessages } from '../src/lib/history-search';
@@ -43,6 +45,19 @@ test('matches message text without case or width differences and reports unavail
   const result = await searchHistoryMessages(summaries, 'abc-123', load, new AbortController().signal);
   assert.deepEqual([...result.ids], [conversation.id]);
   assert.equal(result.unreadable, 1);
+});
+
+test('returns one result per message, latest first, with a snippet from the matching attachment', async () => {
+  const original = conversation.messages[0];
+  const messages = [
+    original,
+    { ...original, id: '2', content: '', file: { name: 'ABC-123.csv', text: 'abc-123' } },
+    { ...original, id: '3', content: '总结', file: { name: 'notes.md', text: '段落'.repeat(40) + '\nＡＢＣ－１２３\n结尾' } },
+  ];
+  const result = await searchHistoryMessages(history.conversations, ' AbC-123 ', async () => ({ ...conversation, messages }), new AbortController().signal);
+  const match = result.matches.get(conversation.id);
+  assert.deepEqual(match?.messageIds, ['3', '2', '1']);
+  assert.match(match!.snippet, /^….* ABC-123 结尾$/);
 });
 
 test('stops reading conversations when the search is cancelled', async () => {
@@ -189,6 +204,27 @@ test('deletes the selected batch, clears the active ID and keeps shared images',
   assert.equal(data.has(deletionMarker), false);
   assert.deepEqual(reads, [active.id, second.id, kept.id]);
   assert.deepEqual(removedImages, [unsavedImage.uri, exclusive.uri]);
+});
+
+test('removes only the selected drafts and protects references in second photos and other drafts', async () => {
+  const { store, data, fixture, active, kept, exclusive, removedImages, load, removeImage, selected } = setupDeletion();
+  const other = { ...exclusive, id: 'other', uri: 'file:///other.jpg' };
+  const unused = { ...exclusive, id: 'unused', uri: 'file:///unused.jpg' };
+  const drafts: ChatDraftStore = new Map([
+    [active.id, { text: '', image: other, additionalImages: [unused] }],
+    [null, { text: '', image: other }],
+    [kept.id, { text: 'keep' }],
+  ]);
+  for (const [id, draft] of drafts) data.set(draftStorageKey(id), JSON.stringify(draft));
+  data.set(conversationKey(kept.id), JSON.stringify({
+    ...kept, messages: [{ ...kept.messages[0], additionalImages: [exclusive] }],
+  }));
+  const result = await deleteConversationRecords(store, fixture, selected, load, removeImage, active, drafts);
+  assert.equal(result.cleanupPending, false);
+  assert.equal(data.has(draftStorageKey(active.id)), false);
+  assert.equal(data.has(draftStorageKey(null)), true);
+  assert.equal(data.has(draftStorageKey(kept.id)), true);
+  assert.deepEqual(removedImages, [unused.uri]);
 });
 
 test('keeps all records and images if publishing the deletion fails', async () => {

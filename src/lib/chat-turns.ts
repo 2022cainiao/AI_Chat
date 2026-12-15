@@ -12,10 +12,10 @@ export function forkQuestion(current: Conversation, { questionId, text }: Reask)
   const question = current.messages[index];
   if (!question) throw new Error('找不到对应的原问题，请重新打开对话。');
   const content = (text ?? question.content).trim();
-  if (!content && !question.image) throw new Error('请输入问题。');
+  if (!content && !question.image && !question.file) throw new Error('请输入问题。');
   // Keep message IDs local to this branch. Later messages and their memory must stay in the original.
   return {
-    id: createId(), title: `分支 · ${(content || '图片问答').slice(0, 24)}`, updatedAt: Date.now(),
+    id: createId(), title: `分支 · ${(content || question.file?.name || '图片问答').slice(0, 24)}`, updatedAt: Date.now(),
     messages: [...current.messages.slice(0, index), {
       ...question, content, ...(question.verification && text !== undefined ? { verification: undefined } : {}),
     }],

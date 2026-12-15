@@ -1,11 +1,11 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, FlatList, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { modelChoices, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfigView } from '../lib/providers';
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles } from '../theme';
 import type { ModelSelection } from '../types';
 import { ProviderIcon } from './ProviderIcon';
 
@@ -23,6 +23,7 @@ type Props = {
 };
 
 export function ProviderPicker({ visible, providers, activeModel, busy, reanswer, onGetChatModels, onFavorite, onActivate, onSettings, onClose }: Props) {
+  const { colors, styles, inputProps } = useStyles();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [available, setAvailable] = useState<string[]>();
@@ -60,6 +61,19 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
   const models = modelChoices(providers, activeModel);
   const activeKey = providers.credentials[activeModel.provider].keys.find((entry) => entry.id === activeModel.keyId);
   const disabled = busy || saving || loading;
+  const browsing = available && activeKey;
+
+  function backToSaved() {
+    Keyboard.dismiss();
+    setAvailable(undefined);
+  }
+
+  const manageModels = (
+    <Pressable style={styles.settings} accessibilityRole="button" accessibilityLabel="管理服务商和模型" onPress={onSettings} disabled={saving}>
+      <Ionicons name="settings-outline" size={18} color={colors.primary} />
+      <Text style={styles.settingsText}>管理服务商和模型</Text>
+    </Pressable>
+  );
 
   async function favorite(selection: ModelSelection, value: boolean) {
     setSaving(true);
@@ -101,25 +115,30 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
         <Pressable accessibilityLabel="关闭模型切换" style={StyleSheet.absoluteFill} onPress={onClose} disabled={saving} />
         <SafeAreaView edges={['bottom']} style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>{reanswer ? '换模型回答' : '切换模型和 Key'}</Text>
+            {browsing ? <>
+              <Pressable style={styles.close} accessibilityRole="button" accessibilityLabel="返回已保存的模型和 Key" disabled={saving} onPress={backToSaved}>
+                <Ionicons name="arrow-back" size={21} color={colors.primary} />
+              </Pressable>
+              <TextInput {...inputProps} accessibilityLabel="搜索模型" style={styles.input} value={query} onChangeText={setQuery}
+                autoCapitalize="none" autoCorrect={false} placeholder="搜索模型 ID" placeholderTextColor={colors.muted} />
+            </> : <Text style={styles.title}>{reanswer ? '换模型回答' : '切换模型和 Key'}</Text>}
             <Pressable style={styles.close} accessibilityLabel="关闭模型选择" onPress={onClose} disabled={saving}>
               <Ionicons name="close" size={22} color={colors.text} />
             </Pressable>
           </View>
           {busy ? <Text style={styles.hint}>正在生成回复，请先停止生成再切换。</Text> : null}
-          {reanswer ? <Text style={styles.hint}>点选后将把原问题和此前的上下文发给所选模型，在新分支中回答。核查问题会重新联网。</Text> : null}
-          {activeKey ? (
-            <Pressable style={styles.settings} disabled={busy || saving || loading} onPress={available ? () => setAvailable(undefined) : loadModels}>
-              {loading ? <ActivityIndicator color={colors.primary} /> : <Ionicons name={available ? 'arrow-back' : 'list'} size={18} color={colors.primary} />}
-              <Text style={styles.settingsText}>{available ? '返回已保存的模型和 Key' : '获取当前 Key 的其他模型'}</Text>
+          {reanswer ? <Text style={styles.hint}>{browsing ? '点选后发送上下文，在新分支回答。' : '点选后将把原问题和此前的上下文发给所选模型，在新分支中回答。核查问题会重新联网。'}</Text> : null}
+          {activeKey && !browsing ? (
+            <Pressable style={styles.settings} disabled={disabled} onPress={loadModels}>
+              {loading ? <ActivityIndicator color={colors.primary} /> : <Ionicons name="list" size={18} color={colors.primary} />}
+              <Text style={styles.settingsText}>获取当前 Key 的其他模型</Text>
             </Pressable>
           ) : null}
-          {available && activeKey ? <>
-            <TextInput accessibilityLabel="搜索模型" style={styles.input} value={query} onChangeText={setQuery}
-              autoCapitalize="none" autoCorrect={false} placeholder="搜索模型 ID" placeholderTextColor={colors.muted} />
-            <FlatList style={styles.choices} keyboardShouldPersistTaps="handled" keyExtractor={(id) => id}
+          {available && activeKey ? (
+            <FlatList style={styles.choices} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" keyExtractor={(id) => id}
               data={available.filter((id) => id.toLowerCase().includes(query.trim().toLowerCase()))}
               ListEmptyComponent={<Text style={styles.hint}>没有匹配的模型。</Text>}
+              ListFooterComponent={manageModels}
               renderItem={({ item }) => (
                 <View style={[styles.row, item === activeModel.model && styles.selected]}>
                   <Pressable accessibilityRole="button" style={styles.choice} onPress={() => activate({ ...activeModel, model: item })} disabled={disabled}>
@@ -129,7 +148,7 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
                 </View>
               )}
             />
-          </> : <ScrollView style={styles.choices}>
+          ) : <ScrollView style={styles.choices}>
           {models.map(({ provider, model, keyId, label, favorite }) => {
             const configured = Boolean(keyId && model);
             const selected = configured && activeModel.provider === provider && activeModel.model === model && activeModel.keyId === keyId;
@@ -155,23 +174,20 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
           </ScrollView>}
           {error ? <Text style={styles.error} accessibilityRole="alert">{error}</Text> : null}
           {saving ? <ActivityIndicator style={styles.loader} color={colors.primary} /> : null}
-          <Pressable style={styles.settings} accessibilityLabel="管理服务商和模型" onPress={onSettings} disabled={saving}>
-            <Ionicons name="options-outline" size={18} color={colors.primary} />
-            <Text style={styles.settingsText}>管理服务商和模型</Text>
-          </Pressable>
+          {!browsing ? manageModels : null}
         </SafeAreaView>
       </KeyboardAvoidingView>
     </Modal>
   );
 }
 
-const styles = StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: '#1B26225C', justifyContent: 'flex-end' },
-  sheet: { maxHeight: '85%', paddingHorizontal: 22, paddingTop: 16, backgroundColor: colors.background, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
+const useStyles = themedStyles((colors) => StyleSheet.create({
+  overlay: { flex: 1, backgroundColor: colors.scrim, justifyContent: 'flex-end' },
+  sheet: { width: '100%', maxWidth: 640, alignSelf: 'center', maxHeight: '90%', paddingHorizontal: 16, paddingTop: 10, backgroundColor: colors.background, borderTopLeftRadius: 26, borderTopRightRadius: 26 },
   choices: { flexGrow: 0, flexShrink: 1, marginTop: 8 },
-  input: { minHeight: 44, paddingHorizontal: 12, backgroundColor: colors.surface, borderRadius: 12, fontSize: 15, color: colors.text },
+  input: { flex: 1, minWidth: 0, minHeight: 44, paddingHorizontal: 12, backgroundColor: colors.surface, borderRadius: 12, fontSize: 16, color: colors.text },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  title: { fontFamily: fonts.semibold, color: colors.text, fontSize: 20 },
+  title: { flexShrink: 1, fontFamily: fonts.semibold, color: colors.text, fontSize: 20 },
   close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   hint: { fontFamily: fonts.regular, color: colors.muted, fontSize: 13, lineHeight: 21, marginTop: 6, marginBottom: 18 },
   row: { flexDirection: 'row', alignItems: 'center', paddingRight: 6, borderWidth: 1, borderColor: colors.border, borderRadius: 17, marginBottom: 12, backgroundColor: colors.surface },
@@ -183,6 +199,6 @@ const styles = StyleSheet.create({
   model: { fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted, marginTop: 5 },
   error: { fontFamily: fonts.regular, color: colors.danger, fontSize: 13, lineHeight: 21, marginVertical: 8 },
   loader: { marginVertical: 8 },
-  settings: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 52, marginBottom: 14 },
-  settingsText: { fontFamily: fonts.medium, fontSize: 14, color: colors.primary },
-});
+  settings: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 48, marginBottom: 4 },
+  settingsText: { flexShrink: 1, fontFamily: fonts.medium, fontSize: 14, color: colors.primary },
+}));

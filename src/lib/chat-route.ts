@@ -35,14 +35,18 @@ export function chatRoute(providers: ProviderState, selection?: ModelSelection, 
 export type ChatRoute = ReturnType<typeof chatRoute>;
 export type SearchOption = { source: SearchSource; label: string; available: boolean };
 
-export function delegateOptions(providers: ProviderConfigView, chatProvider: ProviderId, keyId: string, selected: SearchSource) {
+export function delegateOptions(providers: ProviderConfigView, chatProvider: ProviderId, keyId: string, selected: SearchSource, draftSource?: SearchSource) {
   const choices: SearchOption[] = [];
   for (const provider of PROVIDERS) {
     for (const entry of providers.credentials[provider].keys) {
       if (provider === chatProvider && entry.id === keyId) continue;
       const saved = entry.model ?? providers.profiles[provider].model;
       const current = typeof selected === 'object' && selected.provider === provider && selected.keyId === entry.id ? selected.model : saved;
-      for (const model of new Set([current, saved, ...(entry.favorites ?? [])])) {
+      const models = new Set([current, saved, ...(entry.favorites ?? [])]);
+      if (typeof draftSource === 'object' && draftSource.provider === provider && draftSource.keyId === entry.id) {
+        models.add(draftSource.model);
+      }
+      for (const model of models) {
         const source = { provider, model, keyId: entry.id };
         if (getWebSearchEndpoint({ ...source, baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch })) {
           choices.push({ source, label: `${entry.label} · ${PROVIDER_NAMES[provider]} · ${model}`, available: true });

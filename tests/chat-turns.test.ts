@@ -33,6 +33,17 @@ test('forks only the prefix and the edited question, preserving its image, mode 
   assert.throws(() => forkQuestion(chat, { questionId: 'first', text: ' ' }), /输入问题/);
 });
 
+test('branches a file-only question and excludes file contents from delegated search planning', () => {
+  const file = { name: '记录.txt', text: '仅用于回答的内容' };
+  const question = { ...chat.messages[0], content: '', file };
+  const branch = forkQuestion({ ...chat, messages: [question] }, { questionId: question.id });
+  assert.match(branch.title, /记录\.txt/);
+  assert.deepEqual(parseStoredConversation(branch).messages[0].file, file);
+  const edited = forkQuestion(branch, { questionId: question.id, text: '查找比赛结果' });
+  assert.deepEqual(edited.messages[0].file, file);
+  assert.deepEqual(buildDelegatedSearchQuery(edited.messages, []), { question: '查找比赛结果' });
+});
+
 test('links sibling versions of one question across restarts and skips deleted versions', () => {
   const main: ConversationSummary = { id: 'main', title: '', updatedAt: 1, messageCount: 5 };
   const first = { ...main, id: 'one', fork: forkLink([main], main.id, 'first') };

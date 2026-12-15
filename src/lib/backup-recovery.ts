@@ -1,6 +1,7 @@
 import type { BackupImportItem } from './backup-format';
 import type { ChatHistory, Conversation, ConversationSummary } from '../types';
 import { conversationKey, HISTORY_INDEX_KEY, writeReadableHistoryRecord } from './history-records';
+import { recoverPendingDeletion } from './history-delete';
 const PENDING_BACKUP_KEY = 'ai-chat.backup.pending.v1';
 
 type Store = {
@@ -53,6 +54,8 @@ export async function writeRestoredBackup(
   cleanupImages: CleanupImages,
 ): Promise<ChatHistory> {
   await recoverPendingBackup(store, history, cleanupImages);
+  // A restored conversation can reuse a deleted ID. Finish removing its old draft first.
+  await recoverPendingDeletion(store, history);
   const pending = { batchId, ids: items.map(({ id }) => id) };
   const existingIds = new Set(history.conversations.map((item) => item.id));
   if (pending.ids.some((id) => existingIds.has(id)) || new Set(pending.ids).size !== pending.ids.length) {

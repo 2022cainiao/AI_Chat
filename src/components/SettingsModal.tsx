@@ -9,7 +9,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import type { ModelInfo } from '../lib/openai-protocol';
 import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
 import { MAX_EXA_SEARCHES } from '../lib/exa-research';
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles, type useAppAppearance } from '../theme';
 import { PROVIDERS, PROVIDER_NAMES, replacementConfig, sameSearchSource } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView, SearchConfigChange } from '../lib/providers';
 import { getRelayResponsesUrl } from '../lib/web-search';
@@ -21,6 +21,7 @@ import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
   visible: boolean;
+  appearance: ReturnType<typeof useAppAppearance>;
   providers: ProviderConfigView;
   conversationProvider: ProviderId;
   busy: boolean;
@@ -40,7 +41,14 @@ type KeyEntry = ProviderConfigView['credentials'][ProviderId]['keys'][number];
 type KeyEdit = { action: 'add' } | { action: 'replace' | 'rename'; entry: KeyEntry };
 type ExaDraft = { source?: SearchSource; limit?: string; replacement?: string; action?: 'replace' | 'delete' | null };
 
-export function SettingsModal({ visible, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onStoreKey, onRenameKey, onActivateKey, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
+const appearanceOptions = [
+  { value: 'system', label: '跟随系统', icon: 'contrast-outline' },
+  { value: 'light', label: '浅色', icon: 'sunny-outline' },
+  { value: 'dark', label: '深色', icon: 'moon-outline' },
+] as const;
+
+export function SettingsModal({ visible, appearance, providers, conversationProvider, busy, secureStorageReady, exaUsed, onSave, onStoreKey, onRenameKey, onActivateKey, onDeleteKey, onTestConnection, onGetModels, onClose }: Props) {
+  const { colors, styles, inputProps } = useStyles();
   const [selectedProvider, setSelectedProvider] = useState(conversationProvider);
   const [drafts, setDrafts] = useState(providers.profiles);
   const draft = drafts[selectedProvider];
@@ -227,10 +235,10 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     return (
       <View style={styles.keyEntry}>
         <Text style={styles.hint}>{adding ? '新 Key 使用当前填写的 API 地址和默认模型。' : renaming ? '为这条 Key 设置别名。' : `更换 ${edit.entry.label} · ${edit.entry.baseUrl} · ${keyConfig.model || '待配置模型'}`}</Text>
-        <TextInput style={styles.input} value={keyLabel} onChangeText={setKeyLabel} maxLength={32}
+        <TextInput {...inputProps} style={styles.input} value={keyLabel} onChangeText={setKeyLabel} maxLength={32}
           placeholder="Key 别名，例如官方或备用" placeholderTextColor={colors.muted} accessibilityLabel="Key 别名" editable={!pending} />
         {!renaming ? (
-          <TextInput selectionColor={colors.primary} style={styles.input} value={replacement} onChangeText={updateReplacement}
+          <TextInput {...inputProps} style={styles.input} value={replacement} onChangeText={updateReplacement}
             placeholder="输入 API Key" placeholderTextColor={colors.muted} secureTextEntry
             autoComplete="off" textContentType="none" importantForAutofill="no" autoCapitalize="none"
             autoCorrect={false} spellCheck={false} editable={!pending} accessibilityLabel="输入 API Key" />
@@ -377,12 +385,12 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <Ionicons name="chevron-back" size={24} color={colors.text} />
             </Pressable>
           ) : null}
-          <Text style={styles.title}>{selectingModel ? '选择模型' : 'API 配置'}</Text>
-          <Pressable style={styles.headerButton} accessibilityLabel="关闭配置" onPress={close} disabled={task === 'save' || task === 'key'} hitSlop={6}>
+          <Text accessibilityRole="header" style={styles.title}>{selectingModel ? '选择模型' : '设置'}</Text>
+          <Pressable style={styles.headerButton} accessibilityLabel="关闭设置" onPress={close} disabled={task === 'save' || task === 'key'} hitSlop={6}>
             <Ionicons name="close" size={24} color={colors.text} />
           </Pressable>
         </View>
-        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
           {selectingModel ? (
             <View style={styles.picker}>
               <View style={styles.pickerToolbar}>
@@ -392,7 +400,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                   <Text style={styles.secondaryText}>刷新</Text>
                 </Pressable>
               </View>
-              <TextInput
+              <TextInput {...inputProps}
                 style={[styles.input, styles.search]} value={search} onChangeText={setSearch}
                 placeholder="搜索模型名称" placeholderTextColor={colors.muted}
                 autoCapitalize="none" autoCorrect={false} accessibilityLabel="搜索模型"
@@ -415,18 +423,29 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                   </Pressable>
                 )}
               />
-              <Text style={styles.pickerHint}>如果服务商提供上下文或输出限制，选择模型时会据此收紧预算。图片能力请以服务商说明为准。</Text>
+              <Text style={styles.pickerHint}>选择模型时会按服务商返回的限制调整预算。</Text>
             </View>
           ) : (
-          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-            <View style={styles.intro}>
-              <Text style={styles.introTitle}>连接你自己的模型</Text>
-              <Text style={styles.description}>在这里管理各服务商的 Key、默认模型和联网配置。切换当前会话的模型或 Key 可点聊天顶部。</Text>
+          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
+            <Text style={styles.sectionTitle} accessibilityRole="header">外观</Text>
+            <View style={styles.appearanceOptions} accessibilityRole="radiogroup" accessibilityLabel="外观">
+              {appearanceOptions.map(({ value, label, icon }) => {
+                const checked = appearance.preference === value;
+                return (
+                  <Pressable key={value} accessibilityRole="radio" accessibilityState={{ checked }}
+                    onPress={() => appearance.change(value)} style={[styles.appearanceOption, checked && styles.selectedModel]}>
+                    <Ionicons name={icon} size={19} color={checked ? colors.primary : colors.muted} />
+                    <Text style={[styles.appearanceLabel, checked && styles.checkedLabel]}>{label}</Text>
+                  </Pressable>
+                );
+              })}
             </View>
+            {appearance.error ? <Text accessibilityRole="alert" style={styles.warning}>{appearance.error}</Text> : null}
 
             {visible ? <AppUpdateSettings /> : null}
             {visible ? <ApiUsagePanel busy={pending} /> : null}
 
+            <Text accessibilityRole="header" style={[styles.sectionTitle, styles.apiTitle]}>API 配置</Text>
             <View style={styles.providers}>
               {PROVIDERS.map((provider) => (
                 <Pressable
@@ -445,8 +464,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             {busy ? <Text style={styles.feedback}>正在生成回复，停止生成后可以保存和切换配置。</Text> : null}
 
             <Text style={styles.label}>API 地址 / Base URL</Text>
-            <TextInput
-              selectionColor={colors.primary}
+            <TextInput {...inputProps}
               style={styles.input} value={keyConfig.baseUrl}
               onChangeText={(value) => editingKey?.action === 'add'
                 ? setNewKey((current) => ({ ...current, baseUrl: value })) : update('baseUrl', value)}
@@ -532,8 +550,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             <Text style={styles.label}>{editingKey?.action === 'add' ? '新 Key 的默认模型'
               : editingKey?.action === 'replace' ? `${editingKey.entry.label} 的默认模型`
                 : activeKey ? `${activeKey.label} 的默认模型` : '默认模型'}</Text>
-            <TextInput
-              selectionColor={colors.primary}
+            <TextInput {...inputProps}
               style={styles.input} value={keyConfig.model}
               onChangeText={(value) => editingKey?.action === 'add'
                 ? setNewKey((current) => ({ ...current, model: value })) : update('model', value)}
@@ -584,7 +601,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 </View>
                 <Switch
                   accessibilityLabel="启用中转站联网搜索" value={draft.relayWebSearch} disabled={pending}
-                  trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
+                  trackColor={{ false: colors.border, true: colors.primary }} thumbColor={draft.relayWebSearch ? colors.onPrimary : colors.text}
                   onValueChange={(relayWebSearch) => setDrafts((previous) => ({
                     ...previous, [selectedProvider]: { ...previous[selectedProvider], relayWebSearch },
                   }))}
@@ -623,8 +640,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                 </>
               ) : (
                 <>
-                  <TextInput
-                    selectionColor={colors.primary} style={styles.input} value={exaReplacement}
+                  <TextInput {...inputProps}
+                    style={styles.input} value={exaReplacement}
                     onChangeText={(replacement) => updateExa({ replacement })}
                     placeholder="输入 Exa API Key" placeholderTextColor={colors.muted}
                     secureTextEntry autoComplete="off" textContentType="none" importantForAutofill="no"
@@ -642,7 +659,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               )}
 
               <Text style={styles.label}>每月 Exa 请求上限（1 至 {EXA_MONTHLY_LIMIT} 次）</Text>
-              <TextInput
+              <TextInput {...inputProps}
                 accessibilityLabel="每月 Exa 请求上限" style={styles.input} value={exaLimit}
                 onChangeText={(value) => updateExa({ limit: value.replace(/\D/g, '') })} maxLength={4}
                 keyboardType="number-pad" editable={!pending}
@@ -661,7 +678,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               <Switch
                 accessibilityLabel="模型支持图片输入" value={draft.supportsImages} disabled={pending}
                 trackColor={{ false: colors.border, true: colors.primary }}
-                thumbColor={colors.onPrimary}
+                thumbColor={draft.supportsImages ? colors.onPrimary : colors.text}
                 onValueChange={(supportsImages) => setDrafts((previous) => ({
                   ...previous, [selectedProvider]: { ...previous[selectedProvider], supportsImages },
                 }))}
@@ -675,7 +692,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
               </View>
               <Switch
                 accessibilityLabel="启用对话记忆整理" value={draft.autoMemory} disabled={pending}
-                trackColor={{ false: colors.border, true: colors.primary }} thumbColor={colors.onPrimary}
+                trackColor={{ false: colors.border, true: colors.primary }} thumbColor={draft.autoMemory ? colors.onPrimary : colors.text}
                 onValueChange={(autoMemory) => setDrafts((previous) => ({
                   ...previous, [selectedProvider]: { ...previous[selectedProvider], autoMemory },
                 }))}
@@ -736,16 +753,19 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   flex: { flex: 1 },
   page: { flex: 1, backgroundColor: colors.background },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: colors.surface },
   headerButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 14, backgroundColor: colors.background },
-  title: { fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
-  content: { padding: 22, maxWidth: 620, width: '100%', alignSelf: 'center', paddingBottom: 32 },
-  intro: { gap: 10, marginBottom: 12 },
-  introTitle: { fontFamily: fonts.semibold, fontSize: 25, color: colors.text },
-  description: { fontFamily: fonts.regular, color: colors.muted, fontSize: 14, lineHeight: 23 },
+  title: { flexShrink: 1, fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
+  content: { padding: 16, maxWidth: 620, width: '100%', alignSelf: 'center', paddingBottom: 32 },
+  sectionTitle: { fontFamily: fonts.semibold, fontSize: 17, color: colors.text },
+  apiTitle: { marginTop: 24 },
+  appearanceOptions: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  appearanceOption: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 10, gap: 5, borderRadius: 14, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
+  appearanceLabel: { color: colors.text, fontFamily: fonts.medium, fontSize: 14, textAlign: 'center' },
+  checkedLabel: { color: colors.primary, fontFamily: fonts.semibold },
   label: { fontFamily: fonts.medium, color: colors.text, fontSize: 14, marginBottom: 10, marginTop: 22 },
   input: { fontFamily: fonts.regular, backgroundColor: colors.surface, color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: 15, padding: 15, fontSize: 16, minHeight: 54 },
   hint: { fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted, marginTop: 8 },
@@ -759,7 +779,7 @@ const styles = StyleSheet.create({
   noticeText: { flex: 1, fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, color: colors.muted },
   feedback: { fontFamily: fonts.regular, color: colors.text, backgroundColor: colors.primarySoft, borderRadius: 10, padding: 14, lineHeight: 22, marginTop: 20 },
   secondary: { marginTop: 20, minHeight: 52, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center' },
-  secondaryText: { fontFamily: fonts.semibold, color: colors.primary, fontSize: 15 },
+  secondaryText: { flexShrink: 1, fontFamily: fonts.semibold, color: colors.primary, fontSize: 15 },
   testHint: { fontFamily: fonts.regular, fontSize: 12, lineHeight: 19, textAlign: 'center', color: colors.muted, marginTop: 8 },
   primary: { backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', borderRadius: 15, minHeight: 54, marginTop: 20 },
   primaryText: { fontFamily: fonts.semibold, color: colors.onPrimary, fontSize: 16 },
@@ -767,9 +787,9 @@ const styles = StyleSheet.create({
   modelActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 12 },
   modelAction: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 14, minHeight: 46, backgroundColor: colors.primarySoft, borderRadius: 13 },
   picker: { flex: 1, paddingHorizontal: 22, maxWidth: 620, width: '100%', alignSelf: 'center' },
-  pickerToolbar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 18 },
-  pickerCount: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
-  refresh: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 8 },
+  pickerToolbar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 6 },
+  pickerCount: { flexShrink: 1, fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
+  refresh: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 8, minHeight: 44 },
   search: { marginBottom: 14 },
   modelList: { flex: 1 },
   modelListContent: { paddingBottom: 16 },
@@ -787,7 +807,7 @@ const styles = StyleSheet.create({
   exaSection: { marginTop: 20, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 15, padding: 14 },
   searchSourceLabel: { flexShrink: 1, fontFamily: fonts.medium, color: colors.text, fontSize: 14 },
   capabilityText: { flex: 1 },
-  budgetOptions: { flexDirection: 'row', gap: 9, marginTop: 8 },
+  budgetOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 9, marginTop: 8 },
   budgetOption: { minWidth: 68, alignItems: 'center', borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11 },
   budgetSelected: { backgroundColor: colors.primarySoft, borderColor: colors.primary },
-});
+}));

@@ -3,10 +3,10 @@
     "name": "AI Chat",
     "slug": "ai-chat",
     "version": "0.2.8",
-    "backgroundColor": "#F1F0E9",
+    "backgroundColor": "#F5F6F2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "scheme": "aichat",
     "ios": {
       "supportsTablet": true,
@@ -42,7 +42,11 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#F1F0E9",
+          "backgroundColor": "#F5F6F2",
+          "dark": {
+            "backgroundColor": "#111815",
+            "image": "./assets/splash-icon.png"
+          },
           "image": "./assets/splash-icon.png",
           "imageWidth": 120
         }

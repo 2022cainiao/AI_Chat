@@ -3,6 +3,7 @@ import { isWebSearch } from './web-search';
 import { isQuestionMode } from './question-modes';
 import { isModelSelection } from './providers';
 import { validTurnDetails } from './chat-turns';
+import { validAdditionalImages, validTextAttachment } from './attachments';
 
 export const HISTORY_INDEX_KEY = 'ai-chat.history.index.v2';
 const LEGACY_HISTORY_KEY = 'ai-chat.history.v1';
@@ -63,6 +64,7 @@ export function parseStoredConversation(value: unknown, expectedId?: string): Co
       (message.error !== undefined && typeof message.error !== 'string') ||
       (message.questionMode !== undefined && (message.role !== 'user' || !isQuestionMode(message.questionMode))) ||
       (message.webSearch !== undefined && (message.role !== 'assistant' || !isWebSearch(message.webSearch, message.content.length))) ||
+      !validAdditionalImages(message) || (message.file !== undefined && (message.role !== 'user' || !validTextAttachment(message.file))) ||
       (message.image != null && (typeof message.image.uri !== 'string' || !message.image.uri))) {
       throw new Error('聊天消息格式异常，已停止加载以保护本地数据。');
     }

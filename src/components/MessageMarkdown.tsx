@@ -5,7 +5,7 @@ import { Alert, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View
 import Markdown from 'react-native-markdown-display';
 import type { ASTNode, RenderRules } from 'react-native-markdown-display';
 
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles } from '../theme';
 import { createMessageParser } from '../lib/message-markdown';
 import { summarizeWebSources } from '../lib/web-search';
 import type { WebCitation } from '../types';
@@ -13,6 +13,7 @@ import type { WebCitation } from '../types';
 const monospace = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
 function CodeBlock({ content, canCopyCode }: { content: string; canCopyCode: boolean }) {
+  const { colors, styles } = useStyles();
   const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
   const copying = useRef(false);
 
@@ -67,7 +68,7 @@ function CodeBlock({ content, canCopyCode }: { content: string; canCopyCode: boo
   );
 }
 
-const rules: RenderRules = {
+const rules = (styles: ReturnType<typeof useStyles>['styles']): RenderRules => ({
   textgroup: (node, children, _parents, inheritedStyles) => (
     <Text key={node.key} selectable style={inheritedStyles.textgroup}>{children}</Text>
   ),
@@ -84,7 +85,7 @@ const rules: RenderRules = {
       {node.attributes.alt || '图片链接'}
     </Text>
   ),
-};
+});
 
 function openLink(url: string): boolean {
   if (/^https?:\/\//i.test(url)) {
@@ -94,6 +95,7 @@ function openLink(url: string): boolean {
 }
 
 function WebSources({ citations }: { citations: WebCitation[] }) {
+  const { colors, styles } = useStyles();
   const [expanded, setExpanded] = useState(false);
   const sources = useMemo(() => summarizeWebSources(citations), [citations]);
   if (!sources.length) return null;
@@ -121,12 +123,14 @@ export const MessageMarkdown = memo(function MessageMarkdown({ content, citation
   citations?: WebCitation[];
   canCopyCode?: boolean;
 }) {
+  const { styles } = useStyles();
+  const { styles: markdownStyles } = useMarkdownStyles();
   const positionedContent = citations?.some(({ end }) => end !== undefined) ? content : '';
   const markdown = useMemo(() => createMessageParser(positionedContent, citations), [positionedContent, citations]);
   const renderRules = useMemo<RenderRules>(() => {
     const renderCode = (node: ASTNode) => <CodeBlock key={node.key} content={node.content} canCopyCode={canCopyCode} />;
-    return { ...rules, fence: renderCode, code_block: renderCode };
-  }, [canCopyCode]);
+    return { ...rules(styles), fence: renderCode, code_block: renderCode };
+  }, [canCopyCode, styles]);
   return (
     <View style={styles.container}>
       <Markdown markdownit={markdown} rules={renderRules} style={markdownStyles} onLinkPress={openLink}>
@@ -137,7 +141,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({ content, citation
   );
 });
 
-const markdownStyles = StyleSheet.create({
+const useMarkdownStyles = themedStyles((colors) => StyleSheet.create({
   body: { fontFamily: fonts.regular, fontSize: 16, lineHeight: 28, color: colors.text },
   paragraph: { marginTop: 0, marginBottom: 12 },
   heading1: { fontFamily: fonts.semibold, fontSize: 23, lineHeight: 32, marginTop: 8, marginBottom: 12 },
@@ -160,9 +164,9 @@ const markdownStyles = StyleSheet.create({
   td: { flex: 0, flexBasis: 135, flexGrow: 0, flexShrink: 0, width: 135, padding: 10 },
   link: { color: colors.primary, textDecorationLine: 'underline' },
   hr: { height: 1, backgroundColor: colors.border, marginVertical: 12 },
-});
+}));
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   container: { minWidth: 0, maxWidth: '100%', flexShrink: 1 },
   codeContainer: { maxWidth: '100%', backgroundColor: colors.inset, borderRadius: 10, marginVertical: 6 },
   codeHeader: { alignItems: 'flex-end', borderBottomWidth: 1, borderColor: colors.border, paddingHorizontal: 4 },
@@ -180,4 +184,4 @@ const styles = StyleSheet.create({
   sourceText: { minWidth: 0, flex: 1, gap: 3 },
   sourceTitle: { fontFamily: fonts.medium, fontSize: 13, color: colors.primary },
   sourceDomain: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted },
-});
+}));

@@ -7,9 +7,10 @@ import { isWebSearch, redactWebSearchSources } from './web-search';
 import { isQuestionMode } from './question-modes';
 import { isModelSelection } from './providers';
 import { validTurnDetails } from './chat-turns';
+import { imageFields, messageImages, validAdditionalImages, validImage, validTextAttachment } from './attachments';
 
 const BACKUP_FORMAT = 'ai-chat-backup';
-const BACKUP_VERSION = 1;
+const BACKUP_VERSION = 2;
 export const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
 const MAX_CONVERSATIONS = 10_000;
 const MAX_ZIP_ENTRIES = 65_534;
@@ -20,7 +21,7 @@ const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 type BackupManifest = {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
+  version: 1 | typeof BACKUP_VERSION;
   createdAt: number;
   conversationFiles: string[];
 };
@@ -47,10 +48,10 @@ function backupConversationPath(index: number): string {
   return `conversations/${String(index).padStart(6, '0')}.json`;
 }
 
-function createBackupManifest(conversationFiles: string[]): string {
+function createBackupManifest(conversationFiles: string[], hasNewAttachments: boolean): string {
   return JSON.stringify({
     format: BACKUP_FORMAT,
-    version: BACKUP_VERSION,
+    version: hasNewAttachments ? BACKUP_VERSION : 1,
     createdAt: Date.now(),
     conversationFiles,
   });
@@ -88,6 +89,7 @@ export async function writeChatBackupArchive(
   let archiveBytes = 0;
   let uncompressedBytes = 0;
   let restoredImageBytes = 0;
+  let hasNewAttachments = false;
   let failure: Error | undefined;
   const zip = new Zip((error, bytes) => {
     if (failure) return;
@@ -128,32 +130,32 @@ export async function writeChatBackupArchive(
       if (conversationFiles.length >= MAX_CONVERSATIONS) throw new Error('备份包含的会话过多。');
       const archivedMessages: Conversation['messages'] = [];
       const conversationImages = new Set<string>();
-      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode, replyToId, verification, elapsedMs, researchMs } of messages) {
+      for (const message of messages) {
+        const { id, role, content, status, file, error, provider, model, context, webSearch, questionMode, replyToId, verification, elapsedMs, researchMs } = message;
         // Provider errors can echo a credential. Preserve the conversation text as written.
         const safeError = error === undefined ? undefined : redactSecrets(error, apiKeys);
         const safeSearch = webSearch === undefined ? undefined : redactWebSearchSources(webSearch, apiKeys);
-        const archivedMessage = { id, role, content, status, error: safeError, provider, model, context, webSearch: safeSearch,
+        const archivedMessage = { id, role, content, status, file, error: safeError, provider, model, context, webSearch: safeSearch,
           questionMode, replyToId, verification, elapsedMs, researchMs };
-        if (!image) {
-          archivedMessages.push(archivedMessage);
-          continue;
+        const attachments: ImageAttachment[] = [];
+        if (!validAdditionalImages(message)) throw new Error('消息包含无效图片，已取消备份。');
+        if (file || message.additionalImages?.length) hasNewAttachments = true;
+        for (const image of messageImages(message)) {
+          let archivedImage = imagesByUri.get(image.uri);
+          if (!archivedImage) {
+            const path = `attachments/${String(imagesByUri.size).padStart(6, '0')}.jpg`;
+            const base64 = await readImage(image.uri);
+            if (!isJpegBase64(base64)) throw new Error(`无法读取“${title}”中的图片，已取消备份。`);
+            addEntry(path, base64);
+            archivedImage = { path, size: jpegBytes(base64) };
+            imagesByUri.set(image.uri, archivedImage);
+          }
+          if (!conversationImages.has(archivedImage.path)) restoredImageBytes += archivedImage.size;
+          if (restoredImageBytes > MAX_BACKUP_BYTES) throw new Error('恢复所需的图片总大小超过 100 MB。');
+          conversationImages.add(archivedImage.path);
+          attachments.push({ ...image, uri: `${BACKUP_IMAGE_URI}${archivedImage.path}` });
         }
-        let archivedImage = imagesByUri.get(image.uri);
-        if (!archivedImage) {
-          const path = `attachments/${String(imagesByUri.size).padStart(6, '0')}.jpg`;
-          const base64 = await readImage(image.uri);
-          if (!isJpegBase64(base64)) throw new Error(`无法读取“${title}”中的图片，已取消备份。`);
-          addEntry(path, base64);
-          archivedImage = { path, size: jpegBytes(base64) };
-          imagesByUri.set(image.uri, archivedImage);
-        }
-        if (!conversationImages.has(archivedImage.path)) restoredImageBytes += archivedImage.size;
-        if (restoredImageBytes > MAX_BACKUP_BYTES) throw new Error('恢复所需的图片总大小超过 100 MB。');
-        conversationImages.add(archivedImage.path);
-        archivedMessages.push({
-          ...archivedMessage,
-          image: { id: image.id, uri: `${BACKUP_IMAGE_URI}${archivedImage.path}`, width: image.width, height: image.height, mimeType: 'image/jpeg' },
-        });
+        archivedMessages.push({ ...archivedMessage, ...imageFields(attachments) });
       }
       const path = backupConversationPath(conversationFiles.length);
       const safeSelection = modelSelection && redactSecrets(modelSelection.model, apiKeys) === modelSelection.model ? modelSelection : undefined;
@@ -161,7 +163,7 @@ export async function writeChatBackupArchive(
       addEntry(path, JSON.stringify(archivedConversation));
       conversationFiles.push(path);
     }
-    addEntry('manifest.json', createBackupManifest(conversationFiles));
+    addEntry('manifest.json', createBackupManifest(conversationFiles, hasNewAttachments));
     zip.end();
     if (failure) throw failure;
   } catch (error) {
@@ -297,7 +299,7 @@ async function readEntry(source: BackupSource, entry: ZipEntry): Promise<Uint8Ar
 function parseManifest(value: unknown): BackupManifest {
   if (!value || typeof value !== 'object') throw new Error('备份文件格式无效。');
   const manifest = value as Partial<BackupManifest>;
-  if (manifest.format !== BACKUP_FORMAT || manifest.version !== BACKUP_VERSION ||
+  if (manifest.format !== BACKUP_FORMAT || (manifest.version !== 1 && manifest.version !== BACKUP_VERSION) ||
     !validTimestamp(manifest.createdAt) || !Array.isArray(manifest.conversationFiles) ||
     manifest.conversationFiles.length > MAX_CONVERSATIONS) {
     throw new Error('此备份版本不受支持或内容不完整。');
@@ -386,14 +388,20 @@ function parseConversation(value: unknown): Conversation {
       (message.webSearch !== undefined && (message.role !== 'assistant' || !isWebSearch(message.webSearch, message.content.length)))) {
       throw new Error('备份中包含无效消息，未恢复任何会话。');
     }
-    const { id, role, content, status, error, provider, model, image, context, webSearch, questionMode } = message;
-    if (image != null && (!validId(image.id) || image.mimeType !== 'image/jpeg' || typeof image.uri !== 'string' ||
-      !Number.isSafeInteger(image.width) || !Number.isSafeInteger(image.height) || image.width <= 0 || image.height <= 0 ||
-      !image.uri.startsWith(BACKUP_IMAGE_URI) || !IMAGE_PATH.test(image.uri.slice(BACKUP_IMAGE_URI.length)))) {
+    const { id, role, content, status, error, provider, model, file, context, webSearch, questionMode } = message;
+    if (file !== undefined && (role !== 'user' || !validTextAttachment(file))) throw new Error('备份中包含无效文本附件。');
+    if (!validAdditionalImages(message) || (message.image != null && !validImage(message.image))) {
       throw new Error('备份中包含无效图片引用，未恢复任何会话。');
     }
+    const attachments = messageImages(message).map(({ id, uri, width, height, mimeType }) => {
+      if (!validId(id) || !uri.startsWith(BACKUP_IMAGE_URI) || !IMAGE_PATH.test(uri.slice(BACKUP_IMAGE_URI.length))) {
+        throw new Error('备份中包含无效图片引用，未恢复任何会话。');
+      }
+      return { id, uri, width, height, mimeType };
+    });
     const checked = { id, role, content, status, error, provider, model,
-      image: image ? { id: image.id, uri: image.uri, width: image.width, height: image.height, mimeType: image.mimeType } : undefined,
+      ...imageFields(attachments),
+      ...(file ? { file: { name: file.name, text: file.text } } : {}),
       context: context === undefined ? undefined : parseContext(context),
       ...(questionMode === undefined ? {} : { questionMode }),
       ...(message.replyToId === undefined ? {} : { replyToId: message.replyToId }),
@@ -454,11 +462,10 @@ export async function readChatBackupArchive(source: BackupSource): Promise<Resto
     if (!entry) throw new Error('备份中的会话文件缺失，未恢复数据。');
     const read = async () => parseConversation(await readJson(source, entry));
     const conversation = await read();
-    for (const message of conversation.messages) {
-      if (!message.image) continue;
-      const imagePath = message.image.uri.slice(BACKUP_IMAGE_URI.length);
+    for (const image of conversation.messages.flatMap(messageImages)) {
+      const imagePath = image.uri.slice(BACKUP_IMAGE_URI.length);
       if (!archive.has(imagePath)) throw new Error('备份中有图片文件缺失，未恢复数据。');
-      const { width, height } = message.image;
+      const { width, height } = image;
       const previous = images.get(imagePath);
       if (previous && (previous.width !== width || previous.height !== height)) throw new Error('同一张备份图片的尺寸记录不一致。');
       expectedFiles.add(imagePath);
@@ -495,14 +502,18 @@ export async function restoreConversationImages(
       message.error = '备份时回复尚未完成，可以重试。';
     }
     if (!message.image) continue;
-    const path = message.image.uri.slice(BACKUP_IMAGE_URI.length);
-    let image = localImages.get(path);
-    if (!image) {
-      const base64 = await readImage(path);
-      image = await saveImage(base64, message.image, jpegBytes(base64));
-      localImages.set(path, image);
+    const restored: ImageAttachment[] = [];
+    for (const attachment of messageImages(message)) {
+      const path = attachment.uri.slice(BACKUP_IMAGE_URI.length);
+      let image = localImages.get(path);
+      if (!image) {
+        const base64 = await readImage(path);
+        image = await saveImage(base64, attachment, jpegBytes(base64));
+        localImages.set(path, image);
+      }
+      restored.push(image);
     }
-    message.image = image;
+    Object.assign(message, imageFields(restored));
   }
 }
 

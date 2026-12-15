@@ -115,6 +115,32 @@ test('round-trips the saved position of a partially summarized user message', as
   assert.deepEqual((await restored.conversations[0].read()).memory, conversation.memory);
 });
 
+test('round-trips both ordered pictures and a text file and rejects a missing second picture', async () => {
+  const conversation = sampleConversation();
+  const question = conversation.messages[0];
+  const legacy = unzipSync(await exportArchive([conversation]));
+  assert.equal(JSON.parse(strFromU8(legacy['manifest.json'])).version, 1);
+  question.file = { name: '笔记.md', text: '# 原文\n第二行' };
+  question.additionalImages = [{ ...question.image!, id: 'second', uri: 'file:///private/second.jpg' }];
+  const archive = await exportArchive([conversation]);
+  const files = unzipSync(archive);
+  assert.equal(JSON.parse(strFromU8(files['manifest.json'])).version, 2);
+  const backup = await readArchive(archive);
+  const restored = await backup.conversations[0].read();
+  let saved = 0;
+  await restoreConversationImages(restored, backup.readImage, async (base64, { width, height }) => {
+    assert.equal(base64, IMAGE_BASE64);
+    return { id: String(++saved), uri: `file:///local/${saved}.jpg`, width, height, mimeType: 'image/jpeg' };
+  });
+  assert.deepEqual(restored.messages[0].file, question.file);
+  assert.equal(restored.messages[0].image?.uri, 'file:///local/1.jpg');
+  assert.equal(restored.messages[0].additionalImages?.[0].uri, 'file:///local/2.jpg');
+  delete files['attachments/000001.jpg'];
+  await assert.rejects(readArchive(zipSync(files)), /图片文件缺失/);
+  question.file.name = '../bad.txt';
+  await assert.rejects(exportArchive([conversation]), /无效文本附件/);
+});
+
 test('creates separate local image files for conversations sharing one archived attachment', async () => {
   const conversation = sampleConversation();
   const second = { ...conversation, id: 'conversation-2', messages: [...conversation.messages, {

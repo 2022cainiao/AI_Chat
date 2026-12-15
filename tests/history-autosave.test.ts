@@ -3,6 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
 import { PENDING_CREATION_KEY, recoverPendingCreation, snapshotForSave, startReplyAutosave, writeActiveConversation } from '../src/lib/history-autosave';
+import { androidHistoryStore } from '../src/lib/android-history';
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../src/lib/history-records';
 import { deleteConversationRecords } from '../src/lib/history-delete';
 import { prepareContext } from '../src/lib/context';
@@ -25,6 +26,10 @@ function memoryStore() {
   return {
     data,
     async getItem(key: string) { return data.get(key) ?? null; },
+    async getAllKeys() { return [...data.keys()]; },
+    async multiGet(keys: string[]): Promise<[string, string | null][]> {
+      return keys.map((key) => [key, data.get(key) ?? null]);
+    },
     async setItem(key: string, value: string) { data.set(key, value); },
     async removeItem(key: string) { data.delete(key); },
     async multiRemove(keys: string[]) { for (const key of keys) data.delete(key); },
@@ -33,6 +38,35 @@ function memoryStore() {
     },
   };
 }
+
+test('splits large Android conversations atomically and reads old, shortened and deleted records', async () => {
+  const store = memoryStore();
+  const key = conversationKey('会话:1');
+  const otherKey = conversationKey('会话:1:0');
+  const large = '字'.repeat(384 * 1024 - 1) + '🌙' + '文'.repeat(390 * 1024);
+  const wrapped = androidHistoryStore(store);
+  await store.setItem(key, 'old');
+  assert.equal(await wrapped.getItem(key), 'old');
+  await wrapped.multiSet([[key, large], [HISTORY_INDEX_KEY, 'new index'], [otherKey, 'separate']]);
+  for (const value of store.data.values()) {
+    assert.equal(Buffer.from(value).toString('utf8'), value);
+    assert.ok(Buffer.byteLength(value) < 2 * 1024 * 1024);
+  }
+  const restarted = androidHistoryStore(store);
+  assert.equal(await restarted.getItem(key), large);
+  const failed = androidHistoryStore({ ...store, async multiSet() { throw new Error('storage full'); } });
+  await assert.rejects(failed.multiSet([[key, large + '!'], [HISTORY_INDEX_KEY, 'failed']]), /storage full/);
+  assert.equal(await restarted.getItem(key), large);
+  assert.equal(await restarted.getItem(HISTORY_INDEX_KEY), 'new index');
+  await restarted.setItem(key, 'short');
+  assert.equal(await restarted.getItem(key), 'short');
+  assert.equal(store.data.size, 3);
+  await restarted.setItem(key, large);
+  store.data.delete(`${key}:1`);
+  await assert.rejects(restarted.getItem(key), /分段缺失/);
+  await androidHistoryStore(store).multiRemove([key]);
+  assert.deepEqual([...store.data.keys()].sort(), [HISTORY_INDEX_KEY, otherKey].sort());
+});
 
 test('recovers deferred relay text from a checkpoint before the final event without publishing it live', async () => {
   const live: Conversation = {

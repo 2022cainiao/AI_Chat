@@ -1,4 +1,7 @@
 import type { ChatHistory, Conversation, ImageAttachment } from '../types';
+import { messageImages } from './attachments';
+import { draftStorageKey } from './chat-drafts';
+import type { ChatDraftStore } from './chat-drafts';
 import { conversationKey, HISTORY_INDEX_KEY, writeReadableHistoryRecord } from './history-records';
 
 const PENDING_DELETION_KEY = 'ai-chat.history.delete.v1';
@@ -22,8 +25,8 @@ export async function findHistoryImageReferences(
     if (referenced.size === candidates.size) break;
     const conversation = await loadConversation(summary.id);
     if (!conversation) throw new Error('有历史对话记录缺失，已跳过图片清理。');
-    for (const { image } of conversation.messages) {
-      if (image && candidates.has(image.uri)) referenced.add(image.uri);
+    for (const image of conversation.messages.flatMap(messageImages)) {
+      if (candidates.has(image.uri)) referenced.add(image.uri);
     }
   }
   return referenced;
@@ -38,7 +41,7 @@ export async function recoverPendingDeletion(store: Store, history: ChatHistory)
   }
   const kept = new Set(history.conversations.map(({ id }) => id));
   // If the index write was interrupted, indexed conversations still belong to the user.
-  const keys = [...new Set(ids)].filter((id) => !kept.has(id)).map(conversationKey);
+  const keys = [...new Set(ids)].filter((id) => !kept.has(id)).flatMap((id) => [conversationKey(id), draftStorageKey(id)]);
   if (keys.length > 0) await store.multiRemove(keys);
   await store.removeItem(PENDING_DELETION_KEY);
 }
@@ -78,13 +81,21 @@ async function writeConversationDeletion(store: Store, history: ChatHistory, ids
 export async function deleteConversationRecords(
   store: Store, history: ChatHistory, ids: ReadonlySet<string>,
   loadConversation: LoadConversation, removeImage: (image: ImageAttachment) => Promise<void>, active?: Conversation,
+  drafts?: ChatDraftStore,
 ): Promise<{ history: ChatHistory; cleanupPending: boolean }> {
   const next = await writeConversationDeletion(store, history, ids);
   let cleanupPending = false;
   const images = new Map<string, ImageAttachment>();
+  const keptDraftImages = new Set<string>();
+  for (const [id, draft] of drafts ?? []) {
+    for (const image of messageImages(draft)) {
+      if (id !== null && ids.has(id)) images.set(image.uri, image);
+      else keptDraftImages.add(image.uri);
+    }
+  }
   function collectImages(conversation: Conversation | null) {
-    for (const { image } of conversation?.messages ?? []) {
-      if (image) images.set(image.uri, image);
+    for (const image of conversation?.messages.flatMap(messageImages) ?? []) {
+      images.set(image.uri, image);
     }
   }
 
@@ -104,7 +115,7 @@ export async function deleteConversationRecords(
   }
   if (images.size > 0) {
     try {
-      const retained = await findHistoryImageReferences(next, new Set(images.keys()), loadConversation);
+      const retained = await findHistoryImageReferences(next, new Set(images.keys()), loadConversation, keptDraftImages);
       for (const [uri, image] of images) {
         if (retained.has(uri)) continue;
         await removeImage(image).catch(() => { cleanupPending = true; });

@@ -3,6 +3,7 @@ import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
 import { recoverPendingBackup, writeRestoredBackup } from '../lib/backup-recovery';
+import { androidHistoryStore } from '../lib/android-history';
 import type { BackupImportItem } from '../lib/backup-format';
 import { PENDING_CREATION_KEY, recoverPendingCreation, writeActiveConversation } from '../lib/history-autosave';
 import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDeletion } from '../lib/history-delete';
@@ -11,10 +12,13 @@ import { recoverPendingRename, writeConversationTitle } from '../lib/history-ren
 import { readExaUsage, reserveExaSearch } from '../lib/exa-usage';
 import { appendApiUsage, readApiUsage } from '../lib/api-usage';
 import type { DailyUsage } from '../lib/api-usage';
+import { draftStorageKey, hasDraftContent, parseDraft } from '../lib/chat-drafts';
+import type { ChatDraft, ChatDraftStore } from '../lib/chat-drafts';
+import { messageImages } from '../lib/attachments';
 import { PROVIDERS, importLegacyProviderKey, restoreProviderState, withoutApiKeys } from '../lib/providers';
 import { createId } from '../types';
 import type { ChatHistory, Conversation, ProviderId, ProviderState } from '../types';
-import { removeBackupImages, removeImage } from './images';
+import { isDraftImage, removeBackupImages, removeImage } from './images';
 
 const SETTINGS_KEY = 'ai-chat.settings.v1';
 const SECRET_KEY = 'ai-chat.provider.v1';
@@ -93,8 +97,36 @@ export async function saveSettings(state: ProviderState): Promise<void> {
 }
 
 const enqueueWrite = createHistoryWriteQueue();
+const historyStore = Platform.OS === 'android' ? androidHistoryStore(AsyncStorage) : AsyncStorage;
 const enqueueExaUsage = createHistoryWriteQueue();
 const enqueueApiUsage = createHistoryWriteQueue();
+
+export async function loadDrafts(history: ChatHistory) {
+  const drafts: ChatDraftStore = new Map();
+  const failed = new Set<string | null>();
+  const keys = new Set(await AsyncStorage.getAllKeys());
+  const ids = [null, ...history.conversations.map(({ id }) => id)];
+  for (const id of ids) {
+    const key = draftStorageKey(id);
+    if (!keys.has(key)) continue;
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (raw === null) continue;
+      const draft = parseDraft(raw);
+      if (messageImages(draft).some((image) => !isDraftImage(image))) throw new Error('草稿图片路径无效。');
+      if (hasDraftContent(draft)) drafts.set(id, draft);
+    } catch {
+      failed.add(id);
+    }
+  }
+  return { drafts, failed };
+}
+
+export function persistDraft(id: string | null, draft?: ChatDraft) {
+  const key = draftStorageKey(id);
+  const data = draft && Platform.OS === 'web' ? { ...draft, image: undefined, additionalImages: undefined } : draft;
+  return enqueueWrite(() => data && hasDraftContent(data) ? AsyncStorage.setItem(key, JSON.stringify(data)) : AsyncStorage.removeItem(key));
+}
 
 export function loadApiUsage() {
   return enqueueApiUsage(() => readApiUsage(AsyncStorage));
@@ -123,19 +155,19 @@ export function recordExaSearch(limit: number, signal: AbortSignal) {
 
 export function loadHistory(): Promise<ChatHistory> {
   return enqueueWrite(async () => {
-    const history = await readOrMigrateHistory(AsyncStorage);
-    await recoverPendingBackup(AsyncStorage, history, removeBackupImages);
-    await recoverPendingRename(AsyncStorage, history);
-    await recoverPendingDeletion(AsyncStorage, history).catch(async (error) => {
+    const history = await readOrMigrateHistory(historyStore);
+    await recoverPendingBackup(historyStore, history, removeBackupImages);
+    await recoverPendingRename(historyStore, history);
+    await recoverPendingDeletion(historyStore, history).catch(async (error) => {
       // A deleted, unpublished conversation must never be restored from its old body.
       if (await AsyncStorage.getItem(PENDING_CREATION_KEY) !== null) throw error;
     });
-    return recoverPendingCreation(AsyncStorage, history);
+    return recoverPendingCreation(historyStore, history);
   });
 }
 
 export async function loadConversation(id: string): Promise<Conversation | null> {
-  const saved = await AsyncStorage.getItem(conversationKey(id));
+  const saved = await historyStore.getItem(conversationKey(id));
   return saved === null ? null : normalizeInterruptedMessages(parseStoredConversation(JSON.parse(saved), id));
 }
 
@@ -148,12 +180,12 @@ export function findReferencedHistoryImages(
 export function saveConversation(conversation: Conversation): Promise<void> {
   const serialized = JSON.stringify(conversation);
   const key = conversationKey(conversation.id);
-  return enqueueWrite(() => AsyncStorage.setItem(key, serialized));
+  return enqueueWrite(() => historyStore.setItem(key, serialized));
 }
 
 export function saveActiveConversation(conversation: Conversation, history: ChatHistory, isNew: boolean): Promise<void> {
   // Android's multiSet commits all entries in one SQLite transaction.
-  return enqueueWrite(() => writeActiveConversation(AsyncStorage, conversation, history, {
+  return enqueueWrite(() => writeActiveConversation(historyStore, conversation, history, {
     atomicBatch: Platform.OS === 'android', isNew,
   }));
 }
@@ -164,7 +196,7 @@ export function saveHistory(history: ChatHistory): Promise<void> {
 }
 
 export function renameStoredConversation(history: ChatHistory, id: string, title: string): Promise<ChatHistory> {
-  return enqueueWrite(() => writeConversationTitle(AsyncStorage, history, id, title));
+  return enqueueWrite(() => writeConversationTitle(historyStore, history, id, title));
 }
 
 export function saveRestoredConversations(
@@ -172,9 +204,9 @@ export function saveRestoredConversations(
   items: BackupImportItem[],
   prepareConversation: (conversation: Conversation, batchId: string) => Promise<void>,
 ): Promise<ChatHistory> {
-  return enqueueWrite(() => writeRestoredBackup(AsyncStorage, history, items, createId(), prepareConversation, removeBackupImages));
+  return enqueueWrite(() => writeRestoredBackup(historyStore, history, items, createId(), prepareConversation, removeBackupImages));
 }
 
-export function deleteStoredConversations(history: ChatHistory, ids: ReadonlySet<string>, active?: Conversation) {
-  return enqueueWrite(() => deleteConversationRecords(AsyncStorage, history, ids, loadConversation, removeImage, active));
+export function deleteStoredConversations(history: ChatHistory, ids: ReadonlySet<string>, drafts: ChatDraftStore, active?: Conversation) {
+  return enqueueWrite(() => deleteConversationRecords(historyStore, history, ids, loadConversation, removeImage, active, drafts));
 }

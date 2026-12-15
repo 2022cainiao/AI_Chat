@@ -1,21 +1,62 @@
-import { Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { setBackgroundColorAsync } from 'expo-system-ui';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { Platform, useColorScheme } from 'react-native';
 
-export const colors = {
-  background: '#F1F0E9',
-  surface: '#FAF9F4',
-  inset: '#E9E9E0',
-  text: '#293830',
-  muted: '#5E695F',
-  border: '#DADDD1',
-  primary: '#3D6552',
-  primarySoft: '#E4ECDD',
-  userBubble: '#E1EADA',
-  disabled: '#D5DCCE',
-  danger: '#A34337',
-  dangerSoft: '#F3E6DF',
-  onPrimary: '#FAFCF6',
-  overlay: '#1B2622F2',
-};
+import { palettes, readAppearance, resolveAppearance } from './lib/appearance';
+import type { AppearancePreference, Palette, ThemeName } from './lib/appearance';
+
+const APPEARANCE_KEY = 'ai-chat.appearance.v1';
+export const ThemeContext = createContext<ThemeName>('light');
+
+export function themedStyles<T>(build: (colors: Palette) => T) {
+  function createTheme(scheme: ThemeName) {
+    const colors = palettes[scheme];
+    const inputProps = Platform.OS === 'android'
+      ? { selectionColor: colors.selection, cursorColor: colors.primary, selectionHandleColor: colors.primary }
+      : { keyboardAppearance: scheme, selectionColor: colors.primary };
+    return { colors, styles: build(colors), inputProps };
+  }
+  const themes = { light: createTheme('light'), dark: createTheme('dark') };
+  return function useStyles() {
+    return themes[useContext(ThemeContext)];
+  };
+}
+
+export function useAppAppearance() {
+  const system = useColorScheme();
+  const [preference, setPreference] = useState<AppearancePreference>();
+  const [error, setError] = useState('');
+  const pending = useRef(Promise.resolve());
+  const scheme = resolveAppearance(preference ?? 'system', system);
+
+  useEffect(() => {
+    let active = true;
+    void AsyncStorage.getItem(APPEARANCE_KEY).then((value) => {
+      if (active) setPreference(readAppearance(value));
+    }).catch(() => {
+      if (!active) return;
+      setPreference('system');
+      setError('外观设置读取失败，已暂时跟随系统。');
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (preference) void setBackgroundColorAsync(palettes[scheme].background).catch(() => undefined);
+  }, [scheme, preference]);
+
+  function change(next: AppearancePreference) {
+    setPreference(next);
+    setError('');
+    const saved = pending.current.then(() => AsyncStorage.setItem(APPEARANCE_KEY, next)).catch(() => {
+      if (pending.current === saved) setError('本次外观设置保存失败，点选可重试。');
+    });
+    pending.current = saved;
+  }
+
+  return { scheme, preference, error, change };
+}
 
 function fontFamily(name: string): string {
   return Platform.OS === 'web'

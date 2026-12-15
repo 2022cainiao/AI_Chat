@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { estimateMessageTokens, prepareContext, referencedTurns } from '../src/lib/context';
+import { messageImages, modelText } from '../src/lib/attachments';
 import { createProviderState } from '../src/lib/providers';
 import type { ChatMessage, ConversationMemory } from '../src/types';
 
@@ -260,6 +261,53 @@ test('drops an oversized excerpt and its correction without evicting any history
 function screenshot(id: string, content = ''): ChatMessage {
   return { ...message(id, 'user', content), image: { id, uri: `file:///${id}.jpg`, width: 640, height: 480, mimeType: 'image/jpeg' } };
 }
+
+test('keeps a newly attached pair in order and can later retrieve only the second image of the pair', () => {
+  const settings = { inputBudgetTokens: 6000, autoMemory: false };
+  const first = screenshot('first');
+  const pair = { ...screenshot('second', '比较第一张和第二张图'), additionalImages: [screenshot('third').image!] };
+  const sent = prepareContext([first, pair], settings);
+  assert.deepEqual(sent.messages.flatMap(messageImages).map(({ id }) => id), ['second', 'third']);
+  assert.equal(sent.summary.omittedImages, 1);
+  assert.equal(sent.summary.sentImages, 2);
+  assert.equal(estimateMessageTokens(pair) - estimateMessageTokens({ ...pair, additionalImages: undefined }), 1800);
+  assert.throws(() => prepareContext([pair], { ...settings, inputBudgetTokens: 4000 }), /输入预算/);
+  const question = message('compare', 'user', '对比第一张和第三张图');
+  const later = prepareContext([first, pair, question], settings);
+  assert.deepEqual(later.messages.flatMap(messageImages).map(({ id }) => id), ['first', 'third']);
+  assert.match(later.systemContext, /第 1、3 张/);
+  assert.equal(later.summary.omittedImages, 1);
+  const quote = { ...message('quote', 'user', '再看看'), replyToId: pair.id };
+  assert.deepEqual(prepareContext([first, pair, quote], settings).messages.flatMap(messageImages), messageImages(pair));
+});
+
+test('narrows a quoted pair to the explicitly requested image when adding a third picture', () => {
+  const settings = { inputBudgetTokens: 6000, autoMemory: false };
+  const pair = { ...screenshot('first'), additionalImages: [screenshot('second').image!] };
+  const next = { ...screenshot('third', '只对比第二张图和这张图'), replyToId: pair.id };
+  const result = prepareContext([pair, next], settings);
+  assert.deepEqual(result.messages.flatMap(messageImages).map(({ id }) => id), ['second', 'third']);
+  assert.match(result.systemContext, /第 2、3 张/);
+  assert.equal(prepareContext([pair, { ...next, image: undefined, content: '只看第一张图' }], settings).summary.sentImages, 1);
+  assert.throws(() => prepareContext([pair, { ...next, content: '一起对比' }], settings), /最多发送 2 张/);
+  const earlier = screenshot('earlier');
+  const explicit = { ...next, content: '对比引用消息中的第二张图和这张图' };
+  const quoted = prepareContext([earlier, pair, explicit], settings);
+  assert.deepEqual(quoted.messages.flatMap(messageImages).map(({ id }) => id), ['second', 'third']);
+  assert.match(quoted.systemContext, /第 3、4 张/);
+  assert.match(quoted.messages.find((item) => item.id === pair.id)!.content, /第 2 张图/);
+  const global = prepareContext([earlier, pair, { ...next, content: '对比会话第二张图和这张图' }], settings);
+  assert.deepEqual(global.messages.flatMap(messageImages).map(({ id }) => id), ['first', 'third']);
+});
+
+test('charges the complete serialized attachment against the current message budget', () => {
+  const question = { ...message('file', 'user', ''), file: { name: '课堂笔记.txt', text: '今天的内容\n第二行' } };
+  assert.match(modelText(question), /请概括/);
+  assert.ok(modelText(question).includes(JSON.stringify(question.file)));
+  assert.equal(estimateMessageTokens(question), estimateMessageTokens(message('inline', 'user', modelText(question))));
+  const long = { ...question, file: { ...question.file, text: '详细内容\n'.repeat(2000) } };
+  assert.throws(() => prepareContext([long], { inputBudgetTokens: 2000, autoMemory: false }), /当前消息.*输入预算/);
+});
 
 test('resolves this image to the quoted screenshot when comparing two earlier pictures', () => {
   const current = { ...message('compare', 'user', '对比这张图和第二张图'), replyToId: 'first' };

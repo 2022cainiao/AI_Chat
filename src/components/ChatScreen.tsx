@@ -1,19 +1,22 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { setStringAsync } from 'expo-clipboard';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ComponentRef } from 'react';
+import type { ComponentRef, ReactNode } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, Image, Keyboard, KeyboardAvoidingView, Modal,
+  ActivityIndicator, FlatList, Image, Keyboard, KeyboardAvoidingView, Modal,
   Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { pickImage, removeImage } from '../services/images';
-import { colors, fonts } from '../theme';
-import { PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
+import { pickImages, removeImage } from '../services/images';
+import { pickTextFile } from '../services/text-file';
+import { imageFields, MAX_IMAGES, messageImages } from '../lib/attachments';
+import type { TextAttachment } from '../types';
+import { fonts, themedStyles } from '../theme';
+import { PROVIDER_NAMES, sameSearchSource, type ProviderConfigView } from '../lib/providers';
 import type { ChatMessage, Conversation, ProviderId, ProviderSettings, ReplyRetryMode, SearchOverride, SearchPreference, SearchSource, WebSearchChannel } from '../types';
 import type { Reask } from '../lib/chat-turns';
-import type { SearchOption } from '../lib/chat-route';
+import { delegateOptions, type SearchOption } from '../lib/chat-route';
 import { ReaskSheet, SearchPicker, VerifySheet } from './ChatActions';
 import { mergeChatDraft } from '../lib/chat-drafts';
 import type { ChatDraft } from '../lib/chat-drafts';
@@ -44,10 +47,12 @@ type Props = {
   retryChannel?: WebSearchChannel;
   searchSource: SearchSource;
   keyId?: string;
-  delegates: SearchOption[];
+  providers: ProviderConfigView;
   activeReply?: { id: string; startedAt: number; channel?: WebSearchChannel; searching?: boolean };
   versions: Map<string, string[]>;
   initialQuestionId?: string;
+  matches?: string[];
+  onCloseMatches: () => void;
   onVersion: (id: string, questionId: string) => void;
   onReask: (options: Reask) => Promise<void>;
   onVerify: (replyId: string, focus: string, source: SearchSource) => boolean;
@@ -59,6 +64,8 @@ type Props = {
   onSettings: () => void;
   onModels: (questionId?: string) => void;
   onHistory: () => void;
+  onNewChat: () => void;
+  hasNewDraft: boolean;
   onDismissError: () => void;
   onSearchPreferenceChange: (enabled: SearchPreference) => Promise<void>;
   onSend: (draft: ChatDraft, override?: SearchOverride) => boolean;
@@ -82,6 +89,7 @@ function duration(ms: number) {
 }
 
 function ReplyTimer({ startedAt, channel, searching }: NonNullable<Props['activeReply']>) {
+  const { styles } = useStyles();
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -92,10 +100,11 @@ function ReplyTimer({ startedAt, channel, searching }: NonNullable<Props['active
 }
 
 function QuotePreview({ message, onRemove }: { message: ChatMessage; onRemove?: () => void }) {
+  const { colors, styles } = useStyles();
   return (
     <View style={styles.quote}>
       <Text style={[styles.messageModel, styles.flex]} numberOfLines={2}>
-        {message.role === 'user' ? '我' : message.model || '助手'} · {message.image ? '[图片] ' : ''}{message.content}
+        {message.role === 'user' ? '我' : message.model || '助手'} · {message.image ? `[${messageImages(message).length} 张图] ` : ''}{message.file ? `[${message.file.name}] ` : ''}{message.content}
       </Text>
       {onRemove ? (
         <Pressable accessibilityLabel="取消引用" hitSlop={10} onPress={onRemove}>
@@ -107,6 +116,7 @@ function QuotePreview({ message, onRemove }: { message: ChatMessage; onRemove?: 
 }
 
 function Versions({ ids, activeId, onVersion }: { ids: string[]; activeId: string; onVersion: (id: string) => void }) {
+  const { colors, styles } = useStyles();
   const index = ids.indexOf(activeId);
   if (ids.length < 2 || index < 0) return null;
   return (
@@ -127,13 +137,16 @@ function QuestionModeOptions({ modes, selected, onSelect }: {
   selected?: QuestionMode;
   onSelect: (mode: QuestionMode) => void;
 }) {
+  const { colors, styles } = useStyles();
   return (
     <View style={styles.modeGrid}>
       {modes.map((mode) => (
         <Pressable key={mode} accessibilityRole="button" accessibilityState={{ selected: selected === mode }}
           onPress={() => onSelect(mode)} style={[styles.modeCard, selected === mode && styles.modeCardSelected]}>
-          <Ionicons name={MODE_ICONS[mode]} size={20} color={colors.primary} />
-          <Text style={styles.modeTitle}>{QUESTION_MODES[mode].label}</Text>
+          <View style={styles.modeHeading}>
+            <Ionicons name={MODE_ICONS[mode]} size={20} color={colors.primary} />
+            <Text style={styles.modeTitle}>{QUESTION_MODES[mode].label}</Text>
+          </View>
           <Text style={styles.modeDetail}>{QUESTION_MODES[mode].detail}</Text>
         </Pressable>
       ))}
@@ -167,6 +180,7 @@ const EXA_ACTIVITY_LABELS = {
 };
 
 function ExaSearchActivity({ progress }: { progress: ExaProgress }) {
+  const { colors, styles } = useStyles();
   const [expanded, setExpanded] = useState(false);
   const { phase, activities } = progress;
   if (!phase && !activities.length) return null;
@@ -192,6 +206,7 @@ function ExaSearchActivity({ progress }: { progress: ExaProgress }) {
 }
 
 function CopyReplyButton({ content, onError }: { content: string; onError: (message: string) => void }) {
+  const { colors, styles } = useStyles();
   const [status, setStatus] = useState<'idle' | 'copying' | 'copied'>('idle');
 
   useEffect(() => {
@@ -225,12 +240,27 @@ function CopyReplyButton({ content, onError }: { content: string; onError: (mess
   );
 }
 
+function ChatViewport({ children, onHeight }: { children: ReactNode; onHeight: (height: number) => void }) {
+  const { styles } = useStyles();
+  // Measure inside the keyboard padding, including on edge-to-edge Android windows.
+  return (
+    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
+      <View style={styles.flex} onLayout={({ nativeEvent }) => onHeight(nativeEvent.layout.height)}>
+        {children}
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
 export function ChatScreen(props: Props) {
+  const { colors, styles, inputProps } = useStyles();
   const { conversation, configured, model, busy, error, settings, exa, searchPreference } = props;
   const [draft, setDraft] = useState<ChatDraft>(() => props.draft ?? EMPTY_DRAFT);
   const currentDraft = useRef(draft);
   const [picking, setPicking] = useState(false);
   const [preview, setPreview] = useState<string>();
+  const [filePreview, setFilePreview] = useState<TextAttachment>();
+  const [matchIndex, setMatchIndex] = useState(0);
   const [inputFocused, setInputFocused] = useState(false);
   const [contentHeight, setContentHeight] = useState(0);
   const [contextPreview, setContextPreview] = useState('');
@@ -241,27 +271,33 @@ export function ChatScreen(props: Props) {
   const [actionError, setActionError] = useState('');
   const [showLatest, setShowLatest] = useState(false);
   const mounted = useRef(true);
-  const { text, image, mode, replyToId } = draft;
+  const { text, image, additionalImages, file, mode, replyToId } = draft;
+  const images = messageImages(draft);
+  const empty = !text.trim() && !image && !file;
   const owner = draft.search?.owner;
   const temporary = owner && owner.keyId === props.keyId && owner.provider === props.provider && owner.model === model
     ? draft.search?.override : undefined;
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const source = temporary?.source ?? props.searchSource;
+  const delegates = useMemo(() => props.keyId
+    ? delegateOptions(props.providers, props.provider, props.keyId, props.searchSource, temporary?.source) : [],
+  [props.providers, props.provider, props.keyId, props.searchSource, temporary?.source]);
   const searchChoices: SearchOption[] = [
     { source: 'current', label: '当前聊天模型', available: Boolean(getWebSearchEndpoint(settings)) },
     { source: 'exa', label: 'Exa', available: Boolean(exa) },
-    ...props.delegates,
+    ...delegates,
   ];
   const usingExa = source === 'exa';
   const searchProvider = typeof source === 'object' ? source.provider : props.provider;
   const nativeSearchAvailable = source === 'current' && Boolean(getWebSearchEndpoint(settings));
-  const delegate = typeof source === 'object' ? props.delegates.find((item) => sameSearchSource(item.source, source)) : undefined;
+  const delegate = typeof source === 'object' ? delegates.find((item) => sameSearchSource(item.source, source)) : undefined;
   const searchAvailable = configured && (usingExa ? Boolean(exa) : nativeSearchAvailable || Boolean(delegate));
   const defaultPreference = searchPreference ?? selectedMode?.useSearch ?? false;
   const searchEnabled = temporary?.preference ?? defaultPreference;
   const sourceLabel = delegate?.label.split(' · ')[0] ?? (usingExa ? 'Exa'
     : getWebSearchEndpoint(settings)?.relay ? WEB_SEARCH_CHANNEL_NAMES.relay : PROVIDER_NAMES[props.provider]);
-  const searchLabel = searchEnabled ? `${sourceLabel} · ${searchEnabled === 'required' ? '强制' : '智能'}` : '联网关闭';
+  const searchMode = searchEnabled === 'required' ? '强制' : '智能';
+  const searchLabel = !searchEnabled ? '联网关闭' : searchAvailable ? `${searchMode} · ${sourceLabel}` : '联网暂不可用';
   const replySearch = resolveReplySearch(searchProvider, usingExa, searchEnabled, text);
   const exaRemaining = !usingExa || exa?.used == null ? undefined : Math.max(0, exa.limit - exa.used);
   const exaNearLimit = exa && exaRemaining !== undefined && exaRemaining <= Math.ceil(exa.limit * 0.2);
@@ -271,14 +307,23 @@ export function ChatScreen(props: Props) {
   const byId = useMemo(() => new Map(messages.map((item) => [item.id, item])), [messages]);
   const quote = replyToId ? byId.get(replyToId) : undefined;
 
-  const { width, fontScale } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
+  const [viewportHeight, setViewportHeight] = useState(height);
+  const compact = width < 380 * Math.max(1, fontScale);
+  const toolbarLabel = compact && temporary && searchEnabled && searchAvailable ? searchMode : searchLabel;
+  const smallViewport = viewportHeight < 300 * Math.max(1, fontScale);
+  const collapseTools = inputFocused && viewportHeight < 250 * Math.max(1, fontScale);
+  const hideMatches = inputFocused && smallViewport;
   const minInputHeight = INPUT_VERTICAL_PADDING + Math.ceil(INPUT_LINE_HEIGHT * Math.max(1, fontScale));
-  const inputHeight = text ? Math.max(minInputHeight, contentHeight) : minInputHeight;
+  const maxInputHeight = Math.min(150, Math.floor(viewportHeight * (smallViewport ? 0.22 : 0.28)));
+  const inputHeight = text ? Math.max(minInputHeight, Math.min(contentHeight, maxInputHeight)) : minInputHeight;
+  const detailsHeight = Math.max(58, Math.floor(viewportHeight * 0.32));
   const imageWidth = Math.min(300, width - 116);
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const list = useRef<FlatList<ChatMessage>>(null);
   const awayFromLatest = useRef(false);
-  const initialQuestion = useRef(props.initialQuestionId);
+  const matchedId = props.matches?.[matchIndex];
+  const [listStart, setListStart] = useState(0);
   const scrollRetry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scrollAttempts = useRef(0);
 
@@ -290,31 +335,54 @@ export function ChatScreen(props: Props) {
   }, []);
 
   useEffect(() => {
-    const questionId = initialQuestion.current;
-    const index = questionId ? messages.findIndex((message) => message.id === questionId) : -1;
-    if (index > 1) {
-      list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.8 });
-    } else {
-      jumpToLatest(false);
-    }
-    initialQuestion.current = undefined;
+    setMatchIndex(0);
+    const target = props.matches?.[0] ?? props.initialQuestionId;
+    if (target) locate(target);
+    else jumpToLatest(false);
     return () => clearTimeout(scrollRetry.current);
   }, [props.reopenChat]);
 
   useEffect(() => {
-    setSearchOpen(false);
-    setActionError('');
-  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, props.keyId, props.searchSource, props.delegates]);
+    if (!props.matches) setMatchIndex(0);
+    return () => clearTimeout(scrollRetry.current);
+  }, [props.matches]);
+
+  function locate(id: string) {
+    clearTimeout(scrollRetry.current);
+    scrollAttempts.current = 0;
+    const index = messages.findIndex((item) => item.id === id);
+    if (index < 0) {
+      setActionError('找不到匹配的消息，请重新搜索。');
+      return;
+    }
+    if (Math.abs(index - listStart) > 10) {
+      setListStart(index);
+      return;
+    }
+    list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.85 });
+  }
+
+  function moveToMatch(index: number) {
+    const id = props.matches?.[index];
+    if (!id) return;
+    setMatchIndex(index);
+    locate(id);
+  }
 
   useEffect(() => {
-    if (busy || (!text.trim() && !image)) {
+    setSearchOpen(false);
+    setActionError('');
+  }, [configured, settings.baseUrl, settings.model, settings.provider, settings.relayWebSearch, delegates]);
+
+  useEffect(() => {
+    if (busy || empty) {
       setContextPreview('');
       return;
     }
     const timer = setTimeout(() => {
       try {
         const nextMessage: ChatMessage = {
-          id: 'draft', role: 'user', content: text.trim(), image, status: 'complete', replyToId,
+          id: 'draft', role: 'user', content: text.trim(), image, additionalImages, file, status: 'complete', replyToId,
         };
         setContextPreview(contextNotice(
           prepareContext([...(conversation?.messages ?? []), nextMessage], limitWebSearchInput(settings, nativeSearchAvailable && replySearch !== 'off'), conversation?.memory).summary,
@@ -325,44 +393,35 @@ export function ChatScreen(props: Props) {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [busy, conversation?.messages, conversation?.memory, image, settings, text, nativeSearchAvailable, replySearch, replyToId]);
+  }, [busy, conversation?.messages, conversation?.memory, image, additionalImages, file, settings, text, nativeSearchAvailable, replySearch, replyToId]);
 
-  function updateDraft(update: Partial<ChatDraft> | null) {
-    const next = update === null ? EMPTY_DRAFT : mergeChatDraft(currentDraft.current, update);
+  function updateDraft(update: Partial<ChatDraft>) {
+    const next = mergeChatDraft(currentDraft.current, update);
     currentDraft.current = next;
     setDraft(next);
     props.onDraftChange(next);
   }
 
-  async function chooseImage() {
+  async function chooseAttachment(kind: 'image' | 'file') {
+    if (picking) return;
+    setActionError('');
     setPicking(true);
     try {
-      const selected = await pickImage();
-      if (selected) {
-        if (!mounted.current) {
-          await removeImage(selected).catch(() => undefined);
-          return;
-        }
-        const previousImage = currentDraft.current.image;
-        updateDraft({ image: selected });
-        if (previousImage) {
-          void removeImage(previousImage).catch(() => {
-            Alert.alert('图片清理失败', '原附图未能清理，请检查手机存储空间。');
-          });
-        }
+      if (kind === 'file') {
+        const selected = await pickTextFile();
+        if (selected && mounted.current) updateDraft({ file: selected });
+        return;
       }
+      const selected = await pickImages(MAX_IMAGES - images.length);
+      if (!mounted.current) {
+        await Promise.allSettled(selected.map(removeImage));
+        return;
+      }
+      if (selected.length) updateDraft(imageFields([...messageImages(currentDraft.current), ...selected]));
     } catch (cause) {
-      Alert.alert('图片读取失败', cause instanceof Error ? cause.message : '请检查相册权限后重试。');
+      if (mounted.current) setActionError(cause instanceof Error ? cause.message : '附件读取失败，请重新选择。');
     } finally {
       if (mounted.current) setPicking(false);
-    }
-  }
-
-  function clearImage() {
-    const previous = currentDraft.current.image;
-    updateDraft({ image: undefined });
-    if (previous) {
-      void removeImage(previous).catch(() => undefined);
     }
   }
 
@@ -391,7 +450,9 @@ export function ChatScreen(props: Props) {
     }
     try {
       if (props.onSend(draft, temporary)) {
-        updateDraft(null);
+        currentDraft.current = EMPTY_DRAFT;
+        setDraft(EMPTY_DRAFT);
+        props.onCloseMatches();
         setContentHeight(0);
         setModePickerOpen(false);
         jumpToLatest(false);
@@ -403,6 +464,7 @@ export function ChatScreen(props: Props) {
 
   function jumpToLatest(animated: boolean) {
     clearTimeout(scrollRetry.current);
+    setListStart(0);
     list.current?.scrollToOffset({ offset: 0, animated });
     if (!animated) {
       awayFromLatest.current = false;
@@ -419,6 +481,19 @@ export function ChatScreen(props: Props) {
     }
   }
 
+  function composerHint() {
+    if (file) return '发送时会将文件全文交给聊天模型。';
+    if (replySearch !== 'off') {
+      if (quote?.role === 'assistant' && delegate) return '委托搜索会附上脱敏的引用摘录。';
+      if (exaRemaining === 0) return '本月 Exa 用量已达本机上限。';
+      if (exaNearLimit) return `Exa 本机额度剩余 ${exaRemaining} 次。`;
+    } else if (searchEnabled) {
+      return '本次将直接回答。';
+    }
+    return smallViewport ? '' : 'AI 可能会出错，请核实重要信息。';
+  }
+  const hint = composerHint();
+
   return (
     <SafeAreaView style={styles.page}>
       <View style={styles.headerBar}>
@@ -429,20 +504,31 @@ export function ChatScreen(props: Props) {
           }}>
             <Ionicons name="menu-outline" size={25} color={colors.text} />
           </Pressable>
-          <View style={styles.headerTitle}>
-            <Text style={styles.brand}>AI Chat</Text>
-            <Pressable style={styles.modelButton} onPress={() => props.onModels()}
-              accessibilityLabel={`切换模型或 API Key${configured && props.keyLabel ? `，当前使用 ${props.keyLabel}` : ''}`}>
-              <ProviderIcon provider={props.provider} size={14} />
-              <View style={styles.modelDetails}>
-                <Text style={styles.model} numberOfLines={1}>{configured ? model : props.selectedKeyMissing ? '重新选择 API Key' : '配置模型'}</Text>
-                {configured && props.keyLabel ? <Text style={styles.model} numberOfLines={1}>{props.keyLabel}</Text> : null}
-              </View>
-              <Ionicons name="chevron-down" size={12} color={colors.muted} />
+          <Pressable style={styles.modelButton} accessibilityRole="button" onPress={() => {
+            Keyboard.dismiss();
+            props.onModels();
+          }} accessibilityLabel={`切换模型或 API Key，${PROVIDER_NAMES[props.provider]}，${model}，${props.keyLabel ?? '待配置'}`}>
+            <ProviderIcon provider={props.provider} size={21} />
+            <View style={styles.modelDetails}>
+              <Text style={styles.model} numberOfLines={1}>{configured ? model : props.selectedKeyMissing ? '重新选择 API Key' : '配置模型'}</Text>
+              {configured && props.keyLabel ? <Text style={styles.messageModel} numberOfLines={1}>{props.keyLabel}</Text> : null}
+            </View>
+            <Ionicons name="chevron-down" size={14} color={colors.muted} />
+          </Pressable>
+          {conversation ? (
+            <Pressable style={styles.iconButton} accessibilityRole="button" disabled={busy || picking}
+              accessibilityLabel={props.hasNewDraft ? '继续新对话草稿' : '新建对话'} onPress={() => {
+                Keyboard.dismiss();
+                props.onNewChat();
+              }}>
+              <Ionicons name={props.hasNewDraft ? 'create' : 'create-outline'} size={22} color={busy || picking ? colors.disabled : colors.primary} />
             </Pressable>
-          </View>
-          <Pressable style={styles.iconButton} accessibilityLabel="打开 API 配置" onPress={props.onSettings}>
-            <Ionicons name="options-outline" size={23} color={colors.text} />
+          ) : null}
+          <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel="打开设置与 API 配置" onPress={() => {
+            Keyboard.dismiss();
+            props.onSettings();
+          }}>
+            <Ionicons name="settings-outline" size={22} color={colors.text} />
           </Pressable>
         </View>
       </View>
@@ -452,20 +538,44 @@ export function ChatScreen(props: Props) {
           if (actionError) setActionError('');
           else props.onDismissError();
         }}>
-          <Text accessibilityLiveRegion="polite" style={styles.errorText}>{actionError || error}</Text>
+          <Text accessibilityLiveRegion="polite" numberOfLines={inputFocused ? 2 : undefined} style={styles.errorText}>{actionError || error}</Text>
           <Ionicons name="close" size={18} color={colors.danger} />
         </Pressable>
       ) : null}
 
-      {/* Edge-to-edge Android windows can report the keyboard without resizing the chat area. */}
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
-        <View style={styles.flex}>
+      <ChatViewport onHeight={setViewportHeight}>
+        {props.matches?.length && !hideMatches ? (
+          <View style={styles.matchBar}>
+            <Text style={[styles.searchText, styles.flex]} accessibilityLiveRegion="polite">匹配消息 {matchIndex + 1} / {props.matches.length}</Text>
+            <Pressable style={styles.iconButton} accessibilityLabel="上一条较早的匹配消息" disabled={matchIndex + 1 >= props.matches.length}
+              onPress={() => moveToMatch(matchIndex + 1)}>
+              <Ionicons name="chevron-up" size={21} color={matchIndex + 1 < props.matches.length ? colors.primary : colors.disabled} />
+            </Pressable>
+            <Pressable style={styles.iconButton} accessibilityLabel="下一条较新的匹配消息" disabled={matchIndex === 0}
+              onPress={() => moveToMatch(matchIndex - 1)}>
+              <Ionicons name="chevron-down" size={21} color={matchIndex > 0 ? colors.primary : colors.disabled} />
+            </Pressable>
+            <Pressable style={styles.iconButton} accessibilityLabel="退出搜索定位" onPress={props.onCloseMatches}>
+              <Ionicons name="close" size={20} color={colors.muted} />
+            </Pressable>
+          </View>
+        ) : null}
+        <View style={styles.messageViewport}>
           <FlatList
+            key={listStart} initialScrollIndex={listStart}
             ref={list} data={messages} keyExtractor={(item) => item.id}
             onScrollToIndexFailed={({ index, averageItemLength }) => {
-              if (scrollAttempts.current++ >= 4) return;
+              if (scrollAttempts.current++ >= 8) {
+                setActionError('暂时无法定位，请重新选择匹配消息。');
+                return;
+              }
+              // FlatList caps the scrollable range at its last measured variable-height row.
+              if (index !== listStart) {
+                setListStart(index);
+                return;
+              }
               list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
-              scrollRetry.current = setTimeout(() => list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.8 }), 120);
+              scrollRetry.current = setTimeout(() => list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.85 }), 150);
             }}
             onScrollBeginDrag={() => clearTimeout(scrollRetry.current)}
             inverted={hasMessages}
@@ -510,14 +620,15 @@ export function ChatScreen(props: Props) {
               const versions = item.role === 'assistant' && question ? props.versions.get(question.id) : undefined;
               return (
               <View style={[styles.messageRow, item.role === 'user' && styles.userRow]}>
-                {item.role === 'assistant' ? (
-                  <View style={styles.avatar}>
-                    {item.provider ? <ProviderIcon provider={item.provider} size={19} /> : <Ionicons name="sparkles-outline" size={17} color={colors.primary} />}
-                  </View>
-                ) : null}
-                <View style={[styles.bubble, item.role === 'user' ? styles.userBubble : styles.assistantBubble]}>
-                  {item.role === 'assistant' && item.provider && item.model ? (
-                    <Text style={styles.messageModel}>{PROVIDER_NAMES[item.provider]} · {item.model}</Text>
+                <View style={[styles.bubble, item.role === 'user' ? styles.userBubble : styles.assistantBubble,
+                  item.id === matchedId && styles.matchedBubble]}>
+                  {item.role === 'assistant' ? (
+                    <View style={styles.messageHeader}>
+                      {item.provider ? <ProviderIcon provider={item.provider} size={19} /> : <Ionicons name="sparkles-outline" size={17} color={colors.primary} />}
+                      <Text style={[styles.messageModel, styles.flex]}>
+                        {item.provider ? PROVIDER_NAMES[item.provider] : '助手'}{item.model ? ` · ${item.model}` : ''}
+                      </Text>
+                    </View>
                   ) : null}
                   {props.activeReply?.id === item.id ? <ReplyTimer {...props.activeReply} />
                     : item.elapsedMs !== undefined ? <Text style={styles.messageModel}>
@@ -534,15 +645,21 @@ export function ChatScreen(props: Props) {
                   {props.retainedReplyId === item.id && !props.exaProgress?.phase ? (
                     <View style={styles.waiting}><ActivityIndicator size="small" color={colors.primary} /><Text style={styles.waitingText} accessibilityLiveRegion="polite">正在重试此回复…</Text></View>
                   ) : null}
-                  {item.image ? (
-                    <Pressable onPress={() => setPreview(item.image?.uri)} accessibilityLabel="查看已发送的图片">
+                  {messageImages(item).map((photo, position) => (
+                    <Pressable key={position} onPress={() => setPreview(photo.uri)} accessibilityLabel={`查看已发送的第 ${position + 1} 张图片`}>
                       <Image
-                        source={{ uri: item.image.uri }} resizeMode="contain"
+                        source={{ uri: photo.uri }} resizeMode="contain"
                         style={[styles.messageImage, {
                           width: imageWidth,
-                          height: Math.min(380, Math.max(100, imageWidth * item.image.height / item.image.width)),
+                          height: Math.min(380, Math.max(100, imageWidth * photo.height / photo.width)),
                         }]}
                       />
+                    </Pressable>
+                  ))}
+                  {item.file ? (
+                    <Pressable style={styles.copyReply} onPress={() => setFilePreview(item.file)} accessibilityRole="button">
+                      <Ionicons name="document-text-outline" size={20} color={colors.primary} />
+                      <Text numberOfLines={2} style={styles.searchText}>{item.file.name}</Text>
                     </Pressable>
                   ) : null}
                   {item.context && contextNotice(item.context) ? (
@@ -624,22 +741,36 @@ export function ChatScreen(props: Props) {
         </View>
 
         <View style={styles.composerArea}>
-          {contextPreview ? <Text accessibilityRole="alert" style={styles.contextPreview}>{contextPreview}</Text> : null}
-          {selectedMode && !text && !image ? <Text style={styles.promptExample}>{selectedMode.example}</Text> : null}
           <View style={[styles.composer, inputFocused && styles.composerFocused]}>
-            {quote ? <QuotePreview message={quote} onRemove={() => updateDraft({ replyToId: undefined })} /> : null}
-            {image ? (
-              <View style={styles.attachment}>
-                <Pressable onPress={() => setPreview(image.uri)}><Image source={{ uri: image.uri }} style={styles.attachmentImage} /></Pressable>
-                <View style={styles.attachmentInfo}><Text style={styles.attachmentTitle}>已选择图片</Text><Text style={styles.attachmentHint}>可以补充问题后发送</Text></View>
-                <Pressable accessibilityLabel="移除待发送图片" onPress={clearImage} hitSlop={10}><Ionicons name="close-circle" size={22} color={colors.muted} /></Pressable>
-              </View>
-            ) : null}
+            <ScrollView style={[styles.draftDetails, { maxHeight: detailsHeight }]} keyboardShouldPersistTaps="handled">
+              {image || file ? <View style={styles.attachments}>
+                {images.map((photo, position) => (
+                  <View key={photo.id} style={styles.attachment}>
+                    <Pressable accessibilityRole="button" onPress={() => setPreview(photo.uri)} accessibilityLabel={`预览第 ${position + 1} 张图片`}>
+                      <Image source={{ uri: photo.uri }} style={styles.attachmentImage} />
+                    </Pressable>
+                    <Pressable accessibilityRole="button" accessibilityLabel={`移除第 ${position + 1} 张图片`} disabled={picking} hitSlop={6}
+                      onPress={() => updateDraft(imageFields(images.filter((item) => item !== photo)))}>
+                      <Ionicons name="close-circle" size={22} color={colors.muted} />
+                    </Pressable>
+                  </View>
+                ))}
+                {file ? <View style={[styles.attachment, styles.fileAttachment]}>
+                  <Pressable style={styles.attachmentInfo} accessibilityRole="button" onPress={() => setFilePreview(file)}>
+                    <Text numberOfLines={1} style={styles.attachmentTitle}>{file.name}</Text>
+                    <Text numberOfLines={1} style={styles.attachmentHint}>{file.text.length.toLocaleString()} 字符 · 预览</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" accessibilityLabel="移除文件" onPress={() => updateDraft({ file: undefined })} disabled={picking} hitSlop={6}>
+                    <Ionicons name="close-circle" size={22} color={colors.muted} />
+                  </Pressable>
+                </View> : null}
+              </View> : null}
+              {quote ? <QuotePreview message={quote} onRemove={() => updateDraft({ replyToId: undefined })} /> : null}
+              {contextPreview ? <Text accessibilityRole="alert" style={styles.contextPreview}>{contextPreview}</Text> : null}
+              {selectedMode && empty ? <Text style={styles.promptExample}>{selectedMode.example}</Text> : null}
+            </ScrollView>
             <View style={styles.inputRow}>
-              <Pressable style={styles.imageButton} accessibilityLabel="从相册选择图片" onPress={chooseImage} disabled={picking}>
-                {picking ? <ActivityIndicator size="small" color={colors.muted} /> : <Ionicons name="image-outline" size={22} color={colors.muted} />}
-              </Pressable>
-              <TextInput
+              <TextInput {...inputProps}
                 ref={input}
                 style={[styles.textInput, { height: inputHeight }]} value={text} multiline disableFullscreenUI
                 onChangeText={(value) => {
@@ -650,53 +781,57 @@ export function ChatScreen(props: Props) {
                   }
                 }}
                 onContentSizeChange={({ nativeEvent }) => {
-                  setContentHeight(Math.min(150, nativeEvent.contentSize.height));
+                  setContentHeight(nativeEvent.contentSize.height);
                 }}
                 placeholder={busy ? '可先输入下一条问题' : '输入问题'} placeholderTextColor={colors.muted}
                 accessibilityLabel="聊天消息" maxLength={32000}
                 onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
-                selectionColor={colors.primary}
               />
+              {collapseTools || (hideMatches && props.matches?.length) ? (
+                <Pressable accessibilityRole="button" accessibilityLabel="收起键盘并展开工具" style={styles.iconButton}
+                  onPress={() => input.current?.blur()}>
+                  <Ionicons name="chevron-down" size={22} color={colors.muted} />
+                </Pressable>
+              ) : null}
               <Pressable
-                style={[styles.sendButton, !busy && (!text.trim() && !image || picking) && styles.disabled]}
+                accessibilityRole="button"
+                style={[styles.sendButton, !busy && (empty || picking) && styles.disabled]}
                 accessibilityLabel={busy ? '停止生成' : '发送消息'} onPress={busy ? props.onStop : send}
-                disabled={!busy && ((!text.trim() && !image) || picking)}
+                disabled={!busy && (empty || picking)}
               >
-                <Ionicons name={busy ? 'stop' : 'arrow-up'} size={21} color={colors.onPrimary} />
+                <Ionicons name={busy ? 'stop' : 'arrow-up'} size={21} color={!busy && (empty || picking) ? colors.muted : colors.onPrimary} />
               </Pressable>
             </View>
           </View>
-          <View style={styles.composerFooter}>
+          <View style={[styles.composerFooter, collapseTools && styles.hidden]}>
+            <Pressable style={styles.imageButton} accessibilityRole="button" accessibilityLabel="从相册选择图片，最多两张" onPress={() => chooseAttachment('image')} disabled={picking || images.length >= MAX_IMAGES}>
+              {picking ? <ActivityIndicator size="small" color={colors.muted} /> : <Ionicons name="image-outline" size={22} color={images.length >= MAX_IMAGES ? colors.disabled : colors.muted} />}
+            </Pressable>
+            <Pressable style={styles.imageButton} accessibilityRole="button" accessibilityLabel={file ? '更换文本文件' : '添加文本文件'} disabled={picking} onPress={() => chooseAttachment('file')}>
+              <Ionicons name="attach" size={23} color={file ? colors.primary : colors.muted} />
+            </Pressable>
             {hasMessages || mode ? (
               <Pressable accessibilityRole="button" accessibilityLabel={selectedMode ? `提问场景，当前为${selectedMode.label}` : '选择提问场景'}
                 style={[styles.searchToggle, mode && styles.searchActive]} onPress={openModePicker}>
-                <Ionicons name="options-outline" size={17} color={colors.primary} />
-                <Text style={styles.searchText}>{selectedMode?.label ?? '提问场景'}</Text>
+                <Ionicons name={mode ? MODE_ICONS[mode] : 'options-outline'} size={19} color={colors.primary} />
+                {!compact ? <Text style={styles.searchText}>{selectedMode?.label ?? '提问场景'}</Text> : null}
               </Pressable>
             ) : null}
             <Pressable
-              accessibilityRole="button" accessibilityLabel={`选择联网模式，当前${searchLabel}`} accessibilityState={{ disabled: busy }}
-              style={[styles.searchToggle, searchEnabled && searchAvailable && styles.searchActive]} disabled={busy}
+              accessibilityRole="button" accessibilityLabel={`选择联网模式，${temporary ? '仅本次' : '当前'}${searchLabel}`} accessibilityState={{ disabled: busy }}
+              style={[styles.searchToggle, styles.searchButton, searchEnabled && searchAvailable && styles.searchActive]} disabled={busy}
               onPress={toggleSearch}
             >
               <Ionicons name="globe-outline" size={17} color={searchAvailable ? colors.primary : colors.muted} />
               <Text numberOfLines={1} style={[styles.searchText, !searchAvailable && styles.footer]}>
-                {temporary ? '本次 · ' : ''}{searchEnabled && !searchAvailable ? '联网暂不可用' : searchLabel}
+                {temporary ? '本次 · ' : ''}{toolbarLabel}
               </Text>
               <Ionicons name="chevron-down" size={12} color={colors.muted} />
             </Pressable>
-            <Text style={styles.searchHelp} accessibilityLiveRegion="polite">
-              {quote?.role === 'assistant' && delegate && replySearch !== 'off'
-                ? '委托搜索会附上脱敏的引用摘录。'
-                : searchEnabled && replySearch === 'off'
-                ? '本次将直接回答。'
-                : replySearch !== 'off' && exaRemaining === 0 ? '本月 Exa 用量已达本机上限。'
-                  : replySearch !== 'off' && exaNearLimit ? `Exa 本机额度剩余 ${exaRemaining} 次。`
-                    : 'AI 可能会出错，请核实重要信息。'}
-            </Text>
           </View>
+          {hint ? <Text style={styles.searchHelp} accessibilityLiveRegion="polite">{hint}</Text> : null}
         </View>
-      </KeyboardAvoidingView>
+      </ChatViewport>
 
       {verifyReply ? (
         <VerifySheet reply={verifyReply} saved={props.searchSource} choices={searchChoices}
@@ -754,10 +889,24 @@ export function ChatScreen(props: Props) {
         </SafeAreaView>
       </Modal>
 
+      {filePreview ? <Modal animationType="slide" onRequestClose={() => setFilePreview(undefined)}>
+        <SafeAreaView style={styles.page}>
+          <View style={styles.matchBar}>
+            <Text numberOfLines={2} style={[styles.flex, styles.modeTitle]}>{filePreview.name}</Text>
+            <Pressable style={styles.iconButton} accessibilityLabel="关闭文件预览" onPress={() => setFilePreview(undefined)}>
+              <Ionicons name="close" size={24} color={colors.text} />
+            </Pressable>
+          </View>
+          <ScrollView contentContainerStyle={styles.modeSheet}>
+            <Text selectable style={styles.messageText}>{filePreview.text}</Text>
+          </ScrollView>
+        </SafeAreaView>
+      </Modal> : null}
+
       <Modal visible={Boolean(preview)} transparent animationType="fade" onRequestClose={() => setPreview(undefined)}>
         <SafeAreaView style={styles.preview}>
           <Pressable style={styles.previewClose} accessibilityLabel="关闭图片预览" onPress={() => setPreview(undefined)}>
-            <Ionicons name="close" size={28} color={colors.onPrimary} />
+            <Ionicons name="close" size={28} color="#FFFFFF" />
           </Pressable>
           {preview ? <Image source={{ uri: preview }} style={styles.previewImage} resizeMode="contain" /> : null}
         </SafeAreaView>
@@ -766,17 +915,19 @@ export function ChatScreen(props: Props) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   flex: { flex: 1 },
+  hidden: { display: 'none' },
+  messageViewport: { flex: 1, minHeight: 44 },
   page: { flex: 1, backgroundColor: colors.background },
-  headerBar: { borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingVertical: 12, maxWidth: 980, width: '100%', alignSelf: 'center' },
-  iconButton: { width: 44, height: 44, borderRadius: 14, backgroundColor: colors.background, alignItems: 'center', justifyContent: 'center' },
-  headerTitle: { flex: 1, alignItems: 'center', paddingHorizontal: 16, gap: 5 },
-  brand: { fontFamily: fonts.bold, fontSize: 18, color: colors.text },
-  modelButton: { flexDirection: 'row', gap: 5, alignItems: 'center', maxWidth: '100%', minHeight: 22 },
-  modelDetails: { flexShrink: 1, alignItems: 'center' },
-  model: { flexShrink: 1, fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+  headerBar: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: colors.surface },
+  matchBar: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 16, paddingVertical: 6, backgroundColor: colors.surface },
+  matchedBubble: { borderWidth: 2, borderColor: colors.primary },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, maxWidth: 800, width: '100%', alignSelf: 'center' },
+  iconButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  modelButton: { flex: 1, flexDirection: 'row', gap: 7, alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingHorizontal: 4 },
+  modelDetails: { flexShrink: 1, minWidth: 0 },
+  model: { fontFamily: fonts.semibold, fontSize: 15, color: colors.text },
   errorBanner: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: colors.dangerSoft, padding: 12 },
   errorText: { flex: 1, fontFamily: fonts.regular, color: colors.danger, fontSize: 13 },
   messages: { flexGrow: 1, paddingHorizontal: 16, paddingTop: 24, paddingBottom: 12, maxWidth: 800, width: '100%', alignSelf: 'center' },
@@ -787,30 +938,31 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.border,
   },
   empty: { flex: 1, justifyContent: 'center', gap: 16, paddingBottom: 16 },
-  emptyTitle: { fontFamily: fonts.semibold, fontSize: 23, color: colors.text },
+  emptyTitle: { flexShrink: 1, fontFamily: fonts.bold, fontSize: 24, color: colors.text },
   modeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   modeGroup: { gap: 8 },
-  modeCard: { flexBasis: '46%', flexGrow: 1, padding: 12, gap: 5, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 14 },
+  modeCard: { flexBasis: '46%', flexGrow: 1, padding: 14, gap: 8, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16 },
+  modeHeading: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   modeCardSelected: { backgroundColor: colors.primarySoft, borderColor: colors.primary },
-  modeTitle: { fontFamily: fonts.semibold, fontSize: 15, color: colors.text },
+  modeTitle: { flexShrink: 1, fontFamily: fonts.semibold, fontSize: 15, color: colors.text },
   modeDetail: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
   modeSheet: { gap: 16, padding: 20, maxWidth: 680, width: '100%', alignSelf: 'center' },
   modeSheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   allModes: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingHorizontal: 4, gap: 6 },
   configure: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 16, paddingVertical: 12, borderRadius: 12 },
   configureText: { fontFamily: fonts.medium, color: colors.primary, fontSize: 14 },
-  messageRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginBottom: 26 },
+  messageRow: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 18 },
   userRow: { justifyContent: 'flex-end' },
-  avatar: { width: 30, height: 30, borderRadius: 11, backgroundColor: colors.primarySoft, justifyContent: 'center', alignItems: 'center', marginTop: 8 },
-  bubble: { maxWidth: '86%', paddingHorizontal: 17, paddingVertical: 14, borderRadius: 20, gap: 12 },
-  userBubble: { backgroundColor: colors.userBubble, borderTopRightRadius: 6 },
-  assistantBubble: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 6, flexShrink: 1 },
+  messageHeader: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  bubble: { paddingHorizontal: 14, paddingTop: 13, paddingBottom: 6, borderRadius: 18, gap: 8 },
+  userBubble: { maxWidth: '90%', backgroundColor: colors.userBubble, borderTopRightRadius: 6 },
+  assistantBubble: { flex: 1, minWidth: 0, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderTopLeftRadius: 6 },
   messageText: { fontFamily: fonts.regular, fontSize: 16, lineHeight: 28, color: colors.text },
-  messageModel: { fontFamily: fonts.medium, fontSize: 11, lineHeight: 17, color: colors.muted },
+  messageModel: { flexShrink: 1, fontFamily: fonts.medium, fontSize: 12, lineHeight: 18, color: colors.muted },
   quote: { flexDirection: 'row', alignItems: 'center', gap: 8, borderLeftWidth: 3, borderLeftColor: colors.primary, padding: 8, minWidth: 130, backgroundColor: colors.inset, borderRadius: 6 },
-  versionRow: { flexDirection: 'row', alignItems: 'center' },
-  versionButton: { width: 36, height: 44, alignItems: 'center', justifyContent: 'center' },
-  searchActivity: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start', minHeight: 36 },
+  versionRow: { maxWidth: '100%', flexDirection: 'row', alignItems: 'center' },
+  versionButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  searchActivity: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start', minHeight: 44 },
   contextNotice: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, backgroundColor: colors.background, borderRadius: 8, padding: 8 },
   contextPreview: { fontFamily: fonts.regular, fontSize: 11, lineHeight: 18, color: colors.muted, paddingHorizontal: 8, paddingBottom: 8 },
   messageImage: { maxWidth: '100%', borderRadius: 12, backgroundColor: colors.inset },
@@ -818,30 +970,34 @@ const styles = StyleSheet.create({
   waitingText: { fontFamily: fonts.regular, color: colors.muted, fontSize: 13 },
   messageError: { fontFamily: fonts.regular, color: colors.danger, fontSize: 13, lineHeight: 21 },
   copyReply: { minHeight: 44, minWidth: 44, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 5 },
-  retry: { flexDirection: 'row', gap: 5, alignItems: 'center', alignSelf: 'flex-start', paddingVertical: 3 },
-  retryActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
-  retryText: { fontFamily: fonts.medium, color: colors.primary, fontSize: 13 },
-  composerArea: { paddingHorizontal: 16, paddingTop: 12, maxWidth: 800, width: '100%', alignSelf: 'center', backgroundColor: colors.background },
+  retry: { maxWidth: '100%', minHeight: 44, flexDirection: 'row', gap: 5, alignItems: 'center', alignSelf: 'flex-start' },
+  retryActions: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 12 },
+  retryText: { flexShrink: 1, fontFamily: fonts.medium, color: colors.primary, fontSize: 13 },
+  composerArea: { flexShrink: 1, paddingHorizontal: 12, paddingTop: 6, maxWidth: 800, width: '100%', alignSelf: 'center', backgroundColor: colors.background },
   promptExample: { fontFamily: fonts.regular, fontSize: 13, lineHeight: 20, color: colors.muted, marginHorizontal: 8, marginBottom: 8 },
-  composer: { padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 22, backgroundColor: colors.surface, boxShadow: '0 4px 20px rgba(41, 56, 48, 0.04)' },
+  composer: { flexShrink: 1, padding: 7, borderWidth: 1, borderColor: colors.border, borderRadius: 22, backgroundColor: colors.surface, boxShadow: colors.shadow },
+  draftDetails: { flexGrow: 0, flexShrink: 1 },
   composerFocused: { borderColor: colors.primary },
   inputRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 4 },
   textInput: { flex: 1, minWidth: 0, fontFamily: fonts.regular, fontSize: 16, color: colors.text, paddingHorizontal: 6, paddingVertical: INPUT_VERTICAL_PADDING / 2, textAlignVertical: 'top', lineHeight: INPUT_LINE_HEIGHT, outlineWidth: 0 },
   imageButton: { width: 44, height: 46, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   sendButton: { width: 44, height: 44, marginBottom: 1, borderRadius: 15, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
   disabled: { backgroundColor: colors.disabled },
-  attachment: { flexDirection: 'row', alignItems: 'center', gap: 11, backgroundColor: colors.background, borderRadius: 14, padding: 10, marginBottom: 8 },
-  attachmentImage: { width: 48, height: 48, borderRadius: 7 },
-  attachmentInfo: { flex: 1 },
+  attachments: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 6 },
+  fileAttachment: { flexGrow: 1, flexBasis: 108, minWidth: 0 },
+  attachment: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.background, borderRadius: 12, padding: 5 },
+  attachmentImage: { width: 42, height: 42, borderRadius: 7 },
+  attachmentInfo: { flex: 1, justifyContent: 'center', minHeight: 42 },
   attachmentTitle: { fontFamily: fonts.medium, color: colors.text, fontSize: 12 },
   attachmentHint: { fontFamily: fonts.regular, color: colors.muted, fontSize: 11, marginTop: 5 },
-  composerFooter: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 },
+  composerFooter: { flexDirection: 'row', alignItems: 'center', gap: 3, paddingTop: 2 },
   footer: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted },
-  searchToggle: { minHeight: 44, maxWidth: '100%', paddingHorizontal: 8, flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 12 },
+  searchToggle: { minHeight: 44, minWidth: 44, paddingHorizontal: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 12 },
+  searchButton: { flexShrink: 1, marginLeft: 'auto' },
   searchActive: { backgroundColor: colors.primarySoft },
   searchText: { flexShrink: 1, fontFamily: fonts.medium, fontSize: 12, color: colors.primary },
-  searchHelp: { flexGrow: 1, flexBasis: 120, fontFamily: fonts.regular, fontSize: 11, color: colors.muted, paddingHorizontal: 4, paddingVertical: 4 },
+  searchHelp: { textAlign: 'center', fontFamily: fonts.regular, fontSize: 11, color: colors.muted, paddingHorizontal: 4, paddingBottom: 5 },
   preview: { flex: 1, backgroundColor: colors.overlay },
   previewClose: { alignSelf: 'flex-end', padding: 20 },
   previewImage: { flex: 1, width: '100%', marginBottom: 24 },
-});
+}));

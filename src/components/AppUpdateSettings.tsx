@@ -4,11 +4,12 @@ import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { checkForAppUpdate, parseAndroidVersionCode, type AppUpdateResult } from '../lib/app-updates';
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles } from '../theme';
 
 const installedCode = parseAndroidVersionCode(nativeBuildVersion);
 
 export function AppUpdateSettings() {
+  const { colors, styles } = useStyles();
   const [checking, setChecking] = useState(false);
   const [opening, setOpening] = useState(false);
   const [result, setResult] = useState<AppUpdateResult | null>(null);
@@ -83,14 +84,14 @@ export function AppUpdateSettings() {
   );
 }
 
-const styles = StyleSheet.create({
-  section: { marginBottom: 16, padding: 12, borderWidth: 1, borderColor: colors.border, borderRadius: 15, backgroundColor: colors.surface, gap: 8 },
+const useStyles = themedStyles((colors) => StyleSheet.create({
+  section: { marginTop: 12, padding: 12, borderWidth: 1, borderColor: colors.border, borderRadius: 15, backgroundColor: colors.surface, gap: 8 },
   row: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
   details: { gap: 8 },
   button: { minHeight: 44, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 7, backgroundColor: colors.primarySoft, paddingHorizontal: 12, borderRadius: 12 },
-  action: { fontFamily: fonts.semibold, color: colors.primary, fontSize: 14 },
+  action: { flexShrink: 1, fontFamily: fonts.semibold, color: colors.primary, fontSize: 14 },
   title: { fontFamily: fonts.semibold, color: colors.text, fontSize: 15 },
   notes: { fontFamily: fonts.regular, color: colors.text, fontSize: 14, lineHeight: 21 },
   hint: { fontFamily: fonts.regular, color: colors.muted, fontSize: 13, lineHeight: 20 },
   error: { fontFamily: fonts.medium, color: colors.danger, fontSize: 13, lineHeight: 20 },
-});
+}));

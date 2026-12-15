@@ -6,16 +6,19 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import type { BackupImportResult } from '../lib/backup-format';
 import { MAX_CONVERSATION_TITLE_LENGTH } from '../lib/history-rename';
 import { normalizeHistoryQuery } from '../lib/history-search';
-import { colors, fonts } from '../theme';
+import type { HistorySearchResult } from '../lib/history-search';
+import type { ChatDraftStore } from '../lib/chat-drafts';
+import { fonts, themedStyles } from '../theme';
 import type { ChatHistory, ConversationSummary } from '../types';
 
 type Props = {
   visible: boolean;
   busy: boolean;
   history: ChatHistory;
-  onSelect: (id: string | null) => void;
+  drafts: ChatDraftStore;
+  onSelect: (id: string | null, messageIds?: string[]) => void;
   onDelete: (ids: readonly string[]) => Promise<{ cleanupPending: boolean }>;
-  onSearchMessages: (query: string, signal: AbortSignal) => Promise<{ ids: Set<string>; unreadable: number }>;
+  onSearchMessages: (query: string, signal: AbortSignal) => Promise<HistorySearchResult>;
   onRename: (id: string, title: string) => Promise<void>;
   onExport: (ids: readonly string[]) => Promise<void>;
   onImport: () => Promise<BackupImportResult | null>;
@@ -24,7 +27,8 @@ type Props = {
 
 type Selection = { mode: 'export' | 'delete'; ids: ReadonlySet<string> };
 
-export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSearchMessages, onRename, onExport, onImport, onClose }: Props) {
+export function HistoryModal({ visible, busy, history, drafts, onSelect, onDelete, onSearchMessages, onRename, onExport, onImport, onClose }: Props) {
+  const { colors, styles, inputProps } = useStyles();
   const [backupTask, setBackupTask] = useState<'export' | 'import' | null>(null);
   const backupInProgress = useRef(false);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -35,7 +39,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   const deletionInProgress = useRef(false);
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
-  const [messageResults, setMessageResults] = useState<{ ids: Set<string>; unreadable: number } | null>(null);
+  const [messageResults, setMessageResults] = useState<HistorySearchResult | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
   const searchRequest = useRef<AbortController | null>(null);
@@ -86,6 +90,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   }
 
   function editTitle(item: ConversationSummary) {
+    setSearchFocused(false);
     setTitle(item.title);
     setRenameError('');
     setEditing(item);
@@ -132,7 +137,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   }
 
   function select(id: string | null) {
-    onSelect(id);
+    onSelect(id, id ? messageResults?.matches.get(id)?.messageIds : undefined);
     close();
   }
 
@@ -224,7 +229,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={close}>
       <SafeAreaView style={styles.page}>
-        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <KeyboardAvoidingView style={styles.panel} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
           <View style={styles.header}>
             <Text accessibilityRole="header" style={styles.title}>{pageTitle}</Text>
             <Pressable style={styles.iconButton} accessibilityRole="button" accessibilityLabel={editing || deleteConfirmation || selection ? '取消' : '关闭历史对话'} onPress={close} disabled={backupTask !== null || savingTitle || deleting} hitSlop={6}>
@@ -234,7 +239,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
           {editing ? (
             <View style={styles.actionForm}>
               <Text style={styles.name}>对话标题</Text>
-              <TextInput
+              <TextInput {...inputProps}
                 autoFocus selectTextOnFocus value={title} onChangeText={setTitle} editable={!savingTitle}
                 maxLength={Math.max(MAX_CONVERSATION_TITLE_LENGTH, editing.title.length)}
                 accessibilityLabel="对话标题" placeholder={`输入标题，最多 ${MAX_CONVERSATION_TITLE_LENGTH} 字符`}
@@ -256,7 +261,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
           ) : deleteConfirmation ? (
             <View style={styles.actionForm} accessibilityViewIsModal>
               <Text style={styles.name} accessibilityLiveRegion="polite">
-                将永久删除 {deleteConfirmation.length} 段对话及其记忆。仍被其他对话使用的图片会保留。
+                将永久删除 {deleteConfirmation.length} 段对话及其草稿、附件和记忆。其他对话或草稿使用的图片会保留。
               </Text>
               {deleteError ? <Text accessibilityRole="alert" style={styles.dangerText}>{deleteError}</Text> : null}
               <View style={styles.backupActions}>
@@ -264,25 +269,25 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                   <Text style={styles.backupActionText}>取消</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button" style={[styles.selectionButton, styles.deleteButton, styles.flex, pending && styles.disabled]} onPress={deleteSelected} disabled={pending}>
-                  {deleting ? <ActivityIndicator size="small" color={colors.onPrimary} /> : null}
-                  <Text style={styles.selectionButtonText}>{deleting ? '正在删除…' : '确认删除'}</Text>
+                  {deleting ? <ActivityIndicator size="small" color={colors.onDanger} /> : null}
+                  <Text style={[styles.selectionButtonText, styles.onDanger]}>{deleting ? '正在删除…' : '确认删除'}</Text>
                 </Pressable>
               </View>
             </View>
           ) : <>
-            {!selection ? (
+            {!selection && !searchFocused && !needle ? (
               <Pressable
                 accessibilityRole="button" accessibilityState={{ disabled: pending }} disabled={pending}
                 style={({ pressed }) => [styles.newChat, pressed && styles.pressed, pending && styles.disabled]} onPress={() => select(null)}
               >
                 <Ionicons name="add" size={24} color={colors.onPrimary} />
-                <Text style={styles.newChatText}>新建对话</Text>
+                <Text style={styles.newChatText}>{drafts.has(null) ? '继续新对话草稿' : '新建对话'}</Text>
               </Pressable>
             ) : null}
             <View style={styles.searchSection}>
               <View style={styles.searchRow}>
                 <Ionicons name="search" size={20} color={colors.muted} />
-                <TextInput
+                <TextInput {...inputProps}
                   value={query} onChangeText={changeQuery} accessibilityLabel="搜索历史对话标题" placeholder="搜索标题"
                   placeholderTextColor={colors.muted} style={styles.searchInput} returnKeyType="search" onSubmitEditing={searchMessages}
                   onFocus={() => setSearchFocused(true)} onBlur={() => setSearchFocused(false)} autoCorrect={false} maxLength={200}
@@ -290,6 +295,14 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                 {query ? (
                   <Pressable accessibilityRole="button" accessibilityLabel="清空搜索" onPress={() => changeQuery('')} style={styles.iconButton}>
                     <Ionicons name="close-circle" size={20} color={colors.muted} />
+                  </Pressable>
+                ) : null}
+                {searchFocused ? (
+                  <Pressable accessibilityRole="button" accessibilityLabel="结束输入" style={styles.iconButton} onPress={() => {
+                    Keyboard.dismiss();
+                    setSearchFocused(false);
+                  }}>
+                    <Ionicons name="checkmark" size={22} color={colors.primary} />
                   </Pressable>
                 ) : null}
               </View>
@@ -305,7 +318,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                 </View>
               ) : null}
             </View>
-            {!selection ? (
+            {!selection && !searchFocused ? (
               <View style={styles.backupSection}>
                 <View style={styles.historyActions}>
                   {showBackups ? <>
@@ -358,6 +371,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
               data={rows}
               extraData={selection}
               keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
               keyExtractor={(item) => item.id}
               contentContainerStyle={styles.list}
               ListEmptyComponent={searching ? undefined : <Text style={styles.empty} accessibilityLiveRegion="polite">
@@ -365,6 +379,7 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
               </Text>}
               renderItem={({ item }) => {
                 const checked = selection?.ids.has(item.id) ?? false;
+                const match = messageResults?.matches.get(item.id);
                 return (
                 <View style={[styles.row, (selection ? checked : history.activeId === item.id) && styles.active]}>
                   <Pressable
@@ -374,7 +389,8 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
                   >
                     <Ionicons name={selection ? (checked ? 'checkbox-outline' : 'square-outline') : 'chatbubble-outline'} size={21} color={colors.primary} />
                     <View style={styles.info}>
-                      <Text style={styles.name} numberOfLines={1}>{item.title}</Text>
+                      <Text style={styles.name} numberOfLines={1}>{drafts.has(item.id) ? '［草稿］' : ''}{item.title}</Text>
+                      {match ? <Text style={styles.date} numberOfLines={2}>{match.messageIds.length} 条匹配 · {match.snippet}</Text> : null}
                       <Text style={styles.date}>{new Date(item.updatedAt).toLocaleDateString()} · {item.messageCount} 条消息</Text>
                     </View>
                   </Pressable>
@@ -392,12 +408,12 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
             />
             {selection ? (
               <View style={styles.selectionFooter}>
-                {selection.mode === 'export' ? <Text style={styles.backupHint}>ZIP 未加密，包含所选对话的文字、图片和会话记忆。</Text> : null}
+                {selection.mode === 'export' ? <Text style={styles.backupHint}>ZIP 未加密，包含所选对话的文字、文件内容、图片和会话记忆。</Text> : null}
                 {hiddenDeleteSelection > 0 ? <Text style={styles.backupHint} accessibilityLiveRegion="polite">已选中 {hiddenDeleteSelection} 段不在当前搜索结果中的对话。</Text> : null}
                 <Pressable accessibilityRole="button" style={[styles.selectionButton, selection.mode === 'delete' && styles.deleteButton, (pending || selection.ids.size === 0) && styles.disabled]}
                   onPress={selection.mode === 'delete' ? () => confirmDelete([...selection.ids]) : exportBackup} disabled={pending || selection.ids.size === 0}>
                   {backupTask === 'export' ? <ActivityIndicator size="small" color={colors.onPrimary} /> : null}
-                  <Text accessibilityLiveRegion="polite" style={styles.selectionButtonText}>
+                  <Text accessibilityLiveRegion="polite" style={[styles.selectionButtonText, selection.mode === 'delete' && styles.onDanger]}>
                     {backupTask === 'export' ? '正在导出…' : `${selection.mode === 'delete' ? '删除所选' : '导出所选'}（${selection.ids.size}）`}
                   </Text>
                 </Pressable>
@@ -410,15 +426,16 @@ export function HistoryModal({ visible, busy, history, onSelect, onDelete, onSea
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   page: { flex: 1, backgroundColor: colors.background },
+  panel: { flex: 1, width: '100%', maxWidth: 760, alignSelf: 'center' },
   flex: { flex: 1 },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: colors.surface },
   iconButton: { width: 44, height: 44, borderRadius: 14, backgroundColor: colors.background, justifyContent: 'center', alignItems: 'center' },
   title: { flex: 1, fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
   searchSection: { marginHorizontal: 20, marginTop: 12 },
   searchRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: 13 },
-  searchInput: { flex: 1, minHeight: 44, fontFamily: fonts.regular, fontSize: 15, color: colors.text },
+  searchInput: { flex: 1, minWidth: 0, minHeight: 44, fontFamily: fonts.regular, fontSize: 16, color: colors.text },
   searchActions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 12 },
   searchAction: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 4 },
   searchFeedback: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
@@ -441,16 +458,17 @@ const styles = StyleSheet.create({
   selectionButton: { minHeight: 48, borderRadius: 13, flexDirection: 'row', gap: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.primary },
   selectionButtonText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.onPrimary },
   deleteButton: { backgroundColor: colors.danger },
+  onDanger: { color: colors.onDanger },
   dangerText: { color: colors.danger },
   pressed: { opacity: 0.85 },
   disabled: { opacity: 0.5 },
   hint: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, paddingHorizontal: 22, paddingBottom: 12 },
-  list: { paddingHorizontal: 20, paddingBottom: 24 },
-  row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, borderRadius: 16, marginBottom: 10, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  list: { paddingHorizontal: 20, paddingTop: 6, paddingBottom: 24 },
+  row: { flexDirection: 'row', alignItems: 'center', paddingLeft: 14, paddingRight: 6, borderRadius: 14, marginBottom: 8, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   active: { backgroundColor: colors.primarySoft, borderColor: colors.primary },
-  conversation: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 18, paddingRight: 12 },
+  conversation: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 13, paddingRight: 6 },
   info: { flex: 1 },
   name: { fontFamily: fonts.medium, fontSize: 15, color: colors.text },
   date: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 6 },
   empty: { fontFamily: fonts.regular, textAlign: 'center', color: colors.muted, marginTop: 60 },
-});
+}));

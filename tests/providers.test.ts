@@ -41,7 +41,12 @@ test('keeps each Key default and favorites separate, with saved conversations ta
     [{ ...favorite, model: 'old' }, favorite]);
   assert.doesNotMatch(JSON.stringify(view), /-secret/);
   assert.throws(() => setFavoriteModel(saved, { ...favorite, model: 'alternate-secret' }, true));
-  assert.equal(resolveProviderKey(setFavoriteModel(saved, favorite, false), 'openai', 'legacy')?.favorites, undefined);
+  const unfavorited = setFavoriteModel(saved, favorite, false);
+  assert.equal(resolveProviderKey(unfavorited, 'openai', 'legacy')?.favorites, undefined);
+  const draftOptions = delegateOptions(getProviderConfigView(unfavorited), 'openai', 'other', 'current', favorite);
+  assert.deepEqual(draftOptions.map(({ source }) => source), [{ ...favorite, model: 'old' }, favorite]);
+  assert.deepEqual(delegateOptions(getProviderConfigView(removeProviderKey(unfavorited, 'openai', 'legacy')),
+    'openai', 'other', 'current', favorite), []);
   assert.equal(modelChoices(getProviderConfigView(removeProviderKey(saved, 'openai', 'legacy')), favorite).some((item) => item.favorite), false);
 });
 

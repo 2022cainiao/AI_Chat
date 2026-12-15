@@ -7,16 +7,18 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { SearchOption } from '../lib/chat-route';
+import { messageImages } from '../lib/attachments';
 import type { Reask } from '../lib/chat-turns';
 import { sameSearchSource } from '../lib/providers';
 import { QUESTION_MODES } from '../lib/question-modes';
 import { WEB_SEARCH_CHANNEL_NAMES } from '../lib/web-search';
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles } from '../theme';
 import type { ChatMessage, SearchOverride, SearchPreference, SearchSource, WebSearchChannel } from '../types';
 
 function ActionSheet({ title, pending, onClose, children }: {
   title: string; pending: boolean; onClose: () => void; children: ReactNode;
 }) {
+  const { colors, styles } = useStyles();
   return (
     <Modal transparent animationType="fade" onRequestClose={() => { if (!pending) onClose(); }}>
       <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
@@ -51,6 +53,7 @@ function SearchSources({ choices, source, saved, disabled, onChange }: {
   disabled?: boolean;
   onChange: (source: SearchSource) => void;
 }) {
+  const { styles } = useStyles();
   return <>
     <Text style={styles.label}>本次搜索来源</Text>
     {choices.map((item) => (
@@ -71,6 +74,7 @@ export function VerifySheet({ reply, saved, choices, onVerify, onSettings, onClo
   onSettings: () => void;
   onClose: () => void;
 }) {
+  const { colors, styles, inputProps } = useStyles();
   const [focus, setFocus] = useState('');
   const [source, setSource] = useState(saved);
   const [error, setError] = useState('');
@@ -88,7 +92,7 @@ export function VerifySheet({ reply, saved, choices, onVerify, onSettings, onClo
   return (
     <ActionSheet title="继续核查" pending={false} onClose={onClose}>
       <Text style={styles.hint} numberOfLines={3}>{reply.content}</Text>
-      <TextInput style={styles.editor} accessibilityLabel="核查重点" placeholder="想核实哪一点？留空则检查关键事实和遗漏"
+      <TextInput {...inputProps} style={styles.editor} accessibilityLabel="核查重点" placeholder="想核实哪一点？留空则检查关键事实和遗漏"
         placeholderTextColor={colors.muted} multiline maxLength={500} value={focus} onChangeText={setFocus} />
       <SearchSources choices={choices} source={source} saved={saved} onChange={setSource} />
       {typeof source === 'object' ? <Text style={styles.hint}>将把核查重点和脱敏的问答摘录发给所选搜索服务。</Text> : null}
@@ -109,6 +113,7 @@ export function SearchPicker({ selected, defaults, choices, onSave, onApply, onS
   onSettings: () => void;
   onClose: () => void;
 }) {
+  const { styles } = useStyles();
   const [preference, setPreference] = useState<SearchPreference>((selected ?? defaults).preference);
   const [source, setSource] = useState<SearchSource>((selected ?? defaults).source);
   const [pending, setPending] = useState(false);
@@ -165,10 +170,11 @@ export function ReaskSheet({ question, editing, model, searchChannel, canReuse, 
   onModels: () => void;
   onClose: () => void;
 }) {
+  const { colors, styles, inputProps } = useStyles();
   const [text, setText] = useState(question.content);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const empty = !text.trim() && !question.image;
+  const empty = !text.trim() && !question.image && !question.file;
 
   async function submit(search?: Reask['search']) {
     setPending(true);
@@ -184,9 +190,14 @@ export function ReaskSheet({ question, editing, model, searchChannel, canReuse, 
   return (
     <ActionSheet title={editing ? '编辑问题' : '重新回答'} pending={pending} onClose={onClose}>
       {question.questionMode ? <Text style={styles.label}>{QUESTION_MODES[question.questionMode].label}</Text> : null}
-      {question.image ? <Image source={{ uri: question.image.uri }} style={styles.image} resizeMode="contain" accessibilityLabel="沿用原图" /> : null}
+      {question.image ? <View style={styles.images}>
+        {messageImages(question).map((image, index) => (
+          <Image key={index} source={{ uri: image.uri }} style={styles.image} resizeMode="contain" accessibilityLabel={`沿用第 ${index + 1} 张图片`} />
+        ))}
+      </View> : null}
+      {question.file ? <Text style={styles.hint}>沿用文件「{question.file.name}」全文</Text> : null}
       {editing ? (
-        <TextInput accessibilityLabel="修改原问题" autoFocus multiline value={text} onChangeText={setText} editable={!pending}
+        <TextInput {...inputProps} accessibilityLabel="修改原问题" autoFocus multiline value={text} onChangeText={setText} editable={!pending}
           style={styles.editor} maxLength={32000} placeholder="补充问题" placeholderTextColor={colors.muted} />
       ) : question.content ? <Text numberOfLines={4} style={styles.label}>{question.content}</Text> : null}
       <Text style={styles.hint}>从这条问题创建分支，保留原对话。当前模型为 {model || '未配置'}。{question.verification && !editing
@@ -204,11 +215,11 @@ export function ReaskSheet({ question, editing, model, searchChannel, canReuse, 
   );
 }
 
-const styles = StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: '#1B26225C', justifyContent: 'flex-end' },
-  sheet: { maxHeight: '90%', paddingHorizontal: 20, paddingTop: 12, borderTopLeftRadius: 24, borderTopRightRadius: 24, backgroundColor: colors.background },
+const useStyles = themedStyles((colors) => StyleSheet.create({
+  overlay: { flex: 1, backgroundColor: colors.scrim, justifyContent: 'flex-end' },
+  sheet: { width: '100%', maxWidth: 640, alignSelf: 'center', maxHeight: '90%', paddingHorizontal: 16, paddingTop: 10, borderTopLeftRadius: 24, borderTopRightRadius: 24, backgroundColor: colors.background },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  title: { fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
+  title: { flexShrink: 1, fontFamily: fonts.semibold, fontSize: 20, color: colors.text },
   close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   body: { gap: 10, paddingVertical: 12 },
   tabs: { flexDirection: 'row', gap: 8 },
@@ -223,6 +234,7 @@ const styles = StyleSheet.create({
   error: { fontFamily: fonts.regular, fontSize: 14, color: colors.danger },
   primary: { minHeight: 48, padding: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.primary, borderRadius: 12 },
   primaryText: { fontFamily: fonts.semibold, fontSize: 15, color: colors.onPrimary },
+  images: { flexDirection: 'row', gap: 8 },
   image: { width: 82, height: 82, borderRadius: 10 },
   editor: { minHeight: 96, maxHeight: 200, padding: 12, backgroundColor: colors.surface, color: colors.text, textAlignVertical: 'top', fontSize: 16, borderRadius: 12 },
-});
+}));

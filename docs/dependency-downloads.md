@@ -8,6 +8,7 @@ Expo 58.1.3、`expo-file-system` 58.0.18 及相应间接依赖用于修复 `v0.2
 
 | 名称 | 版本 | 来源 | 用途 | 保存位置 | 后续处理 |
 | --- | --- | --- | --- | --- | --- |
+| `expo-system-ui` 及锁文件中的配套依赖 | 58.0.7，2026-12-15 | npm，见 `package-lock.json` | Android 跟随系统外观，更新窗口底色 | `node_modules/expo-system-ui`、本机 npm 缓存 | 保留运行依赖，缓存可清理 |
 | React Native 补丁及随版本更新的依赖 | 0.88.2，依赖详见锁文件，2026-12-11 | npm | 对齐 Expo 版本检查要求，构建 Android 0.2.4 | `node_modules`、本机临时目录中的 `aichat-npm` 缓存 | 运行依赖由锁文件管理，缓存可重新下载 |
 | `css-what` | 8.1.0，2026-12-11 | npm，见 `package-lock.json` | 修补 `react-native-svg` 间接依赖的 CSS 解析与序列化漏洞 | `node_modules`、本机临时目录中的 `aichat-npm` 缓存 | 运行依赖由锁文件管理，缓存可重新下载 |
 | Expo SDK 与原生模块补丁 | 58.1.2、`expo-file-system` 58.0.17、`expo-secure-store` 58.0.4、`expo-status-bar` 58.0.6，2026-12-09 | npm，版本及完整性见 `package-lock.json` | 对齐 Expo 58.1.2 官方兼容版本，修复 `expo install --check` 对四项 SDK 模块的检查失败 | `node_modules`、本机 npm 缓存 `aichat-npm` | 保留，应用运行与构建依赖。安装缓存可重新下载 |

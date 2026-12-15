@@ -48,6 +48,13 @@ export type ImageAttachment = {
   mimeType: 'image/jpeg';
 };
 
+export type TextAttachment = { name: string; text: string };
+export type Attachments = {
+  image?: ImageAttachment;
+  additionalImages?: ImageAttachment[];
+  file?: TextAttachment;
+};
+
 export type WebCitation = { url: string; title: string; end?: number };
 
 export type WebSearchChannel = 'exa' | 'openai' | 'relay' | 'deepseek';
@@ -61,11 +68,10 @@ export type WebSearch = {
 
 export type ReplyRetryMode = 'ordinary' | 'search' | 'evidence';
 
-export type ChatMessage = {
+export type ChatMessage = Attachments & {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  image?: ImageAttachment;
   status: 'complete' | 'streaming' | 'error' | 'cancelled';
   error?: string;
   provider?: ProviderId;

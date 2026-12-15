@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { BackupRecoveryError, recoverPendingBackup, writeRestoredBackup } from '../src/lib/backup-recovery';
 import { conversationKey, HISTORY_INDEX_KEY } from '../src/lib/history-records';
+import { draftStorageKey } from '../src/lib/chat-drafts';
 import type { BackupImportItem } from '../src/lib/backup-format';
 import type { ChatHistory } from '../src/types';
 
@@ -50,6 +51,17 @@ function fixture() {
   }
   return { data, images, failedWrites, unreadable, store, prepare, cleanup, failImage(id: string) { failImage = id; } };
 }
+
+test('finishes pending deletion before reusing a backed-up conversation ID', async () => {
+  const { data, store, prepare, cleanup } = fixture();
+  data.set('ai-chat.history.delete.v1', JSON.stringify(['first', original.id]));
+  data.set(draftStorageKey('first'), 'deleted draft');
+  data.set(draftStorageKey(original.id), 'untouched');
+  await writeRestoredBackup(store, history, items, BATCH, prepare, cleanup);
+  assert.equal(data.has(draftStorageKey('first')), false);
+  assert.equal(data.get(draftStorageKey(original.id)), 'untouched');
+  assert.equal(data.has(conversationKey('first')), true);
+});
 
 test('cleans up partial image and conversation writes without changing existing history', async () => {
   const { data, images, failedWrites, store, prepare, cleanup, failImage } = fixture();

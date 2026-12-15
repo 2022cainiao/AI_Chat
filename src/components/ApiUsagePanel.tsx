@@ -6,11 +6,12 @@ import { summarizeUsage, usageForPeriod } from '../lib/api-usage';
 import type { DailyUsage, UsagePeriod } from '../lib/api-usage';
 import { PROVIDER_NAMES } from '../lib/providers';
 import { loadApiUsage } from '../services/storage';
-import { colors, fonts } from '../theme';
+import { fonts, themedStyles } from '../theme';
 
 const periods: UsagePeriod[] = ['今天', '本月', '近 90 天'];
 
 export function ApiUsagePanel({ busy }: { busy: boolean }) {
+  const { colors, styles } = useStyles();
   const [open, setOpen] = useState(false);
   const [period, setPeriod] = useState<UsagePeriod>('本月');
   const [history, setHistory] = useState<DailyUsage[]>();
@@ -86,7 +87,7 @@ export function ApiUsagePanel({ busy }: { busy: boolean }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   panel: { marginTop: 12, paddingHorizontal: 14, backgroundColor: colors.surface, borderRadius: 14, borderWidth: 1, borderColor: colors.border },
   header: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10 },
   title: { flex: 1, fontFamily: fonts.semibold, fontSize: 15, color: colors.text },
@@ -99,4 +100,4 @@ const styles = StyleSheet.create({
   detail: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, lineHeight: 19 },
   model: { paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, gap: 4 },
   modelSummary: { flex: 1, gap: 4 },
-});
+}));

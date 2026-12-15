@@ -1,5 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
 import { quotedTurn } from './chat-turns';
+import { imageFields, MAX_IMAGES, messageImages, modelText } from './attachments';
 import { forbidsSearch } from './search-intent';
 import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings } from '../types';
 
@@ -10,7 +11,6 @@ export const USER_CORRECTION_GUIDANCE = '沿用当前问题指向的对话原文
 const MAX_RECENT_TURNS = 12;
 const MAX_RETRIEVED_TURNS = 2;
 const MAX_MEMORY_SOURCES = 8;
-const MAX_IMAGES = 2;
 const FOLLOW_UP = /^(?:那(?:么|[，,\s]|(?=还|再|什么|这个|该|怎么))|所以[，,\s]|这个|那个|这些|那些|那几个|它|上面|刚才|前面|之前|上一条|继续)|(?:刚才|前面|之前)(?:说的|提到的)|^(?:呢|怎么样|是真的吗|是什么|怎么做|什么时候(?:生效)?)[？?。！!\s]*$|\b(?:what about (?:it|that|this)|(?:does|will|can) (?:it|that|this) still|the previous (?:version|one|example))\b/iu;
 const CORRECTION = /更正|纠正|改成|改用|应为|应该是|(?:是|用).{1,35}[，,\s]*不是|不是.{1,35}(?:而是|是)|\b(?:correction|actually|I meant|instead of)\b/iu;
 const FOLLOW_UP_FILLERS = /^那么?|这个|那个|这些|那些|刚才|之前|上面|前面|继续|请问|帮我|查询|查一下|用法|还能|可以|能否|能用|用吗|怎么|如何|有没有|什么时候|什么|是否|生效|写法|情况|\b(?:what|how|when|about|still|does|can|the|this|that|it|previous)\b/giu;
@@ -18,11 +18,11 @@ const TOPIC_FILLERS = new Set(['的', '了', '和', '是', '吗', '用', '版', 
 const NAME_BOUNDARIES = /\b(?:a|an|and|or|for|to|in|on|of|is|are|do|you|i|one|please|which|why|where|will|would|could|actually|correction|use|using|used|instead|meant|version|v\d+(?:\.\d+)*|api|apis|setup|configure|configuration|config|example|examples|works?|docs|guide|patch|support|latest)\b/giu;
 
 function messageCost(message: ChatMessage, contentTokens: number): number {
-  return 4 + contentTokens + (message.image ? IMAGE_TOKEN_ESTIMATE : 0);
+  return 4 + contentTokens + messageImages(message).length * IMAGE_TOKEN_ESTIMATE;
 }
 
 export function estimateMessageTokens(message: ChatMessage): number {
-  return messageCost(message, countTokens(message.content));
+  return messageCost(message, countTokens(modelText(message)));
 }
 
 export function searchTerms(value: string): string[] {
@@ -113,7 +113,7 @@ export function referencedTurns(history: ChatMessage[], question: string): ChatM
     turn, terms: topicTerms(turn[0].content), names: topicNames(turn[0].content), bareCorrection: Boolean(bareVersionCorrection(turn[0].content)),
     correction: CORRECTION.test(turn[0].content),
   }));
-  const candidates = previous.filter(({ turn, terms, bareCorrection }) => !bareCorrection && (terms.size || turn[0].image));
+  const candidates = previous.filter(({ turn, terms, bareCorrection }) => !bareCorrection && (terms.size || turn[0].image || turn[0].file));
   const match = (terms: Set<string>, target: string[]) => {
     const shared = target.filter((term) => terms.has(term));
     if (shared.length >= 2 || shared.some((term) => /^[a-z][a-z0-9]{2,}$/u.test(term))) return shared.length;
@@ -340,15 +340,18 @@ function imageNumber(text: string): number {
 function referencedImages(history: ChatMessage[], current: ChatMessage | undefined, quoted: ChatMessage[]) {
   const question = current?.content.normalize('NFKC') ?? '';
   const comparison = IMAGE_COMPARISON.test(question);
-  const required = new Set<ChatMessage>();
-  const quotedImage = quoted.find((item) => item.image);
-  if (!comparison && !IMAGE_WORD.test(question) && !current?.image && !quotedImage) return { images: [], required };
-  const images = history.filter(({ image }) => image);
-  const allImages = current?.image ? [...images, current] : images;
+  const entries = (message: ChatMessage) => messageImages(message).map((_, index) => ({ message, index }));
+  const images = history.flatMap(entries);
+  const attached = current ? entries(current) : [];
+  const allImages = [...images, ...attached];
+  const required = new Set<typeof allImages[number]>();
+  const quotedImages = images.filter(({ message }) => quoted.includes(message));
+  const attachedNumbering = attached.length === MAX_IMAGES && !/会话|历史|此前|之前|最早/u.test(question);
+  if (!comparison && !IMAGE_WORD.test(question) && !attached.length && !quotedImages.length) return { images: allImages, required };
   if (!allImages.length) return { images: allImages, required };
   const missing = '找不到提问中引用的图片。请确认图片在此对话中，或重新添加后发送。';
 
-  function addLast(items: ChatMessage[], count: number) {
+  function addLast(items: typeof allImages, count: number) {
     if (count > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
     if (count < 1 || items.length < count) throw new Error(missing);
     for (const item of items.slice(-count)) required.add(item);
@@ -358,17 +361,18 @@ function referencedImages(history: ChatMessage[], current: ChatMessage | undefin
     .filter((clause) => !/^\s*(?:不要|别|不用|无需|排除|不看|不比较|不对比|\b(?:exclude|ignore)\b)/iu.test(clause));
   const shorthandPair = comparison && clauses.some((clause) => IMAGE_PAIR_SHORTHAND.test(clause));
   const currentReference = shorthandPair || clauses.some((clause) => CURRENT_IMAGE.test(clause) || /(?:和|与|跟)这张[?？！!]*$/u.test(clause));
-  const focus = current?.image ? current : quotedImage ?? images.at(-1);
+  const focus = attached.at(-1) ?? quotedImages.at(-1) ?? images.at(-1);
   const priorImages = currentReference && focus ? images.filter((item) => item !== focus) : images;
   if (currentReference && focus) required.add(focus);
-  if (quotedImage) required.add(quotedImage);
   if (shorthandPair) addLast(priorImages, 1);
   let totalCount = 0;
   let additionalCount = 0;
   for (const clause of clauses) {
     const references = [...clause.matchAll(IMAGE_REFERENCE)];
+    const quotedNumbering = quotedImages.length > 0 && /引用(?:的|消息|问题|内容)|原消息|原问题|所引|引文/u.test(clause);
+    const numbering = quotedNumbering ? quotedImages : attachedNumbering ? attached : allImages;
     // A noun after one of the references can qualify the entire list, e.g. 第一张和第三张显卡.
-    const allowShorthand = (comparison || Boolean(current?.image) || references.some(({ groups }) => groups?.noun)) &&
+    const allowShorthand = (comparison || Boolean(current?.image) || quotedNumbering || references.some(({ groups }) => groups?.noun)) &&
       references.every((match) => match.groups?.noun || IMAGE_REFERENCE_TAIL.test(clause.slice(match.index + match[0].length)));
     for (const { groups, index } of references) {
       if (!groups || (!groups.noun && !allowShorthand)) continue;
@@ -376,7 +380,7 @@ function referencedImages(history: ChatMessage[], current: ChatMessage | undefin
       if (count < 1) throw new Error(missing);
       const joinedToImages = groups.noun && comparison && required.size > 0 && /(?:和|与|跟|及|加上)\s*$/u.test(clause.slice(0, index));
       if (groups.ordinal) {
-        const item = allImages[count - 1];
+        const item = numbering[count - 1];
         if (!item) throw new Error(missing);
         required.add(item);
       } else if (groups.relative) {
@@ -391,12 +395,16 @@ function referencedImages(history: ChatMessage[], current: ChatMessage | undefin
     if (comparison && ALL_IMAGES.test(clause)) totalCount = Math.max(totalCount, allImages.length);
     if (comparison && ENGLISH_IMAGE_PAIR.test(clause)) totalCount = Math.max(totalCount, 2);
   }
+  // An explicit selection can narrow a quoted pair to one photograph.
+  if (!quotedImages.some((item) => required.has(item))) {
+    for (const image of quotedImages) required.add(image);
+  }
   if (totalCount > MAX_IMAGES || required.size + additionalCount > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
   const remainingCount = Math.max(totalCount - required.size, additionalCount);
   if (remainingCount > 0) addLast(allImages.filter((message) => !required.has(message)), remainingCount);
-  if (required.size && current?.image) required.add(current);
+  if (required.size || attached.length > 1) for (const image of attached) required.add(image);
   if (required.size > MAX_IMAGES) throw new Error(TOO_MANY_IMAGES);
-  return { images: allImages, required };
+  return { images: allImages, required, localNumbering: attachedNumbering };
 }
 
 export type PreparedContext = { messages: ChatMessage[]; systemContext: string; summary: ContextSummary; minimumInputTokens: number };
@@ -412,7 +420,7 @@ export function prepareContext(
   additionalInput = '',
 ): PreparedContext {
   // Budget trimming and memory selection revisit the same text many times.
-  // Cache text alone so adding or removing an image always changes the cost.
+  // Reuse text counts across messages and cache total costs by immutable message object.
   const tokenCounts = new Map<string, number>();
   function textTokens(text: string): number {
     const cached = tokenCounts.get(text);
@@ -422,8 +430,16 @@ export function prepareContext(
     return count;
   }
 
+  const messageCosts = new Map<ChatMessage, number>();
+  function estimate(message: ChatMessage) {
+    const cached = messageCosts.get(message);
+    if (cached !== undefined) return cached;
+    const cost = messageCost(message, textTokens(modelText(message)));
+    messageCosts.set(message, cost);
+    return cost;
+  }
   function estimateAll(messages: ChatMessage[], memoryText: string): number {
-    return 12 + textTokens(memoryText) + messages.reduce((total, message) => total + messageCost(message, textTokens(message.content)), 0);
+    return 12 + textTokens(memoryText) + messages.reduce((total, message) => total + estimate(message), 0);
   }
 
   const budget = usableInputBudget(settings.inputBudgetTokens);
@@ -439,13 +455,16 @@ export function prepareContext(
   const recent = older.slice(Math.max(0, recentStart));
   const archived = older.slice(0, Math.max(0, recentStart));
   const query = current?.content ?? '';
-  const { images, required: requiredImages } = referencedImages(older, current, quoted);
+  const { images, required: requiredImages, localNumbering } = referencedImages(older, current, quoted);
+  const requiredImageMessages = new Set([...requiredImages].map(({ message }) => message));
   const requiredImageTurns = requiredImages.size ? turns(older).filter((turn) =>
-    turn.some((message) => requiredImages.has(message) && message.id !== current?.replyToId)) : [];
+    turn.some((message) => requiredImageMessages.has(message) && message.id !== current?.replyToId)) : [];
   const requiredTurnIds = new Set(requiredImageTurns.flat().map(({ id }) => id));
   for (const item of quoted) requiredTurnIds.add(item.id);
   const imageOrdinals = images.flatMap((message, index) => requiredImages.has(message) ? [index + 1] : []);
-  const imageContext = imageOrdinals.length
+  const imageContext = localNumbering
+    ? '本条消息的两张附图按添加顺序编号为第 1 张、第 2 张。'
+    : imageOrdinals.length
     ? `会话图片从最早到最新编号。本次附图按消息顺序对应会话中的第 ${imageOrdinals.join('、')} 张。`
     : '';
   const requiredContext = [imageContext, quoted.length
@@ -461,19 +480,26 @@ export function prepareContext(
   const exactTurnId = exactTurn?.[0].id;
   const recentWithRetrieved = older.filter(({ id }) =>
     retrievedIds.has(id) || recentIds.has(id) || protectedIds.has(id) || requiredTurnIds.has(id));
-  const imageCount = (messages: ChatMessage[]) => messages.filter((message) => message.image).length;
+  const imageCount = (messages: ChatMessage[]) => messages.reduce((count, item) => count + messageImages(item).length, 0);
+  const eligibleImages = images.filter(({ message }) => recentWithRetrieved.includes(message)).reverse();
+  const priorityImages = [
+    ...eligibleImages.filter(({ message }) => protectedIds.has(message.id)),
+    ...eligibleImages.filter(({ message }) => !protectedIds.has(message.id)),
+  ];
   const trimImages = (messages: ChatMessage[], maxImages: number) => {
-    const withImages = messages.filter(({ image }) => image).reverse();
-    const retained = requiredImages.size ? new Set([...requiredImages].map(({ id }) => id)) : new Set([
-      ...withImages.filter(({ id }) => protectedIds.has(id)),
-      ...withImages.filter(({ id }) => !protectedIds.has(id)),
-    ].slice(0, maxImages).map(({ id }) => id));
+    if (!eligibleImages.length) return messages;
+    const retained = requiredImages.size ? [...requiredImages] :
+      priorityImages.filter(({ message }) => messages.includes(message)).slice(0, maxImages);
     return messages.map((message) => {
-      if (!message.image || retained.has(message.id)) return message;
-      return { ...message, image: undefined, content: `${message.content}\n${IMAGE_TEXT}`.trim() };
+      if (!message.image) return message;
+      const original = messageImages(message);
+      const kept = original.filter((_, index) => retained.some((item) => item.message === message && item.index === index));
+      if (kept.length === original.length) return message;
+      const note = kept.length ? `（本条消息仅附原来的第 ${original.indexOf(kept[0]) + 1} 张图。）` : IMAGE_TEXT;
+      return { ...message, ...imageFields(kept), content: `${message.content}\n${note}`.trim() };
     });
   };
-  const historyImageLimit = current?.image ? MAX_IMAGES - 1 : MAX_IMAGES;
+  const historyImageLimit = MAX_IMAGES - (current ? messageImages(current).length : 0);
   let retainedHistory = recentWithRetrieved;
   let selected = trimImages(retainedHistory, historyImageLimit);
   let memoryText = '';
@@ -481,7 +507,7 @@ export function prepareContext(
   const systemContext = () => [memoryText, requiredContext].filter(Boolean).join('\n\n');
   const cost = () => estimateAll(all(), systemContext()) + additionalTokens;
 
-  const currentTokens = current ? messageCost(current, textTokens(current.content)) : 0;
+  const currentTokens = current ? estimate(current) : 0;
   if (currentTokens + 12 > budget) {
     throw new Error(`当前消息约需 ${currentTokens} token，超过此模型的输入预算 ${budget}。请缩短消息或调高预算。`);
   }
@@ -576,7 +602,7 @@ export function prepareContext(
 
   const outgoing = all();
   const sentIds = new Set(outgoing.map((message) => message.id));
-  const outgoingImageIds = new Set(outgoing.filter((message) => message.image).map((message) => message.id));
+  const sentImages = imageCount(outgoing);
   return {
     messages: outgoing,
     systemContext: systemContext(),
@@ -584,8 +610,8 @@ export function prepareContext(
     summary: {
       sentMessages: outgoing.length,
       omittedMessages: source.length - sentIds.size,
-      sentImages: imageCount(outgoing),
-      omittedImages: source.filter((message) => message.image && !outgoingImageIds.has(message.id)).length,
+      sentImages,
+      omittedImages: imageCount(source) - sentImages,
       estimatedTokens: cost(),
       memoryFacts,
       retrievedMessages: ranked.filter((message) => sentIds.has(message.id)).length,

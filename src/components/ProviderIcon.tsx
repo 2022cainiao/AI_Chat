@@ -1,6 +1,8 @@
 import { SvgCss } from 'react-native-svg/css';
 import { View } from 'react-native';
+import { useContext } from 'react';
 
+import { ThemeContext } from '../theme';
 import type { ProviderId } from '../types';
 
 // Original provider artwork. Source URLs and ownership are recorded in README.md.
@@ -10,10 +12,12 @@ const logos: Record<ProviderId, string> = {
 };
 
 export function ProviderIcon({ provider, size = 24 }: { provider: ProviderId; size?: number }) {
+  const dark = useContext(ThemeContext) === 'dark';
   // OpenAI's official SVG includes a larger clear-space margin around its artwork.
   const artworkSize = provider === 'openai' ? size * 1.6 : size;
   return (
-    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
+    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center',
+      backgroundColor: dark ? '#FFFFFF' : undefined, borderRadius: size / 3 }}>
       <SvgCss xml={logos[provider]} width={artworkSize} height={artworkSize} />
     </View>
   );

@@ -6,17 +6,30 @@ import { Platform } from 'react-native';
 import { createId } from '../types';
 import type { ImageAttachment } from '../types';
 
-export async function pickImage(): Promise<ImageAttachment | null> {
+export async function pickImages(limit: number): Promise<ImageAttachment[]> {
+  if (limit < 1) throw new Error('图片已满，请先移除一张。');
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'],
-    allowsMultipleSelection: false,
+    allowsMultipleSelection: limit > 1,
+    orderedSelection: limit > 1,
+    selectionLimit: limit,
     quality: 1,
   });
   if (result.canceled) {
-    return null;
+    return [];
   }
+  if (result.assets.length > limit) throw new Error(`本次还可添加 ${limit} 张图片，请重新选择。`);
+  const saved: ImageAttachment[] = [];
+  try {
+    for (const asset of result.assets) saved.push(await saveSelectedImage(asset));
+    return saved;
+  } catch (error) {
+    await Promise.allSettled(saved.map(removeImage));
+    throw error;
+  }
+}
 
-  const asset = result.assets[0];
+async function saveSelectedImage(asset: ImagePicker.ImagePickerAsset): Promise<ImageAttachment> {
   const actions: ImageManipulator.Action[] = [];
   if (Math.max(asset.width, asset.height) > 1600) {
     actions.push({
@@ -58,6 +71,11 @@ export async function imageToDataUrl(image: ImageAttachment): Promise<string> {
     encoding: FileSystem.EncodingType.Base64,
   });
   return `data:${image.mimeType};base64,${encoded}`;
+}
+
+export function isDraftImage(image: ImageAttachment) {
+  return Boolean(FileSystem.documentDirectory && /^[a-z0-9]+-[a-z0-9]+$/i.test(image.id) &&
+    image.uri === `${FileSystem.documentDirectory}attachments/${image.id}.jpg`);
 }
 
 export async function removeImage(image: ImageAttachment): Promise<void> {
