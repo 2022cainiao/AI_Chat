@@ -14,7 +14,7 @@ import { PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
 import type { ChatMessage, Conversation, ProviderId, ProviderSettings, ReplyRetryMode, SearchOverride, SearchPreference, SearchSource, WebSearchChannel } from '../types';
 import type { Reask } from '../lib/chat-turns';
 import type { SearchOption } from '../lib/chat-route';
-import { ReaskSheet, SearchPicker } from './ChatActions';
+import { ReaskSheet, SearchPicker, VerifySheet } from './ChatActions';
 import { mergeChatDraft } from '../lib/chat-drafts';
 import type { ChatDraft } from '../lib/chat-drafts';
 import { ProviderIcon } from './ProviderIcon';
@@ -50,6 +50,7 @@ type Props = {
   initialQuestionId?: string;
   onVersion: (id: string, questionId: string) => void;
   onReask: (options: Reask) => Promise<void>;
+  onVerify: (replyId: string, focus: string, source: SearchSource) => boolean;
   reopenChat: number;
   busy: boolean;
   retainedReplyId?: string;
@@ -145,7 +146,8 @@ function webSearchLabel(message: ChatMessage): string {
     case 'searched': {
       const { channel, pageRead } = message.webSearch;
       const label = channel ? `已联网搜索 · ${WEB_SEARCH_CHANNEL_NAMES[channel]}` : '已联网搜索';
-      if (message.webSearch?.coverage === 'partial') return `${label} · 清单未核全`;
+      if (!message.webSearch.citations?.length) return `${label} · 未返回网页来源`;
+      if (message.webSearch?.coverage === 'partial') return `${label} · ${channel === 'exa' ? '仍有待核实项' : '清单未核全'}`;
       if (pageRead === 'fresh') return `${label} · 已读取原页`;
       if (pageRead === 'limited') return `${label} · 原页资料有限`;
       if (pageRead === 'unavailable') return `${label} · 本次仅采用搜索摘录`;
@@ -235,6 +237,7 @@ export function ChatScreen(props: Props) {
   const [modePickerOpen, setModePickerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [action, setAction] = useState<{ question: ChatMessage; editing: boolean }>();
+  const [verifyReply, setVerifyReply] = useState<ChatMessage>();
   const [actionError, setActionError] = useState('');
   const [showLatest, setShowLatest] = useState(false);
   const mounted = useRef(true);
@@ -244,6 +247,11 @@ export function ChatScreen(props: Props) {
     ? draft.search?.override : undefined;
   const selectedMode = mode === undefined ? undefined : QUESTION_MODES[mode];
   const source = temporary?.source ?? props.searchSource;
+  const searchChoices: SearchOption[] = [
+    { source: 'current', label: '当前聊天模型', available: Boolean(getWebSearchEndpoint(settings)) },
+    { source: 'exa', label: 'Exa', available: Boolean(exa) },
+    ...props.delegates,
+  ];
   const usingExa = source === 'exa';
   const searchProvider = typeof source === 'object' ? source.provider : props.provider;
   const nativeSearchAvailable = source === 'current' && Boolean(getWebSearchEndpoint(settings));
@@ -516,6 +524,7 @@ export function ChatScreen(props: Props) {
                       {item.researchMs !== undefined ? `检索 ${duration(item.researchMs)} · ` : ''}总计 {duration(item.elapsedMs)}
                     </Text> : null}
                   {reference ? <QuotePreview message={reference} /> : null}
+                  {item.verification ? <Text style={styles.retryText}>继续核查</Text> : null}
                   {item.questionMode ? <Text style={styles.messageModel}>{QUESTION_MODES[item.questionMode].label}</Text> : null}
                   {props.exaProgress?.replyId === item.id ? <ExaSearchActivity progress={props.exaProgress} /> : null}
                   {item.webSearch && !(item.webSearch.status === 'pending' && (item.content ||
@@ -571,6 +580,15 @@ export function ChatScreen(props: Props) {
                           <Text style={styles.retryText}>{item.role === 'user' ? '编辑' : '重新回答'}</Text>
                         </Pressable>
                       ) : null}
+                      {canReask && item.role === 'assistant' && item.status === 'complete' && item.content.trim() ? (
+                        <Pressable accessibilityRole="button" accessibilityLabel="继续核查这条回答" style={styles.copyReply} onPress={() => {
+                          Keyboard.dismiss();
+                          setVerifyReply(item);
+                        }}>
+                          <Ionicons name="search-outline" size={16} color={colors.primary} />
+                          <Text style={styles.retryText}>核查</Text>
+                        </Pressable>
+                      ) : null}
                       {versions && conversation && !busy && !picking ? (
                         <Versions ids={versions} activeId={conversation.id} onVersion={(id) => props.onVersion(id, question.id)} />
                       ) : null}
@@ -583,9 +601,9 @@ export function ChatScreen(props: Props) {
                           <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>用已有资料重试</Text>
                         </Pressable>
                       ) : null}
-                      <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
+                      {!question?.verification ? <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry()}>
                         <Ionicons name="refresh" size={15} color={colors.primary} /><Text style={styles.retryText}>{item.webSearch ? '普通重试' : '重试'}</Text>
-                      </Pressable>
+                      </Pressable> : null}
                       {item.webSearch && props.retryChannel ? (
                         <Pressable accessibilityRole="button" style={styles.retry} onPress={() => retry('search')}>
                           <Ionicons name="globe-outline" size={15} color={colors.primary} /><Text style={styles.retryText}>{props.canReuseSearchEvidence ? '重新搜索' : '联网重试'} · {WEB_SEARCH_CHANNEL_NAMES[props.retryChannel]}</Text>
@@ -680,13 +698,20 @@ export function ChatScreen(props: Props) {
         </View>
       </KeyboardAvoidingView>
 
+      {verifyReply ? (
+        <VerifySheet reply={verifyReply} saved={props.searchSource} choices={searchChoices}
+          onVerify={(id, focus, selected) => {
+            const sent = props.onVerify(id, focus, selected);
+            if (sent) jumpToLatest(false);
+            return sent;
+          }}
+          onClose={() => setVerifyReply(undefined)}
+          onSettings={() => { setVerifyReply(undefined); props.onSettings(); }}
+        />
+      ) : null}
       {searchOpen ? (
         <SearchPicker selected={temporary} defaults={{ preference: defaultPreference, source: props.searchSource }}
-          choices={[
-            { source: 'current', label: '当前聊天模型', available: Boolean(getWebSearchEndpoint(settings)) },
-            { source: 'exa', label: 'Exa', available: Boolean(exa) },
-            ...props.delegates,
-          ]}
+          choices={searchChoices}
           onApply={(override) => {
             updateDraft({ search: override ? { override, owner: { provider: props.provider, keyId: props.keyId, model } } : undefined });
             setSearchOpen(false);

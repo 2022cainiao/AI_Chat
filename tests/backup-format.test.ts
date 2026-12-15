@@ -39,13 +39,16 @@ test('preserves quoted messages and measured reply durations across backup and r
   const conversation = sampleConversation();
   conversation.messages.push(
     { id: 'answer', role: 'assistant', content: '说明', status: 'complete', elapsedMs: 1200, researchMs: 400 },
-    { id: 'question', role: 'user', content: '为什么', status: 'complete', replyToId: 'answer' },
+    { id: 'question', role: 'user', content: '为什么', status: 'complete', replyToId: 'answer', verification: true },
   );
   const backup = await readArchive(await exportArchive([conversation]));
   const { messages } = await backup.conversations[0].read();
   assert.equal(messages[2].replyToId, 'answer');
+  assert.equal(messages[2].verification, true);
   assert.equal(messages[1].elapsedMs, 1200);
   assert.equal(messages[1].researchMs, 400);
+  conversation.messages[2].replyToId = 'message-1';
+  await assert.rejects(exportArchive([conversation]), /无效消息/);
   conversation.messages[2].replyToId = 'missing';
   await assert.rejects(exportArchive([conversation]), /无效消息/);
 });

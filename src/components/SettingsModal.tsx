@@ -10,12 +10,13 @@ import type { ModelInfo } from '../lib/openai-protocol';
 import { EXA_MONTHLY_LIMIT } from '../lib/exa-usage';
 import { MAX_EXA_SEARCHES } from '../lib/exa-research';
 import { colors, fonts } from '../theme';
-import { PROVIDERS, PROVIDER_NAMES, sameSearchSource } from '../lib/providers';
+import { PROVIDERS, PROVIDER_NAMES, replacementConfig, sameSearchSource } from '../lib/providers';
 import type { ProviderConfig, ProviderConfigView, SearchConfigChange } from '../lib/providers';
 import { getRelayResponsesUrl } from '../lib/web-search';
 import { delegateOptions } from '../lib/chat-route';
 import type { ProviderId, SearchSource } from '../types';
 import { AppUpdateSettings } from './AppUpdateSettings';
+import { ApiUsagePanel } from './ApiUsagePanel';
 import { ProviderIcon } from './ProviderIcon';
 
 type Props = {
@@ -45,6 +46,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const draft = drafts[selectedProvider];
   const relayResponsesUrl = selectedProvider === 'openai' ? getRelayResponsesUrl(draft.baseUrl) : undefined;
   const [replacement, setReplacement] = useState('');
+  const [newKey, setNewKey] = useState({ baseUrl: '', model: '' });
   const [editingKey, setEditingKey] = useState<KeyEdit | null>(null);
   const [keyLabel, setKeyLabel] = useState('');
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
@@ -83,8 +85,8 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
   const exaReplacement = exaDraft?.replacement ?? '';
   const canSave = !pending && !confirmingDelete && !editingKey;
   const keyConfig = editingKey?.action === 'replace'
-    ? { ...draft, baseUrl: editingKey.entry.baseUrl, relayWebSearch: editingKey.entry.relayWebSearch }
-    : editingKey?.action === 'add' ? { ...draft, relayWebSearch: false } : draft;
+    ? replacementConfig(draft, editingKey.entry)
+    : editingKey?.action === 'add' ? { ...draft, ...newKey, relayWebSearch: false } : draft;
   const filteredModels = modelIds.filter((id) => id.toLowerCase().includes(search.trim().toLowerCase()));
 
   function cancelRequest() {
@@ -194,6 +196,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
 
   function editKey(edit: KeyEdit | null) {
     updateReplacement('');
+    if (edit?.action === 'add') setNewKey({ model: draft.model, baseUrl: draft.baseUrl });
     setEditingKey(edit);
     setKeyLabel(edit && edit.action !== 'add' ? edit.entry.label : '');
     setConfirmingDelete(null);
@@ -223,7 +226,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
     const missing = !(renaming ? keyLabel : replacement).trim();
     return (
       <View style={styles.keyEntry}>
-        <Text style={styles.hint}>{adding ? '添加 Key 绑定上方的 API 地址。' : renaming ? '为这条 Key 设置别名。' : `更换 ${edit.entry.label} · ${edit.entry.baseUrl}`}</Text>
+        <Text style={styles.hint}>{adding ? '新 Key 使用当前填写的 API 地址和默认模型。' : renaming ? '为这条 Key 设置别名。' : `更换 ${edit.entry.label} · ${edit.entry.baseUrl} · ${keyConfig.model || '待配置模型'}`}</Text>
         <TextInput style={styles.input} value={keyLabel} onChangeText={setKeyLabel} maxLength={32}
           placeholder="Key 别名，例如官方或备用" placeholderTextColor={colors.muted} accessibilityLabel="Key 别名" editable={!pending} />
         {!renaming ? (
@@ -240,7 +243,16 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             disabled={pending || missing} onPress={() => void changeKey(
               renaming
                 ? () => onRenameKey(selectedProvider, edit.entry.id, keyLabel)
-                : () => onStoreKey(keyConfig, keyLabel, replacement, adding ? undefined : edit.entry.id),
+                : async () => {
+                  await onStoreKey(keyConfig, keyLabel, replacement, adding ? undefined : edit.entry.id);
+                  if (adding) {
+                    const saved = activeKey ?? keyConfig;
+                    setDrafts((current) => ({ ...current, [selectedProvider]: {
+                      ...current[selectedProvider], baseUrl: saved.baseUrl, relayWebSearch: saved.relayWebSearch,
+                      model: saved.model?.trim() ?? draft.model,
+                    } }));
+                  }
+                },
               renaming ? 'Key 别名已保存。' : 'API Key 已保存。',
             )}>
             <Text style={styles.secondaryText}>{task === 'key' ? '正在保存…' : renaming ? '保存别名' : '保存 Key'}</Text>
@@ -413,6 +425,7 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             </View>
 
             {visible ? <AppUpdateSettings /> : null}
+            {visible ? <ApiUsagePanel busy={pending} /> : null}
 
             <View style={styles.providers}>
               {PROVIDERS.map((provider) => (
@@ -434,18 +447,20 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             <Text style={styles.label}>API 地址 / Base URL</Text>
             <TextInput
               selectionColor={colors.primary}
-              style={styles.input} value={draft.baseUrl} onChangeText={(value) => update('baseUrl', value)}
+              style={styles.input} value={keyConfig.baseUrl}
+              onChangeText={(value) => editingKey?.action === 'add'
+                ? setNewKey((current) => ({ ...current, baseUrl: value })) : update('baseUrl', value)}
               placeholder="https://api.openai.com/v1" placeholderTextColor={colors.muted}
-              autoCapitalize="none" autoCorrect={false} keyboardType="url" editable={!pending}
+              autoCapitalize="none" autoCorrect={false} keyboardType="url" editable={!pending && editingKey?.action !== 'replace'}
               accessibilityLabel="API 地址"
             />
             <Text style={styles.hint}>通常以 /v1 结尾，也支持服务商提供的完整 /chat/completions 地址。</Text>
-            {draft.baseUrl.trim().toLowerCase().startsWith('http://') ? (
+            {keyConfig.baseUrl.trim().toLowerCase().startsWith('http://') ? (
               <Text accessibilityRole="alert" style={styles.warning}>HTTP 不加密传输。API Key 和聊天内容可能被同一网络中的其他人读取，请优先使用 HTTPS。</Text>
             ) : null}
 
             <Text style={styles.label}>API Key</Text>
-            <Text style={styles.hint}>每条 Key 有独立的 API 地址和联网设置。点选下面的 Key 可设为供应商默认项并管理其配置。</Text>
+            <Text style={styles.hint}>每条 Key 单独保存地址、默认模型和联网设置。点选 Key 可设为默认项并管理其配置。</Text>
             {credentials.keys.map((entry) => {
               const active = credentials.activeId === entry.id;
               const deleting = confirmingDelete === entry.id;
@@ -463,12 +478,14 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
                         setSearch('');
                         setDrafts((current) => ({ ...current, [selectedProvider]: {
                           ...current[selectedProvider], baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch,
+                          model: entry.model ?? providers.profiles[selectedProvider].model,
                         } }));
                       }, '已设为默认 Key。');
                     }}>
                     <Ionicons name={active ? 'radio-button-on' : 'radio-button-off'} size={18} color={colors.primary} />
                     <View style={styles.keyDetails}>
                       <Text style={styles.providerName}>{entry.label}</Text>
+                      {entry.model ? <Text style={styles.providerStatus}>{entry.model}</Text> : null}
                       <Text style={styles.providerStatus}>{entry.baseUrl}</Text>
                     </View>
                     <Text style={styles.providerStatus}>{active ? '默认' : '••••••••'}</Text>
@@ -512,12 +529,16 @@ export function SettingsModal({ visible, providers, conversationProvider, busy, 
             ) : null}
             {keyFeedback && (!editingKey || editingKey.action === 'add') ? <Text accessibilityLiveRegion="polite" accessibilityRole="alert" style={styles.hint}>{keyFeedback}</Text> : null}
 
-            <Text style={styles.label}>服务商默认模型</Text>
+            <Text style={styles.label}>{editingKey?.action === 'add' ? '新 Key 的默认模型'
+              : editingKey?.action === 'replace' ? `${editingKey.entry.label} 的默认模型`
+                : activeKey ? `${activeKey.label} 的默认模型` : '默认模型'}</Text>
             <TextInput
               selectionColor={colors.primary}
-              style={styles.input} value={draft.model} onChangeText={(value) => update('model', value)}
+              style={styles.input} value={keyConfig.model}
+              onChangeText={(value) => editingKey?.action === 'add'
+                ? setNewKey((current) => ({ ...current, model: value })) : update('model', value)}
               placeholder="从列表选择，或手动填写模型 ID" placeholderTextColor={colors.muted}
-              autoCapitalize="none" autoCorrect={false} editable={!pending} accessibilityLabel="模型 ID"
+              autoCapitalize="none" autoCorrect={false} editable={!pending && editingKey?.action !== 'replace'} accessibilityLabel="模型 ID"
             />
             <View style={styles.modelActions}>
               <Pressable

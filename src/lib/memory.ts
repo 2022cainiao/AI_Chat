@@ -67,6 +67,7 @@ export async function refreshConversationMemory(
   messages: ChatMessage[],
   previous: ConversationMemory | undefined,
   signal: AbortSignal,
+  onUsage?: (usage: unknown) => void,
 ): Promise<ConversationMemory | undefined> {
   if (!settings.autoMemory) return previous;
   signal.throwIfAborted();
@@ -120,6 +121,8 @@ export async function refreshConversationMemory(
   signal.addEventListener('abort', forwardAbort);
   if (signal.aborted) controller.abort();
   const timeout = setTimeout(() => controller.abort(), 30_000);
+  let receivedResponse = false;
+  let usage: unknown;
   try {
     const response = await fetch(buildChatCompletionsUrl(settings.baseUrl), {
       method: 'POST',
@@ -138,7 +141,9 @@ export async function refreshConversationMemory(
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`记忆更新失败（HTTP ${response.status}）`);
-    const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+    receivedResponse = true;
+    const payload = await response.json() as { usage?: unknown; choices?: Array<{ message?: { content?: string } }> };
+    usage = payload.usage;
     controller.signal.throwIfAborted();
     const content = payload.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('记忆更新没有返回内容');
@@ -158,5 +163,6 @@ export async function refreshConversationMemory(
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', forwardAbort);
+    if (receivedResponse) onUsage?.(usage);
   }
 }

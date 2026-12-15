@@ -46,7 +46,7 @@ export type SearchConfigChange = {
   source: SearchSource;
   exa?: { monthlyLimit: number; replacement: string; removeKey: boolean };
 };
-type ProviderKeyView = Pick<ProviderKey, 'id' | 'label' | 'baseUrl' | 'relayWebSearch' | 'searchSource'>;
+type ProviderKeyView = Pick<ProviderKey, 'id' | 'label' | 'baseUrl' | 'relayWebSearch' | 'searchSource' | 'model' | 'favorites'>;
 export type ProviderConfigView = {
   activeProvider: ProviderId;
   profiles: Record<ProviderId, ProviderConfig>;
@@ -64,7 +64,8 @@ export function getProviderConfigView(state: ProviderState): ProviderConfigView 
     hasKey: { openai: Boolean(openaiKey), deepseek: Boolean(deepseekKey) },
     credentials: Object.fromEntries(PROVIDERS.map((provider) => {
       const { keys, activeId } = state.credentials[provider];
-      return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch, searchSource }) => ({ id, label, baseUrl, relayWebSearch, searchSource })) }];
+      return [provider, { activeId, keys: keys.map(({ id, label, baseUrl, relayWebSearch, searchSource, model, favorites }) =>
+        ({ id, label, baseUrl, relayWebSearch, searchSource, model, favorites })) }];
     })) as ProviderConfigView['credentials'],
     exa: {
       openai: exaConfig(providerExaSettings(state, 'openai')),
@@ -80,6 +81,17 @@ export function providerExaSettings(state: ProviderState, provider: ProviderId):
 export function resolveProviderKey(state: ProviderState, provider: ProviderId, keyId?: string): ProviderKey | undefined {
   const { keys, activeId } = state.credentials[provider];
   return keys.find(({ id }) => id === (keyId ?? activeId));
+}
+
+export function sameRequestKey(left?: ProviderKey, right?: ProviderKey): boolean {
+  if (!left || !right) return left === right;
+  return left.id === right.id && left.apiKey === right.apiKey && left.baseUrl === right.baseUrl &&
+    left.model === right.model && left.relayWebSearch === right.relayWebSearch && left.exa === right.exa &&
+    left.searchSource === right.searchSource && left.searchPreference === right.searchPreference;
+}
+
+export function replacementConfig(draft: ProviderConfig, entry: ProviderKeyView): ProviderConfig {
+  return { ...draft, baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch, model: entry.model ?? draft.model };
 }
 
 function exaConfig({ apiKey, ...settings }: ExaSettings): ExaConfig {
@@ -105,6 +117,7 @@ export function selectProviderKey(state: ProviderState, provider: ProviderId, id
     credentials: { ...state.credentials, [provider]: { ...credentials, activeId: id } },
     profiles: { ...state.profiles, [provider]: {
       ...profile, apiKey: key?.apiKey ?? '',
+      model: key?.model ?? profile.model,
       baseUrl: key?.baseUrl ?? profile.baseUrl,
       relayWebSearch: key?.relayWebSearch ?? profile.relayWebSearch,
     } },
@@ -116,6 +129,44 @@ export function storedApiKeys(state: ProviderState): string[] {
     ...Object.values(state.credentials).flatMap(({ keys }) => keys.flatMap((key) => [key.apiKey, key.exa.apiKey])),
     ...Object.values(state.exaByProvider).map((exa) => exa.apiKey),
   ];
+}
+
+export function setFavoriteModel(state: ProviderState, selection: ModelSelection, favorite: boolean): ProviderState {
+  const { provider, keyId } = selection;
+  const model = selection.model.trim();
+  const key = keyId && resolveProviderKey(state, provider, keyId);
+  if (!key || !model) throw new Error('请选择已配置的 Key 和模型。');
+  if (favorite && (model.length > 256 || redactSecrets(model, storedApiKeys(state)) !== model)) {
+    throw new Error('请检查模型 ID，避免在收藏中保存密钥。');
+  }
+  const favorites = new Set(key.favorites);
+  if (favorite) favorites.add(model);
+  else favorites.delete(model);
+  const updated = { ...key };
+  if (favorites.size) updated.favorites = [...favorites];
+  else delete updated.favorites;
+  const entries = state.credentials[provider];
+  return { ...state, credentials: { ...state.credentials, [provider]: {
+    ...entries, keys: entries.keys.map((entry) => entry.id === keyId ? updated : entry),
+  } } };
+}
+
+export function modelChoices(providers: ProviderConfigView, active: ModelSelection) {
+  const choices: (ModelSelection & { label: string; favorite: boolean })[] = [];
+  for (const provider of PROVIDERS) {
+    const { keys } = providers.credentials[provider];
+    if (!keys.length) choices.push({ provider, model: '', label: '', favorite: false });
+    for (const key of keys) {
+      const models = new Set(key.favorites);
+      if (active.provider === provider && key.id === active.keyId && active.model) models.add(active.model);
+      const saved = key.model ?? providers.profiles[provider].model;
+      if (saved || !models.size) models.add(saved);
+      for (const model of models) {
+        choices.push({ provider, model, keyId: key.id, label: key.label, favorite: key.favorites?.includes(model) ?? false });
+      }
+    }
+  }
+  return choices.sort((left, right) => Number(right.favorite) - Number(left.favorite));
 }
 
 function validateKeyLabel(value: string, apiKeys: string[]): string {
@@ -158,6 +209,7 @@ export function saveProviderKey(state: ProviderState, config: ProviderConfig, en
   while (keys.some((key) => key.label === `Key ${number}`)) number++;
   const key: ProviderKey = {
     ...existing, id: entry.id, label: label || existing?.label || `Key ${number}`, apiKey, baseUrl,
+    model: existing?.model ?? config.model.trim(),
     relayWebSearch: provider === 'openai' && relayWebSearch,
     exa: existing?.exa ?? (keys.length ? restoreExaSettings() : state.exaByProvider[provider]),
   };
@@ -237,12 +289,16 @@ export function restoreProviderState(value: unknown, legacyPreferences: Partial<
       const keys = Array.isArray(credentials.keys) ? credentials.keys.filter((key) =>
         key && typeof key.id === 'string' && typeof key.label === 'string' &&
         typeof key.apiKey === 'string' && Boolean(key.apiKey) && typeof key.baseUrl === 'string')
-        .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference, searchSource }) => {
+        .map(({ id, label, apiKey, baseUrl, relayWebSearch, exa, searchPreference, searchSource, model, favorites }) => {
           const preference = typeof searchPreference === 'boolean' || searchPreference === 'required' ? searchPreference
             : exa === undefined ? legacyPreferences[provider] : undefined;
           const source = restoreSearchSource(searchSource);
+          const savedFavorites = Array.isArray(favorites) ? [...new Set(favorites.filter((item) =>
+            typeof item === 'string' && item.trim() && item.length <= 256 && redactSecrets(item, [apiKey]) === item))] : [];
           return {
             id, label, apiKey, baseUrl, relayWebSearch: provider === 'openai' && relayWebSearch === true,
+            model: typeof model === 'string' ? model.trim() : state.profiles[provider].model,
+            ...(savedFavorites.length ? { favorites: savedFavorites } : {}),
             exa: restoreExaSettings(exa ?? state.exaByProvider[provider]),
             ...(preference === undefined ? {} : { searchPreference: preference }),
             ...(source === undefined ? {} : { searchSource: source }),
@@ -283,7 +339,7 @@ export function importLegacyProviderKey(state: ProviderState, provider: Provider
   const { apiKey, baseUrl, relayWebSearch } = state.profiles[provider];
   if (typeof apiKey === 'string' && apiKey.trim()) {
     state.credentials[provider] = { activeId: 'legacy', keys: [{
-      id: 'legacy', label: '原有 Key', apiKey, baseUrl, relayWebSearch, exa: state.exaByProvider[provider],
+      id: 'legacy', label: '原有 Key', apiKey, baseUrl, relayWebSearch, model: state.profiles[provider].model, exa: state.exaByProvider[provider],
       ...(searchPreference === undefined ? {} : { searchPreference }),
     }] };
     state.exaByProvider[provider] = restoreExaSettings();

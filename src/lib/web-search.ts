@@ -1,7 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage, ProviderSettings, WebCitation, WebSearch, WebSearchChannel } from '../types';
-import { isFollowUp, referencedTurns } from './context';
-import { quotedTurn } from './chat-turns';
+import { searchContextTurns } from './context';
 import { buildChatCompletionsUrl, readEventStream } from './openai-protocol';
 import { redactSecrets } from './redact-secrets';
 import { SEARCH_COVERAGE_GUIDANCE } from './search-intent';
@@ -206,28 +205,35 @@ export function redactWebSearchSources(search: WebSearch, apiKeys: readonly stri
   };
 }
 
-export const COVERAGE_FOLLOW_UP = /^(?:(?:是不是|是否|还有|怎么会).{0,15}(?:少|漏|没列)|(?:还)?漏了(?:哪|什么)|还有吗|有遗漏吗)/u;
+function questionExcerpt(text: string, apiKeys: readonly string[]) {
+  return redactSecrets(text, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '');
+}
+
+export function verificationQuery(messages: ChatMessage[], apiKeys: readonly string[], context?: ChatMessage[][]) {
+  const current = messages.at(-1);
+  if (!current?.verification) return current?.content ?? '';
+  const turns = context ?? searchContextTurns(messages.slice(0, -1), current);
+  const subject = turns.map(([question]) => questionExcerpt(question.content, apiKeys)).filter(Boolean).join('\n');
+  const focus = redactSecrets(current.content, apiKeys).trim();
+  return subject ? `${subject}\n核查重点：${focus}` : focus;
+}
 
 export function buildDelegatedSearchQuery(messages: ChatMessage[], apiKeys: readonly string[]) {
-  const question = redactSecrets(messages.at(-1)?.content ?? '', apiKeys).trim();
+  const current = messages.at(-1);
+  const context = searchContextTurns(messages.slice(0, -1), current);
+  const question = redactSecrets(verificationQuery(messages, apiKeys, context), apiKeys).trim();
   if (!question || !question.replace(/\[已隐藏(?:密钥)?\]/gu, '').trim()) {
     throw new Error('联网搜索需要文字问题。请补充要搜索的内容。');
   }
   if (question.length > 2000) throw new Error('联网搜索问题过长，请缩短至 2,000 字符以内。');
 
-  const history = messages.slice(0, -1);
-  const quote = quotedTurn(history, messages.at(-1));
-  const referenced = quote.length ? quote.filter(({ role }) => role === 'user') : referencedTurns(history, question).map(([user]) => user);
-  const shortSubject = /^[\p{L}\p{N}· -]{1,12}呢[？?。！!]*$/u.test(question) &&
-    !/什么|多少|哪|怎么|几场|几时|今天|明天|昨天|最新/u.test(question);
-  const followUp = isFollowUp(question) || shortSubject || COVERAGE_FOLLOW_UP.test(question);
-  const related = followUp && !quote.length && !referenced.length ? history.filter(({ role }) => role === 'user') : referenced;
-  const recentUserQuestions = [...new Set(related.slice(-3).map(({ content }) =>
-    redactSecrets(content, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '')))].filter(Boolean);
-  const target = quote.at(-1);
+  const recentUserQuestions = current?.verification ? [] : context.flatMap(([user]) =>
+    user.role === 'user' ? [questionExcerpt(user.content, apiKeys)] : []).filter(Boolean);
+  const target = current?.replyToId ? context.at(-1)?.at(-1) : undefined;
   const quotedAssistant = target?.role === 'assistant'
     ? redactSecrets(target.content, apiKeys).trim().slice(0, 400).replace(/[\uD800-\uDBFF]$/u, '') : '';
-  return { question, ...(recentUserQuestions.length ? { recentUserQuestions } : {}), ...(quotedAssistant ? { quotedAssistant } : {}) };
+  return { question, ...(recentUserQuestions.length ? { recentUserQuestions } : {}), ...(quotedAssistant ? { quotedAssistant } : {}),
+    ...(current?.verification ? { verification: true } : {}) };
 }
 
 export function packDelegatedSearch(
@@ -324,6 +330,7 @@ type ResponseText = { type?: string; text?: string; refusal?: string; annotation
 type ResponseItem = { id?: string; type?: string; role?: string; status?: string; content?: ResponseText[]; action?: { sources?: unknown } };
 
 type SearchResponse = {
+  usage?: unknown;
   status?: string;
   error?: { message?: string };
   incomplete_details?: { reason?: string };
@@ -396,6 +403,7 @@ export async function readWebSearchResponse(
     signal: AbortSignal;
     onDelta: (text: string) => void;
     onSearchProgress?: (active: boolean) => void;
+    onUsage?: (usage: unknown) => void;
     onDeferredText?: (content: string) => void;
     onResult: (result: ReturnType<typeof parseWebSearchResult>) => void;
   },
@@ -456,6 +464,7 @@ export async function readWebSearchResponse(
 
   try {
     const final = await readFinal();
+    if (final?.usage) options.onUsage?.(final.usage);
     signal.throwIfAborted();
     if (!final) throw new Error('联网回复提前中断，可以重试。');
     if (final.error || final.status === 'failed' || final.status === 'cancelled') {

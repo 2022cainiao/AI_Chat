@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { PROVIDERS, PROVIDER_NAMES } from '../lib/providers';
+import { modelChoices, PROVIDER_NAMES } from '../lib/providers';
 import type { ProviderConfigView } from '../lib/providers';
 import { colors, fonts } from '../theme';
 import type { ModelSelection } from '../types';
@@ -16,12 +16,13 @@ type Props = {
   busy: boolean;
   reanswer?: boolean;
   onGetChatModels: (signal: AbortSignal) => Promise<string[]>;
+  onFavorite: (selection: ModelSelection, favorite: boolean) => Promise<void>;
   onActivate: (selection: ModelSelection) => Promise<void>;
   onSettings: () => void;
   onClose: () => void;
 };
 
-export function ProviderPicker({ visible, providers, activeModel, busy, reanswer, onGetChatModels, onActivate, onSettings, onClose }: Props) {
+export function ProviderPicker({ visible, providers, activeModel, busy, reanswer, onGetChatModels, onFavorite, onActivate, onSettings, onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [available, setAvailable] = useState<string[]>();
@@ -56,16 +57,30 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
     }
   }
 
-  const models = PROVIDERS.flatMap<ModelSelection & { label: string }>((provider) => {
-    const model = providers.profiles[provider].model;
-    const { keys } = providers.credentials[provider];
-    const choices = keys.flatMap(({ id: keyId, label }) => {
-      const choice = { provider, model, keyId, label };
-      return provider === activeModel.provider && activeModel.model && activeModel.model !== model
-        ? [{ ...choice, model: activeModel.model }, choice] : [choice];
-    });
-    return choices.length ? choices : [{ provider, model, label: '' }];
-  });
+  const models = modelChoices(providers, activeModel);
+  const activeKey = providers.credentials[activeModel.provider].keys.find((entry) => entry.id === activeModel.keyId);
+  const disabled = busy || saving || loading;
+
+  async function favorite(selection: ModelSelection, value: boolean) {
+    setSaving(true);
+    setError('');
+    try {
+      await onFavorite(selection, value);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '保存收藏失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function star(selection: ModelSelection, selected: boolean) {
+    return (
+      <Pressable accessibilityRole="button" accessibilityLabel={`${selected ? '取消收藏' : '收藏'} ${selection.model}`}
+        accessibilityState={{ selected }} disabled={disabled} style={styles.close} onPress={() => favorite(selection, !selected)}>
+        <Ionicons name={selected ? 'star' : 'star-outline'} size={21} color={selected ? colors.primary : colors.muted} />
+      </Pressable>
+    );
+  }
 
   async function activate(selection: ModelSelection) {
     setSaving(true);
@@ -92,36 +107,38 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
             </Pressable>
           </View>
           {busy ? <Text style={styles.hint}>正在生成回复，请先停止生成再切换。</Text> : null}
-          {reanswer ? <Text style={styles.hint}>点选后将把原问题和此前的上下文发给所选模型，按该 Key 的联网设置在新分支中回答。</Text> : null}
-          {reanswer && activeModel.keyId ? (
+          {reanswer ? <Text style={styles.hint}>点选后将把原问题和此前的上下文发给所选模型，在新分支中回答。核查问题会重新联网。</Text> : null}
+          {activeKey ? (
             <Pressable style={styles.settings} disabled={busy || saving || loading} onPress={available ? () => setAvailable(undefined) : loadModels}>
               {loading ? <ActivityIndicator color={colors.primary} /> : <Ionicons name={available ? 'arrow-back' : 'list'} size={18} color={colors.primary} />}
               <Text style={styles.settingsText}>{available ? '返回已保存的模型和 Key' : '获取当前 Key 的其他模型'}</Text>
             </Pressable>
           ) : null}
-          {reanswer && available ? <>
+          {available && activeKey ? <>
             <TextInput accessibilityLabel="搜索模型" style={styles.input} value={query} onChangeText={setQuery}
               autoCapitalize="none" autoCorrect={false} placeholder="搜索模型 ID" placeholderTextColor={colors.muted} />
             <FlatList style={styles.choices} keyboardShouldPersistTaps="handled" keyExtractor={(id) => id}
               data={available.filter((id) => id.toLowerCase().includes(query.trim().toLowerCase()))}
               ListEmptyComponent={<Text style={styles.hint}>没有匹配的模型。</Text>}
               renderItem={({ item }) => (
-                <Pressable accessibilityRole="button" style={[styles.row, item === activeModel.model && styles.selected]}
-                  onPress={() => activate({ ...activeModel, model: item })} disabled={busy || saving}>
-                  <Text style={styles.name}>{item}</Text>
-                </Pressable>
+                <View style={[styles.row, item === activeModel.model && styles.selected]}>
+                  <Pressable accessibilityRole="button" style={styles.choice} onPress={() => activate({ ...activeModel, model: item })} disabled={disabled}>
+                    <Text style={[styles.name, styles.info]}>{item}</Text>
+                  </Pressable>
+                  {star({ ...activeModel, model: item }, Boolean(activeKey.favorites?.includes(item)))}
+                </View>
               )}
             />
           </> : <ScrollView style={styles.choices}>
-          {models.map(({ provider, model, keyId, label }) => {
+          {models.map(({ provider, model, keyId, label, favorite }) => {
             const configured = Boolean(keyId && model);
             const selected = configured && activeModel.provider === provider && activeModel.model === model && activeModel.keyId === keyId;
             return (
-              <Pressable
-                key={JSON.stringify([provider, model, keyId])} accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${label} ${model}`}
+              <View key={JSON.stringify([provider, model, keyId])} style={[styles.row, selected && styles.selected, !configured && styles.unconfigured]}>
+              <Pressable accessibilityLabel={`使用 ${PROVIDER_NAMES[provider]} ${label} ${model}`}
                 accessibilityRole="radio" aria-checked={selected}
-                disabled={busy || saving || loading || !configured}
-                style={[styles.row, selected && styles.selected, !configured && styles.unconfigured]}
+                disabled={disabled || !configured}
+                style={styles.choice}
                 onPress={() => activate({ provider, model, keyId })}
               >
                 <ProviderIcon provider={provider} size={30} />
@@ -131,6 +148,8 @@ export function ProviderPicker({ visible, providers, activeModel, busy, reanswer
                 </View>
                 {selected ? <Ionicons name="checkmark-circle" size={23} color={colors.primary} /> : null}
               </Pressable>
+              {configured ? star({ provider, model, keyId }, favorite) : null}
+              </View>
             );
           })}
           </ScrollView>}
@@ -155,7 +174,8 @@ const styles = StyleSheet.create({
   title: { fontFamily: fonts.semibold, color: colors.text, fontSize: 20 },
   close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   hint: { fontFamily: fonts.regular, color: colors.muted, fontSize: 13, lineHeight: 21, marginTop: 6, marginBottom: 18 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 17, borderWidth: 1, borderColor: colors.border, borderRadius: 17, marginBottom: 12, backgroundColor: colors.surface },
+  row: { flexDirection: 'row', alignItems: 'center', paddingRight: 6, borderWidth: 1, borderColor: colors.border, borderRadius: 17, marginBottom: 12, backgroundColor: colors.surface },
+  choice: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, minHeight: 54 },
   selected: { borderColor: colors.primary, backgroundColor: colors.primarySoft },
   unconfigured: { opacity: 0.65 },
   info: { flex: 1 },

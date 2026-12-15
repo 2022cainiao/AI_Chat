@@ -15,6 +15,24 @@ function report(matches: string[], missing = '无', anchored = true) {
   return { content, webSearch };
 }
 
+test('checks a specific earlier reply, carrying the original scope and excluding unrelated later messages', async () => {
+  const messages: ChatMessage[] = [message('NBA今日战绩'), { id: 'target', role: 'assistant', content: '遗漏例子 key-secret', status: 'complete' },
+    message('后来聊了天气'), { ...message('开拓者的比赛呢'), replyToId: 'target', verification: true }];
+  const queries: string[] = [];
+  const result = await researchWithDelegate({ ...base, messages, apiKeys: ['key-secret'], async search({ query, followUp }) {
+    queries.push(query);
+    return followUp ? report(['第一场', '开拓者比赛']) : report(['第一场'], '漏了一场');
+  } });
+  assert.equal(result.status, 'searched');
+  assert.equal(queries.length, 2);
+  for (const query of queries) {
+    assert.match(query, /NBA今日战绩/);
+    assert.match(query, /开拓者的比赛呢/);
+    assert.match(query, /遗漏例子/);
+    assert.doesNotMatch(query, /key-secret|天气/);
+  }
+});
+
 test('stops after one search for a single lookup or a structurally complete list', async () => {
   for (const question of ['开拓者上一场比分', 'NBA今日战绩']) {
     let calls = 0;
@@ -81,6 +99,17 @@ test('marks an unanchored or duplicate list as partial and keeps earlier evidenc
     assert.equal(result.coverage, 'partial');
     assert.match(result.evidence, /甲队胜乙队/u);
   }
+});
+
+test('a smaller supplemental list cannot silently overrule a conflicting overview total', async () => {
+  const first = report(['第一场'], '待查第二场');
+  const second = report(['第一场']);
+  second.content = second.content.replace('总数：2', '总数：1');
+  const result = await researchWithDelegate({ ...base, async search({ followUp }) { return followUp ? second : first; } });
+  assert.equal(result.status, 'searched');
+  assert.equal(result.coverage, 'partial');
+  assert.match(result.evidence, /总数：2/);
+  assert.match(result.evidence, /总数：1/);
 });
 
 test('returns partial evidence without a second request when the shared budget is nearly exhausted', async () => {

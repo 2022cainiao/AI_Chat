@@ -9,6 +9,8 @@ import { deleteConversationRecords, findHistoryImageReferences, recoverPendingDe
 import { conversationKey, createHistoryWriteQueue, HISTORY_INDEX_KEY, normalizeInterruptedMessages, parseStoredConversation, readOrMigrateHistory } from '../lib/history-records';
 import { recoverPendingRename, writeConversationTitle } from '../lib/history-rename';
 import { readExaUsage, reserveExaSearch } from '../lib/exa-usage';
+import { appendApiUsage, readApiUsage } from '../lib/api-usage';
+import type { DailyUsage } from '../lib/api-usage';
 import { PROVIDERS, importLegacyProviderKey, restoreProviderState, withoutApiKeys } from '../lib/providers';
 import { createId } from '../types';
 import type { ChatHistory, Conversation, ProviderId, ProviderState } from '../types';
@@ -92,6 +94,16 @@ export async function saveSettings(state: ProviderState): Promise<void> {
 
 const enqueueWrite = createHistoryWriteQueue();
 const enqueueExaUsage = createHistoryWriteQueue();
+const enqueueApiUsage = createHistoryWriteQueue();
+
+export function loadApiUsage() {
+  return enqueueApiUsage(() => readApiUsage(AsyncStorage));
+}
+
+export function recordApiUsage(entry: DailyUsage) {
+  return enqueueApiUsage(() => appendApiUsage(AsyncStorage, entry));
+}
+
 async function loadLegacyWebSearchPreferences(): Promise<Partial<Record<ProviderId, boolean>>> {
   const legacy = await AsyncStorage.getItem(WEB_SEARCH_PREFERENCE_KEY);
   const entries = await Promise.all(PROVIDERS.map(async (provider) => {

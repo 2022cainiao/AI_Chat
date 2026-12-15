@@ -22,6 +22,8 @@ export type ExaSettings = { apiKey: string; enabled: boolean; monthlyLimit: numb
 export type ProviderKey = {
   id: string;
   label: string;
+  model?: string;
+  favorites?: string[];
   apiKey: string;
   baseUrl: string;
   relayWebSearch: boolean;
@@ -72,6 +74,7 @@ export type ChatMessage = {
   webSearch?: WebSearch;
   questionMode?: QuestionMode;
   replyToId?: string;
+  verification?: true;
   elapsedMs?: number;
   researchMs?: number;
 };

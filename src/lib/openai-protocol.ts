@@ -1,3 +1,6 @@
+import { reportedTokens } from './api-usage';
+import type { UsageListener } from './api-usage';
+
 export function buildChatCompletionsUrl(value: string): string {
   const rawUrl = value.trim();
   let url: URL;
@@ -178,17 +181,91 @@ export function createEventStreamParser(onData: (data: string) => void) {
   };
 }
 
-export async function readEventStream(body: ReadableStream<Uint8Array> | null, onData: (data: string) => boolean): Promise<boolean> {
+export function rejectsUsageOption(status: number, error?: { param?: unknown; message?: string }) {
+  if (status !== 400 && status !== 422) return false;
+  if (typeof error?.param === 'string' && error.param) return /^(?:stream_options(?:\.include_usage)?|include_usage)$/i.test(error.param);
+  return /\b(?:stream_options|include_usage)\b/i.test(error?.message ?? '');
+}
+
+export type ChatPayload = {
+  usage?: unknown;
+  error?: { message?: string; param?: unknown };
+  choices?: Array<{
+    finish_reason?: string | null;
+    delta?: { content?: string | Array<{ text?: string }> };
+    message?: { content?: string | Array<{ text?: string }> };
+  }>;
+};
+
+export function textContent(content: string | Array<{ text?: string }> | undefined): string {
+  if (typeof content === 'string') return content;
+  return content?.map((part) => part.text ?? '').join('') ?? '';
+}
+
+export async function readChatStream(body: ReadableStream<Uint8Array> | null, signal: AbortSignal,
+  onDelta: (text: string) => void, onUsage?: UsageListener) {
+  let receivedText = false;
+  let finishReason: string | undefined;
+  let hasUsage = false;
+  const completed = await readEventStream(body, (data) => {
+    if (data.trim() === '[DONE]') return true;
+    let payload: ChatPayload;
+    try {
+      payload = JSON.parse(data);
+    } catch (error) {
+      if (finishReason) return false;
+      throw error;
+    }
+    if (payload?.error) throw new Error(payload.error.message || '回复过程中服务商返回了错误。');
+    if (reportedTokens(payload?.usage)) {
+      hasUsage = true;
+      onUsage?.(payload.usage);
+    }
+    if (finishReason) return hasUsage;
+    const choice = payload.choices?.[0];
+    const text = textContent(choice?.delta?.content);
+    if (text) {
+      receivedText = true;
+      onDelta(text);
+    }
+    if (!choice?.finish_reason) return false;
+    finishReason = choice.finish_reason;
+    return hasUsage || !onUsage ? true : 'await-usage';
+  });
+  signal.throwIfAborted();
+  if (!receivedText) throw new Error('模型没有返回文字，请确认模型可用并支持当前输入。');
+  if (!completed && !finishReason) throw new Error('连接提前结束，可以重试。');
+  if (finishReason === 'length') throw new Error('回复达到模型长度上限，可提高回复长度后重试。');
+}
+
+export async function readEventStream(body: ReadableStream<Uint8Array> | null, onData: (data: string) => boolean | 'await-usage'): Promise<boolean> {
   if (!body) throw new Error('当前运行环境无法读取流式回复。');
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let completed = false;
+  let usageTimeout: ReturnType<typeof setTimeout> | undefined;
   const parser = createEventStreamParser((data) => {
-    if (!completed) completed = onData(data);
+    if (completed) return;
+    const result = onData(data);
+    if (result === 'await-usage') {
+      // Compatible gateways may leave the stream open after the last choice.
+      usageTimeout ??= setTimeout(() => {
+        completed = true;
+        void reader.cancel().catch(() => undefined);
+      }, 1500);
+    } else completed = result;
   });
   try {
     while (!completed) {
-      const { value, done } = await reader.read();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        // Once choices have finished, a broken connection only loses optional usage.
+        if (usageTimeout !== undefined) return true;
+        throw error;
+      }
+      const { value, done } = chunk;
       if (done) {
         parser.push(decoder.decode());
         parser.finish();
@@ -198,6 +275,7 @@ export async function readEventStream(body: ReadableStream<Uint8Array> | null, o
     }
     return completed;
   } finally {
+    clearTimeout(usageTimeout);
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }

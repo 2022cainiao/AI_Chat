@@ -18,6 +18,33 @@ test('sends prior user questions only when delegated search needs follow-up cont
   assert.deepEqual(buildDelegatedSearchQuery([...history, { id: '4', role: 'user', content: newQuestion, status: 'complete' }], []), { question: newQuestion });
 });
 
+test('verification follows only the target topic, including nested quotes, and respects offline instructions', () => {
+  const history: ChatMessage[] = [
+    { id: 'private', role: 'user', content: '我的私人信息', status: 'complete' },
+    { id: 'root', role: 'user', content: 'NBA今日战绩', status: 'complete' },
+    { id: 'reply', role: 'assistant', content: '共八场', status: 'complete' },
+    { id: 'follow', role: 'user', content: '是不是少了', status: 'complete' },
+    { id: 'target', role: 'assistant', content: '需要再查', status: 'complete' },
+    { id: 'other', role: 'user', content: '天气', status: 'complete' },
+    { id: 'check', role: 'user', content: '核对比分', status: 'complete', verification: true, replyToId: 'target' },
+  ];
+  for (const text of ['是不是少了', '开拓者呢？']) {
+    history[3].content = text;
+    const query = buildDelegatedSearchQuery(history, []);
+    assert.match(query.question, /NBA今日战绩/);
+    assert.ok(query.question.includes(text));
+    assert.equal(query.quotedAssistant, '需要再查');
+    assert.doesNotMatch(JSON.stringify(query), /私人|天气/);
+  }
+  history[3].replyToId = 'reply';
+  history.splice(3, 0, { id: 'unrelated', role: 'user', status: 'complete', content: '其他隐私' });
+  const nested = buildDelegatedSearchQuery(history, []);
+  assert.match(nested.question, /NBA今日战绩/);
+  assert.doesNotMatch(JSON.stringify(nested), /隐私/);
+  history[1].content = '请不要联网，NBA今日战绩';
+  assert.throws(() => buildDelegatedSearchQuery(history, []), /关闭联网/);
+});
+
 test('keeps sources beyond five with their associated claims in delegated evidence', () => {
   const lines = Array.from({ length: 13 }, (_, index) => `第 ${index + 1} 场赛果。`);
   let end = 0;
@@ -342,6 +369,19 @@ test('streams partial Chinese text and applies final citations using Unicode off
   assert.deepEqual(finals, [{ content: answer, webSearch: { status: 'searched', citations: [
     { title: '官方资料', url: 'https://example.org/source', end: answer.length },
   ] } }]);
+});
+
+test('captures Responses usage once for JSON and for the terminal streaming event', async () => {
+  const usage = { input_tokens: 19, output_tokens: 11 };
+  const final = { ...result, usage };
+  const reports: unknown[] = [];
+  for (const response of [Response.json(final), streamedEvents([{ type: 'response.completed', response: final }])]) {
+    await readWebSearchResponse(response, {
+      apiKey: '', signal: new AbortController().signal, onDelta() {}, onResult() {},
+      onUsage(value) { reports.push(value); },
+    });
+  }
+  assert.deepEqual(reports, [usage, usage]);
 });
 
 test('recognizes a completed search event when the relay final output only carries the cited answer', async () => {

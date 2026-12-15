@@ -44,6 +44,62 @@ const PREFERENCES = [
   { value: 'required', title: '强制', hint: '要求联网核实，搜索未确认时提示失败' },
 ] as const;
 
+function SearchSources({ choices, source, saved, disabled, onChange }: {
+  choices: SearchOption[];
+  source: SearchSource;
+  saved: SearchSource;
+  disabled?: boolean;
+  onChange: (source: SearchSource) => void;
+}) {
+  return <>
+    <Text style={styles.label}>本次搜索来源</Text>
+    {choices.map((item) => (
+      <Pressable key={JSON.stringify(item.source)} accessibilityRole="radio" aria-checked={sameSearchSource(item.source, source)}
+        disabled={disabled || !item.available} onPress={() => onChange(item.source)}
+        style={[styles.row, sameSearchSource(item.source, source) && styles.selected, !item.available && styles.disabled]}>
+        <Text style={styles.label}>{item.label}{sameSearchSource(item.source, saved) ? ' · 默认' : ''}{item.available ? '' : ' · 不可用'}</Text>
+      </Pressable>
+    ))}
+  </>;
+}
+
+export function VerifySheet({ reply, saved, choices, onVerify, onSettings, onClose }: {
+  reply: ChatMessage;
+  saved: SearchSource;
+  choices: SearchOption[];
+  onVerify: (replyId: string, focus: string, source: SearchSource) => boolean;
+  onSettings: () => void;
+  onClose: () => void;
+}) {
+  const [focus, setFocus] = useState('');
+  const [source, setSource] = useState(saved);
+  const [error, setError] = useState('');
+  const available = choices.some((item) => item.available && sameSearchSource(source, item.source));
+
+  function submit() {
+    try {
+      if (onVerify(reply.id, focus, source)) onClose();
+      else setError('请等待当前操作完成。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法开始核查，请检查联网配置。');
+    }
+  }
+
+  return (
+    <ActionSheet title="继续核查" pending={false} onClose={onClose}>
+      <Text style={styles.hint} numberOfLines={3}>{reply.content}</Text>
+      <TextInput style={styles.editor} accessibilityLabel="核查重点" placeholder="想核实哪一点？留空则检查关键事实和遗漏"
+        placeholderTextColor={colors.muted} multiline maxLength={500} value={focus} onChangeText={setFocus} />
+      <SearchSources choices={choices} source={source} saved={saved} onChange={setSource} />
+      {typeof source === 'object' ? <Text style={styles.hint}>将把核查重点和脱敏的问答摘录发给所选搜索服务。</Text> : null}
+      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {available ? <Pressable style={styles.primary} onPress={submit}>
+        <Text style={styles.primaryText}>联网核查并追加回答</Text>
+      </Pressable> : <Pressable style={styles.row} onPress={onSettings}><Text style={styles.linkText}>配置联网来源</Text></Pressable>}
+    </ActionSheet>
+  );
+}
+
 export function SearchPicker({ selected, defaults, choices, onSave, onApply, onSettings, onClose }: {
   selected?: SearchOverride;
   defaults: SearchOverride;
@@ -84,14 +140,7 @@ export function SearchPicker({ selected, defaults, choices, onSave, onApply, onS
       </View>
       <Text style={styles.hint}>{PREFERENCES.find(({ value }) => value === preference)?.hint}。问题中明确要求不联网时会关闭本次搜索。</Text>
       {preference ? <>
-        <Text style={styles.label}>本次搜索来源</Text>
-        {choices.map((item) => (
-          <Pressable key={JSON.stringify(item.source)} accessibilityRole="radio" aria-checked={sameSearchSource(item.source, source)}
-            disabled={pending || !item.available} onPress={() => setSource(item.source)}
-            style={[styles.row, sameSearchSource(item.source, source) && styles.selected, !item.available && styles.disabled]}>
-            <Text style={styles.label}>{item.label}{sameSearchSource(item.source, defaults.source) ? ' · 默认' : ''}{item.available ? '' : ' · 不可用'}</Text>
-          </Pressable>
-        ))}
+        <SearchSources choices={choices} source={source} saved={defaults.source} disabled={pending} onChange={setSource} />
         <Pressable style={styles.link} disabled={pending} onPress={onSettings}>
           <Text style={styles.linkText}>管理默认来源与 Key</Text>
         </Pressable>
@@ -140,7 +189,8 @@ export function ReaskSheet({ question, editing, model, searchChannel, canReuse, 
         <TextInput accessibilityLabel="修改原问题" autoFocus multiline value={text} onChangeText={setText} editable={!pending}
           style={styles.editor} maxLength={32000} placeholder="补充问题" placeholderTextColor={colors.muted} />
       ) : question.content ? <Text numberOfLines={4} style={styles.label}>{question.content}</Text> : null}
-      <Text style={styles.hint}>从这条问题创建分支，保留原对话。当前模型为 {model || '未配置'}，按 Key 的默认联网设置回答。</Text>
+      <Text style={styles.hint}>从这条问题创建分支，保留原对话。当前模型为 {model || '未配置'}。{question.verification && !editing
+        ? '重新生成或换模型核查将发起新的联网搜索。' : '按 Key 的默认联网设置回答。'}</Text>
       {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       <Pressable disabled={pending || empty} style={[styles.primary, empty && styles.disabled]} onPress={() => submit()}>
         <Text style={styles.primaryText}>{editing ? '发送修改后的问题' : '重新生成'}</Text>

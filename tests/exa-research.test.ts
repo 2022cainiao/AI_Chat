@@ -7,6 +7,7 @@ import { makeExaQuery } from '../src/lib/exa-search';
 import { MAX_EXA_SEARCHES, researchWithExa } from '../src/lib/exa-research';
 import type { ExaProgress } from '../src/lib/exa-research';
 import { resolveReplySearch } from '../src/lib/search-intent';
+import { verificationQuery } from '../src/lib/web-search';
 
 const key = 'mock-exa-secret';
 const question = '那什么时候生效？';
@@ -56,6 +57,21 @@ test('uses recent user context, then selects relevant evidence and counts one se
   assert.doesNotMatch(run.queries[0], /mock-exa-secret/);
   assert.ok('citations' in response);
   assert.deepEqual(response.citations, [{ url: target.url, title: `[1] ${target.title}` }]);
+});
+
+test('verification of a short follow-up keeps the original scope in Exa planning and excludes unrelated history', async () => {
+  const messages: ChatMessage[] = [
+    turn('私人信息'), turn('NBA今日战绩'), turn('八场', 'assistant'), turn('开拓者呢？'),
+    turn('有一场', 'assistant'), turn('改聊天气'), { ...turn('核实比赛日期'), verification: true, replyToId: '有一场' },
+  ];
+  const run = mockResearch([{ clarify: true }], [], verificationQuery(messages, [key]));
+  run.options.messages = messages;
+  await researchWithExa(run.options);
+  const intent = run.inputs[0] as { question: string; recentUserQuestions: string[] };
+  assert.match(intent.question, /NBA今日战绩/);
+  assert.deepEqual(intent.recentUserQuestions, ['NBA今日战绩', '开拓者呢？']);
+  assert.doesNotMatch(JSON.stringify(intent), /私人信息|天气/);
+  assert.deepEqual(run.calls, ['model']);
 });
 
 test('resolves an implicit causal follow-up using the completed answer as an unverified event reference', async () => {

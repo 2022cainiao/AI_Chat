@@ -99,6 +99,7 @@ export default function App() {
             void chat.selectConversation(id);
           }}
           onReask={chat.reask}
+          onVerify={chat.verify}
           busy={chat.busy}
           retainedReplyId={chat.retainedReplyId}
           canReuseSearchEvidence={chat.canReuseSearchEvidence}
@@ -135,6 +136,7 @@ export default function App() {
           busy={chat.busy}
           reanswer={Boolean(reaskId)}
           onGetChatModels={chat.getChatModels}
+          onFavorite={chat.favoriteModel}
           onActivate={reaskId ? (selection) => chat.reask({ questionId: reaskId }, selection) : chat.activateModel}
           onClose={() => setModelsOpen(false)}
           onSettings={() => { setModelsOpen(false); setSettingsOpen(true); }}

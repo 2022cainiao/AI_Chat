@@ -1,7 +1,6 @@
 import { countTokens } from 'gpt-tokenizer';
 import type { ChatMessage } from '../types';
-import { quotedTurn } from './chat-turns';
-import { bareVersionCorrection, isFollowUp, referencedTurns, usableInputBudget } from './context';
+import { bareVersionCorrection, isFollowUp, referencedTurns, searchContextTurns, usableInputBudget } from './context';
 import { buildExaEvidence, makeExaQuery, MAX_EXA_PAGES, mergeExaSources, requestExaPages, requestExaSearch } from './exa-search';
 import type { ExaSource } from './exa-search';
 import { conflictsWithSearchScope, explicitVersions, selectRelevantSources } from './exa-relevance';
@@ -100,12 +99,11 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
   const history = messages.slice(0, -1);
   const userContext = (turns: ChatMessage[][]) => turns
     .map(([{ content }]) => redactSecrets(content, apiKeys).trim().slice(0, 400)).filter(Boolean);
-  const quote = quotedTurn(history, messages.at(-1));
-  const referenced = quote[0]?.role === 'user' ? [quote] : referencedTurns(history, plan.question);
+  const referenced = searchContextTurns(history, messages.at(-1)).filter(([item]) => item.role === 'user');
   let context = userContext(referenced);
   let followUp = subjectMissing || isFollowUp(plan.question) || context.length > 0;
   const recentTurns: { user: ChatMessage; assistant?: ChatMessage }[] = [];
-  for (const message of context.length ? referenced.flat() : history) {
+  for (const message of referenced.length ? referenced.flat() : history) {
     if (message.role === 'user') {
       recentTurns.push({ user: message });
       if (recentTurns.length > 3) recentTurns.shift();
@@ -136,7 +134,8 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
     return undefined;
   }
 
-  const instructions = options.optionalSearch ? `${OPTIONAL_SEARCH}\n${PLAN}` : PLAN;
+  const instructions = [options.optionalSearch && OPTIONAL_SEARCH, PLAN,
+    messages.at(-1)?.verification && '这是对原回答的继续核查。围绕当前疑点找原始出处、反证和遗漏，不能把助手的说法当成证据。'].filter(Boolean).join('\n');
   const intent = { question: plan.question, recentUserQuestions: context, recentConversation, mode, date: localDate(now) };
   const planningBudget = usableInputBudget(options.inputBudgetTokens ?? 6000) - countTokens(instructions) - 24;
   const fitsPlanningBudget = () => countTokens(JSON.stringify(intent)) <= planningBudget;
@@ -153,7 +152,7 @@ export async function researchWithExa(options: Omit<ExaSearchOptions, 'query'> &
     !AMBIGUOUS_TERM.test(simpleTerm.replace(/`/g, '')) && !explicitVersions(simpleTerm).length;
   report('planning');
   const draft = options.optionalSearch ? await decision(instructions, intent)
-    : simpleLookup ? undefined : await decision(PLAN, intent);
+    : simpleLookup ? undefined : await decision(instructions, intent);
   const unresolved = { skippedSearch: true, skipReason: 'unresolved-query' } as const;
   // A standalone real-time question can still be searched using the original text
   // when the planning model is unavailable. Contextual questions need a valid rewrite.

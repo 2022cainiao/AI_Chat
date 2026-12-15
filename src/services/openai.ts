@@ -1,9 +1,10 @@
 import { fetch } from 'expo/fetch';
 
 import {
-  buildChatCompletionsUrl, buildModelsUrl, fetchModelResponse, readAvailableModels, readEventStream,
+  buildChatCompletionsUrl, buildModelsUrl, fetchModelResponse, readAvailableModels, readChatStream, rejectsUsageOption, textContent,
 } from '../lib/openai-protocol';
-import type { ModelInfo } from '../lib/openai-protocol';
+import type { ChatPayload, ModelInfo } from '../lib/openai-protocol';
+import type { UsageListener } from '../lib/api-usage';
 import type { ChatMessage, ContextSummary, ConversationMemory, ProviderSettings, WebSearch } from '../types';
 import { imageToDataUrl } from './images';
 import { assertImageCompatibility } from '../lib/providers';
@@ -18,26 +19,10 @@ type ContentPart = { type: 'text'; text: string } | {
   image_url: { url: string };
 };
 
-type ApiPayload = {
-  error?: { message?: string; param?: unknown };
-  choices?: Array<{
-    finish_reason?: string | null;
-    delta?: { content?: string | Array<{ text?: string }> };
-    message?: { content?: string | Array<{ text?: string }> };
-  }>;
-};
-
 function redactRequestError(error: unknown, apiKey: string): unknown {
   if (!(error instanceof Error)) return error;
   const message = redactSecrets(error.message, [apiKey]);
   return message === error.message ? error : new Error(message);
-}
-
-function textContent(content: string | Array<{ text?: string }> | undefined): string {
-  if (typeof content === 'string') {
-    return content;
-  }
-  return content?.map((part) => part.text ?? '').join('') ?? '';
 }
 
 export function validateSettings(settings: ProviderSettings, requireCredentials = true): ProviderSettings {
@@ -121,6 +106,7 @@ export async function requestCompletion(options: {
   messages: ChatMessage[];
   signal: AbortSignal;
   onDelta: (text: string) => void;
+  onUsage?: UsageListener;
   onDeferredText?: (content: string) => void;
   onContext?: (summary: ContextSummary) => void;
   memory?: ConversationMemory;
@@ -180,6 +166,8 @@ export async function requestCompletion(options: {
     controller.abort();
   }, options.timeoutMs ?? 180_000);
 
+  let receivedResponse = false;
+  let usage: unknown;
   try {
     const apiMessages = await Promise.all(context.messages.map(async (message) => {
       const evidence = message.id === current?.id ? evidenceText ?? '' : '';
@@ -196,6 +184,7 @@ export async function requestCompletion(options: {
       model: settings.model,
       messages: [...(systemContext ? [{ role: 'system', content: systemContext }] : []), ...apiMessages],
       stream,
+      ...(stream && options.onUsage ? { stream_options: { include_usage: true } } : {}),
       max_tokens: settings.outputBudgetTokens,
     };
 
@@ -212,10 +201,10 @@ export async function requestCompletion(options: {
       signal: controller.signal,
     }, Boolean(evidenceText));
 
-    async function readError(response: Response): Promise<ApiPayload['error']> {
+    async function readError(response: Response): Promise<ChatPayload['error']> {
       if (response.ok) return undefined;
       try {
-        const payload: ApiPayload = await response.json();
+        const payload: ChatPayload = await response.json();
         return payload?.error;
       } catch {
         // HTML error pages from gateways should not be rendered as chat content.
@@ -225,6 +214,12 @@ export async function requestCompletion(options: {
 
     let response = await send(body);
     let apiError = await readError(response);
+    if ('stream_options' in body && rejectsUsageOption(response.status, apiError)) {
+      const { stream_options: _usageOptions, ...compatibleBody } = body;
+      controller.signal.throwIfAborted();
+      response = await send(compatibleBody);
+      apiError = await readError(response);
+    }
     if (search?.relay && 'tool_choice' in body && rejectsRequiredToolChoice(response.status, apiError)) {
       const { tool_choice: _toolChoice, ...compatibleBody } = body;
       controller.signal.throwIfAborted();
@@ -242,11 +237,13 @@ export async function requestCompletion(options: {
       throw new Error(detail || `请求失败（HTTP ${response.status}），请检查接口、Key 和模型。`);
     }
 
+    receivedResponse = true;
     if (search && onWebSearch) {
       await readWebSearchResponse(response, {
         apiKey: settings.apiKey,
         requireSearch: options.requireSearch,
         onSearchProgress: options.onSearchProgress,
+        onUsage: (value) => { usage = value; },
         deferTextUntilFinal: search.relay,
         signal: controller.signal,
         onDelta,
@@ -259,7 +256,8 @@ export async function requestCompletion(options: {
     }
 
     if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-      const payload: ApiPayload = await response.json();
+      const payload: ChatPayload = await response.json();
+      usage = payload.usage;
       if (payload.error) {
         throw new Error(payload.error.message || '服务商返回了错误。');
       }
@@ -275,36 +273,7 @@ export async function requestCompletion(options: {
       return;
     }
 
-    let receivedText = false;
-    let finishReason: string | null | undefined;
-    const completed = await readEventStream(response.body, (data) => {
-      if (data.trim() === '[DONE]') {
-        return true;
-      }
-      const payload: ApiPayload = JSON.parse(data);
-      if (payload.error) {
-        throw new Error(payload.error.message || '回复过程中服务商返回了错误。');
-      }
-      const text = textContent(payload.choices?.[0]?.delta?.content);
-      if (text) {
-        receivedText = true;
-        onDelta(text);
-      }
-      if (payload.choices?.[0]?.finish_reason) {
-        finishReason = payload.choices[0].finish_reason;
-        return true;
-      }
-      return false;
-    });
-    if (!receivedText) {
-      throw new Error('模型没有返回文字，请确认模型可用并支持当前输入。');
-    }
-    if (!completed) {
-      throw new Error('连接提前结束，可以重试。');
-    }
-    if (finishReason === 'length') {
-      throw new Error('回复达到模型长度上限，可提高回复长度后重试。');
-    }
+    await readChatStream(response.body, controller.signal, onDelta, options.onUsage ? (value) => { usage = value; } : undefined);
   } catch (error) {
     if (timedOut) {
       const timeoutMs = options.timeoutMs ?? 180_000;
@@ -317,10 +286,11 @@ export async function requestCompletion(options: {
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', forwardAbort);
+    if (receivedResponse) options.onUsage?.(usage);
   }
 }
 
-export async function requestSearchDecision(settings: ProviderSettings, instructions: string, input: unknown, signal: AbortSignal) {
+export async function requestSearchDecision(settings: ProviderSettings, instructions: string, input: unknown, signal: AbortSignal, onUsage?: UsageListener) {
   let decision = '';
   await requestCompletion({
     settings: { ...settings, autoMemory: false, outputBudgetTokens: Math.min(settings.outputBudgetTokens, 768) },
@@ -328,6 +298,7 @@ export async function requestSearchDecision(settings: ProviderSettings, instruct
     instructions,
     signal,
     stream: false,
+    onUsage,
     timeoutMs: 15_000,
     onDelta(text) { decision += text; },
   });

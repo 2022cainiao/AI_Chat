@@ -12,6 +12,15 @@ function memoryMessages(): ChatMessage[] {
   }));
 }
 
+test('records missing usage once for a successful memory response with invalid JSON', async (context) => {
+  const settings = { ...createProviderState().profiles.openai, autoMemory: true };
+  context.mock.method(globalThis, 'fetch', async () => new Response('invalid JSON'));
+  const reports: unknown[] = [];
+  await assert.rejects(refreshConversationMemory(settings, memoryMessages(), undefined,
+    new AbortController().signal, (usage) => reports.push(usage)));
+  assert.deepEqual(reports, [undefined]);
+});
+
 test('accepts memory only when it cites an exact user message from the summarized batch', async () => {
   const settings = createProviderState().profiles.openai;
   settings.autoMemory = true;

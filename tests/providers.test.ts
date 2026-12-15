@@ -4,6 +4,46 @@ import test from 'node:test';
 import { assertImageCompatibility, createProviderState, getConversationModel, getProviderConfigView, providerExaSettings, removeProviderKey, renameProviderKey, resolveProviderKey, restoreProviderState, saveProviderKey, selectProviderKey, withoutApiKeys, withProviderKey } from '../src/lib/providers';
 import { redactSecrets } from '../src/lib/redact-secrets';
 import type { Conversation } from '../src/types';
+import { modelChoices, replacementConfig, sameRequestKey, setFavoriteModel } from '../src/lib/providers';
+import { chatRoute, delegateOptions } from '../src/lib/chat-route';
+
+test('keeps each Key default and favorites separate, with saved conversations taking precedence', () => {
+  const source = restoreProviderState({ model: 'old', baseUrl: 'https://api.openai.com/v1', apiKey: 'primary-secret' });
+  delete source.credentials.openai.keys[0].model;
+  const migrated = restoreProviderState(source);
+  const alternate = saveProviderKey(migrated, { ...migrated.profiles.openai, model: 'other' },
+    { id: 'other', label: '备用', apiKey: 'alternate-secret' }, false);
+  const selected = selectProviderKey(alternate, 'openai', 'other');
+  assert.equal(selected.profiles.openai.model, 'other');
+  const favorite = { provider: 'openai', keyId: 'legacy', model: 'preferred' } as const;
+  const starred = setFavoriteModel(selected, favorite, true);
+  const originalKey = resolveProviderKey(selected, 'openai', 'legacy');
+  assert.ok(sameRequestKey(originalKey, resolveProviderKey(starred, 'openai', 'legacy')));
+  assert.deepEqual(setFavoriteModel(starred, favorite, false), selected);
+  const replacement = replacementConfig(selected.profiles.openai, getProviderConfigView(starred).credentials.openai.keys[0]);
+  assert.equal(replacement.model, 'old');
+  const rotated = saveProviderKey(starred, replacement, { id: 'legacy', label: '', apiKey: 'rotated-secret' }, true);
+  const rotatedKey = resolveProviderKey(rotated, 'openai', 'legacy');
+  assert.equal(sameRequestKey(originalKey, rotatedKey), false);
+  assert.equal(rotatedKey?.model, replacement.model);
+  assert.deepEqual(rotatedKey?.favorites, ['preferred']);
+  const saved = restoreProviderState(setFavoriteModel(setFavoriteModel(selected, favorite, true), favorite, true));
+  const view = getProviderConfigView(saved);
+  const options = modelChoices(view, { ...favorite, model: 'temporary' });
+  assert.equal(options[0].model, 'preferred');
+  assert.equal(options[0].keyId, 'legacy');
+  assert.equal(options.filter((item) => item.favorite).length, 1);
+  assert.deepEqual(options.filter((item) => item.keyId === 'other').map((item) => item.model), ['other']);
+  assert.equal(chatRoute(saved).settings.model, 'other');
+  assert.equal(chatRoute(saved, favorite).settings.model, 'preferred');
+  assert.equal(selectProviderKey(saved, 'openai', 'legacy').profiles.openai.model, 'old');
+  assert.deepEqual(delegateOptions(view, 'openai', 'other', 'current').map(({ source }) => source),
+    [{ ...favorite, model: 'old' }, favorite]);
+  assert.doesNotMatch(JSON.stringify(view), /-secret/);
+  assert.throws(() => setFavoriteModel(saved, { ...favorite, model: 'alternate-secret' }, true));
+  assert.equal(resolveProviderKey(setFavoriteModel(saved, favorite, false), 'openai', 'legacy')?.favorites, undefined);
+  assert.equal(modelChoices(getProviderConfigView(removeProviderKey(saved, 'openai', 'legacy')), favorite).some((item) => item.favorite), false);
+});
 
 test('restores the model from each chat independently and prefers a saved switch over past replies', () => {
   const chat: Conversation = { id: 'chat', title: '历史', updatedAt: 100, messages: [

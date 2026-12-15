@@ -50,6 +50,10 @@ function hasNoSearchInstruction(unquotedText: string): boolean {
   return false;
 }
 
+export function forbidsSearch(text: string): boolean {
+  return hasNoSearchInstruction(withoutQuotedText(text.trim()));
+}
+
 export function needsCurrentInformation(question: string): boolean {
   if (LOCAL_EDIT.test(question)) return false;
   const unquoted = withoutQuotedText(question);

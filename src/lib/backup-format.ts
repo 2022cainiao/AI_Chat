@@ -128,12 +128,12 @@ export async function writeChatBackupArchive(
       if (conversationFiles.length >= MAX_CONVERSATIONS) throw new Error('备份包含的会话过多。');
       const archivedMessages: Conversation['messages'] = [];
       const conversationImages = new Set<string>();
-      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode, replyToId, elapsedMs, researchMs } of messages) {
+      for (const { id, role, content, status, image, error, provider, model, context, webSearch, questionMode, replyToId, verification, elapsedMs, researchMs } of messages) {
         // Provider errors can echo a credential. Preserve the conversation text as written.
         const safeError = error === undefined ? undefined : redactSecrets(error, apiKeys);
         const safeSearch = webSearch === undefined ? undefined : redactWebSearchSources(webSearch, apiKeys);
         const archivedMessage = { id, role, content, status, error: safeError, provider, model, context, webSearch: safeSearch,
-          questionMode, replyToId, elapsedMs, researchMs };
+          questionMode, replyToId, verification, elapsedMs, researchMs };
         if (!image) {
           archivedMessages.push(archivedMessage);
           continue;
@@ -397,6 +397,7 @@ function parseConversation(value: unknown): Conversation {
       context: context === undefined ? undefined : parseContext(context),
       ...(questionMode === undefined ? {} : { questionMode }),
       ...(message.replyToId === undefined ? {} : { replyToId: message.replyToId }),
+      ...(message.verification ? { verification: message.verification } : {}),
       ...(message.elapsedMs === undefined ? {} : { elapsedMs: message.elapsedMs }),
       ...(message.researchMs === undefined ? {} : { researchMs: message.researchMs }),
       webSearch: webSearch && {

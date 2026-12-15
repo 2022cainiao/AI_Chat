@@ -9,7 +9,7 @@ export function chatRoute(providers: ProviderState, selection?: ModelSelection, 
   const key = resolveProviderKey(providers, provider, selection?.keyId);
   const keyId = selection?.keyId ?? key?.id;
   const settings = {
-    ...profile, model: selection?.model ?? profile.model,
+    ...profile, model: selection?.model ?? key?.model ?? profile.model,
     apiKey: key?.apiKey ?? '', baseUrl: key?.baseUrl ?? profile.baseUrl,
     relayWebSearch: key?.relayWebSearch ?? false,
   };
@@ -40,9 +40,9 @@ export function delegateOptions(providers: ProviderConfigView, chatProvider: Pro
   for (const provider of PROVIDERS) {
     for (const entry of providers.credentials[provider].keys) {
       if (provider === chatProvider && entry.id === keyId) continue;
-      const saved = providers.profiles[provider].model;
+      const saved = entry.model ?? providers.profiles[provider].model;
       const current = typeof selected === 'object' && selected.provider === provider && selected.keyId === entry.id ? selected.model : saved;
-      for (const model of new Set([current, saved])) {
+      for (const model of new Set([current, saved, ...(entry.favorites ?? [])])) {
         const source = { provider, model, keyId: entry.id };
         if (getWebSearchEndpoint({ ...source, baseUrl: entry.baseUrl, relayWebSearch: entry.relayWebSearch })) {
           choices.push({ source, label: `${entry.label} · ${PROVIDER_NAMES[provider]} · ${model}`, available: true });

@@ -1,4 +1,4 @@
-import type { ChatHistory, Conversation, ConversationSummary } from '../types';
+import type { ChatHistory, ChatMessage, Conversation, ConversationSummary } from '../types';
 import { isWebSearch } from './web-search';
 import { isQuestionMode } from './question-modes';
 import { isModelSelection } from './providers';
@@ -51,13 +51,13 @@ export function parseStoredConversation(value: unknown, expectedId?: string): Co
     (record.modelSelection !== undefined && !isModelSelection(record.modelSelection))) {
     throw new Error('这段聊天记录格式异常，已停止加载以保护本地数据。');
   }
-  const messageIds = new Set<string>();
+  const byId = new Map<string, ChatMessage>();
   if (record.fork !== undefined && (!record.fork || !validId(record.fork.parentId) || record.fork.parentId === record.id ||
     !record.messages.some((item) => item?.role === 'user' && item.id === record.fork?.questionId))) {
     throw new Error('这段对话的分支记录无效。');
   }
   for (const message of record.messages) {
-    if (!message || !validId(message.id) || messageIds.has(message.id) || !validTurnDetails(message, messageIds) ||
+    if (!message || !validId(message.id) || byId.has(message.id) || !validTurnDetails(message, byId) ||
       (message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string' ||
       !['complete', 'streaming', 'error', 'cancelled'].includes(message.status) ||
       (message.error !== undefined && typeof message.error !== 'string') ||
@@ -66,7 +66,7 @@ export function parseStoredConversation(value: unknown, expectedId?: string): Co
       (message.image != null && (typeof message.image.uri !== 'string' || !message.image.uri))) {
       throw new Error('聊天消息格式异常，已停止加载以保护本地数据。');
     }
-    messageIds.add(message.id);
+    byId.set(message.id, message);
   }
   return record;
 }
